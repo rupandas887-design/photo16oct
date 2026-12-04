@@ -5274,27 +5274,31 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
     }
     isSavingRef.current = true;
     setIsSaving(true);
+    const stopSaving = () => {
+      isSavingRef.current = false;
+      setIsSaving(false);
+    };
     try {
       if (step === 1) {
         if (isStep1Locked) {
           showToastMsg("Customer details are locked after order confirmation.", "error");
-          setIsSaving(false);
+          stopSaving();
           return;
         }
         if (!wizardLeadData.mobile) {
           showToastMsg("Phone Number is required.", "error");
-          setIsSaving(false);
+          stopSaving();
           return;
         }
         const mobileVal = String(wizardLeadData.mobile || '').trim();
         if (!/^\d{10}$/.test(mobileVal)) {
           showToastMsg("Please enter a valid 10-digit mobile number.", "error");
-          setIsSaving(false);
+          stopSaving();
           return;
         }
         if (!wizardLeadData.lead_source) {
           showToastMsg("Lead Source is required.", "error");
-          setIsSaving(false);
+          stopSaving();
           return;
         }
         const updatedRemarks = appendCompletedStep(selectedLead.remarks || wizardLeadData.remarks, 1);
@@ -5334,7 +5338,7 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
       } else if (step === 2) {
         if (isStep2Locked) {
           showToastMsg("Event details are locked after order confirmation.", "error");
-          setIsSaving(false);
+          stopSaving();
           return;
         }
         let finalEventsList = [...crmEvents];
@@ -5342,24 +5346,24 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
         if (showEventForm || finalEventsList.length === 0) {
           if (!eventForm.event_type || eventForm.event_type === '') {
             showToastMsg("Please select Event Type.", "error");
-            setIsSaving(false);
+            stopSaving();
             return;
           }
           if (!eventForm.event_date || eventForm.event_date === '') {
             showToastMsg("Please select Event Date.", "error");
-            setIsSaving(false);
+            stopSaving();
             return;
           }
           if (!eventForm.event_location || eventForm.event_location.trim() === '') {
             showToastMsg("Please enter Event Location.", "error");
-            setIsSaving(false);
+            stopSaving();
             return;
           }
 
           const dateTimeErrMsg = getEventDateTimeErrorMessage(eventForm.event_date, eventForm.event_end_date, eventForm.event_start_time, eventForm.event_end_time);
           if (dateTimeErrMsg) {
             showToastMsg(dateTimeErrMsg, "error");
-            setIsSaving(false);
+            stopSaving();
             return;
           }
 
@@ -5390,7 +5394,7 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
 
         if (finalEventsList.length === 0) {
           showToastMsg("Please add at least one event.", "error");
-          setIsSaving(false);
+          stopSaving();
           return;
         }
 
@@ -5398,48 +5402,48 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
         for (const ev of finalEventsList) {
           if (!ev.event_type || ev.event_type.trim() === '') {
             showToastMsg("Please select Event Type for all events.", "error");
-            setIsSaving(false); return;
+            stopSaving(); return;
           }
           if (ev.event_type === 'Other' && (!ev.event_name || ev.event_name.trim() === '')) {
             showToastMsg("Please enter Event Name for 'Other' event types.", "error");
-            setIsSaving(false); return;
+            stopSaving(); return;
           }
           if (!ev.event_date || ev.event_date.trim() === '') {
             showToastMsg("Please select Event Date for all events.", "error");
-            setIsSaving(false); return;
+            stopSaving(); return;
           }
           if (!ev.event_start_time || ev.event_start_time.trim() === '') {
             showToastMsg("Please select Event Start Time for all events.", "error");
-            setIsSaving(false); return;
+            stopSaving(); return;
           }
           if (!ev.event_end_time || ev.event_end_time.trim() === '') {
             showToastMsg("Please select Event End Time for all events.", "error");
-            setIsSaving(false); return;
+            stopSaving(); return;
           }
           if (!ev.event_location || ev.event_location.trim() === '') {
             showToastMsg("Please enter Event Location for all events.", "error");
-            setIsSaving(false); return;
+            stopSaving(); return;
           }
           
           try {
             ev.event_start_time = validateAndFormatTime(ev.event_start_time, "Event Start Time") || '';
           } catch (err: any) {
             showToastMsg(err.message, "error");
-            setIsSaving(false);
+            stopSaving();
             return;
           }
           try {
             ev.event_end_time = validateAndFormatTime(ev.event_end_time, "Event End Time") || '';
           } catch (err: any) {
             showToastMsg(err.message, "error");
-            setIsSaving(false);
+            stopSaving();
             return;
           }
           
           const dateTimeErrMsg = getEventDateTimeErrorMessage(ev.event_date, ev.event_end_date, ev.event_start_time, ev.event_end_time);
           if (dateTimeErrMsg) {
             showToastMsg(dateTimeErrMsg, "error");
-            setIsSaving(false);
+            stopSaving();
             return;
           }
         }
@@ -5798,11 +5802,15 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
     }
     isSavingRef.current = true;
     setIsSaving(true);
+    const stopSaving = () => {
+      isSavingRef.current = false;
+      setIsSaving(false);
+    };
     try {
       const finalEventsList = passedEvents || (isCreateFlow ? [...createEvents] : [...crmEvents]);
       if (finalEventsList.length === 0) {
         showToastMsg("Please add at least one event.", "error");
-        setIsSaving(false);
+        stopSaving();
         return;
       }
       
@@ -5810,46 +5818,46 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
       for (const ev of finalEventsList) {
         if (!ev.event_type || ev.event_type.trim() === '') {
           showToastMsg("Please select Event Type for all events.", "error");
-          setIsSaving(false); return;
+          stopSaving(); return;
         }
         if (ev.event_type === 'Other' && (!ev.event_name || ev.event_name.trim() === '')) {
           showToastMsg("Please enter Event Name for 'Other' event types.", "error");
-          setIsSaving(false); return;
+          stopSaving(); return;
         }
         if (!ev.event_date || ev.event_date.trim() === '') {
           showToastMsg("Please select Event Date for all events.", "error");
-          setIsSaving(false); return;
+          stopSaving(); return;
         }
         if (!ev.event_start_time || ev.event_start_time.trim() === '') {
           showToastMsg("Please select Event Start Time for all events.", "error");
-          setIsSaving(false); return;
+          stopSaving(); return;
         }
         if (!ev.event_end_time || ev.event_end_time.trim() === '') {
           showToastMsg("Please select Event End Time for all events.", "error");
-          setIsSaving(false); return;
+          stopSaving(); return;
         }
         if (!ev.event_location || ev.event_location.trim() === '') {
           showToastMsg("Please enter Event Location for all events.", "error");
-          setIsSaving(false); return;
+          stopSaving(); return;
         }
         
         try {
           ev.event_start_time = validateAndFormatTime(ev.event_start_time, "Event Start Time") || '';
         } catch (err: any) {
           showToastMsg(err.message, "error");
-          setIsSaving(false); return;
+          stopSaving(); return;
         }
         try {
           ev.event_end_time = validateAndFormatTime(ev.event_end_time, "Event End Time") || '';
         } catch (err: any) {
           showToastMsg(err.message, "error");
-          setIsSaving(false); return;
+          stopSaving(); return;
         }
         
         const dateTimeErrMsg = getEventDateTimeErrorMessage(ev.event_date, ev.event_end_date, ev.event_start_time, ev.event_end_time);
         if (dateTimeErrMsg) {
           showToastMsg(dateTimeErrMsg, "error");
-          setIsSaving(false); return;
+          stopSaving(); return;
         }
       }
 
