@@ -28,14 +28,12 @@ if (!SUPABASE_SERVICE_ROLE_KEY) {
   console.warn('SUPABASE_SERVICE_ROLE_KEY is not set. Some database operations may fail.');
 }
 
-async function startServer() {
-  const app = express();
-  app.set('trust proxy', 1);
-  // Dev server must always run on port 3000 (nginx listens on 8080 and proxies to 3000)
-  const portArgIdx = process.argv.indexOf('--port');
-  const cliPort = portArgIdx !== -1 && process.argv[portArgIdx + 1] ? parseInt(process.argv[portArgIdx + 1], 10) : null;
-  const envPort = process.env.PORT ? parseInt(process.env.PORT, 10) : null;
-  const PORT = cliPort || (envPort && envPort !== 8080 ? envPort : 3000);
+const app = express();
+app.set('trust proxy', 1);
+const portArgIdx = process.argv.indexOf('--port');
+const cliPort = portArgIdx !== -1 && process.argv[portArgIdx + 1] ? parseInt(process.argv[portArgIdx + 1], 10) : null;
+const envPort = process.env.PORT ? parseInt(process.env.PORT, 10) : null;
+const PORT = cliPort || (envPort && envPort !== 8080 ? envPort : 3000);
 
   // Health check endpoint for Cloud Run and load balancers
   app.get('/api/health', (req, res) => {
@@ -5010,66 +5008,64 @@ async function startServer() {
     }
   });
 
-  // Vite middleware for development vs static files for production
-  const distPath = path.join(process.cwd(), 'dist');
-  const hasDist = fs.existsSync(distPath) && fs.existsSync(path.join(distPath, 'index.html'));
-  const isProduction = process.env.NODE_ENV === 'production' && hasDist;
+const distPath = path.join(process.cwd(), 'dist');
+const hasDist = fs.existsSync(distPath) && fs.existsSync(path.join(distPath, 'index.html'));
+const isProduction = process.env.NODE_ENV === 'production' && hasDist;
 
-  if (!isProduction) {
-    let viteInstance: any = null;
-    let viteInitPromise: Promise<any> | null = null;
+if (!isProduction && !process.env.VERCEL) {
+  let viteInstance: any = null;
+  let viteInitPromise: Promise<any> | null = null;
 
-    const getViteServer = () => {
-      if (viteInstance) return Promise.resolve(viteInstance);
-      if (!viteInitPromise) {
-        console.log('[Server] Initializing Vite development middleware...');
-        viteInitPromise = (async () => {
-          const { createServer: createViteServer } = await import('vite');
-          viteInstance = await createViteServer({
-            server: { middlewareMode: true },
-            appType: 'spa',
-          });
-          console.log('[Server] Vite development middleware ready.');
-          return viteInstance;
-        })();
+  const getViteServer = () => {
+    if (viteInstance) return Promise.resolve(viteInstance);
+    if (!viteInitPromise) {
+      console.log('[Server] Initializing Vite development middleware...');
+      viteInitPromise = (async () => {
+        const { createServer: createViteServer } = await import('vite');
+        viteInstance = await createViteServer({
+          server: { middlewareMode: true },
+          appType: 'spa',
+        });
+        console.log('[Server] Vite development middleware ready.');
+        return viteInstance;
+      })();
+    }
+    return viteInitPromise;
+  };
+
+  app.use(async (req, res, next) => {
+    try {
+      const ua = String(req.headers['user-agent'] || '');
+      const isReadinessProbe = req.method === 'HEAD' || /^(Go-http-client|curl)/i.test(ua);
+      if (!viteInstance && isReadinessProbe && (req.path === '/' || req.path === '/index.html')) {
+        return res.status(200).send('OK');
       }
-      return viteInitPromise;
-    };
+      const vite = viteInstance || (await getViteServer());
+      return vite.middlewares(req, res, next);
+    } catch (err) {
+      return next(err);
+    }
+  });
 
-    app.use(async (req, res, next) => {
-      try {
-        // Respond immediately to readiness probes (HEAD or control-plane/curl GET) while Vite is warming up
-        const ua = String(req.headers['user-agent'] || '');
-        const isReadinessProbe = req.method === 'HEAD' || /^(Go-http-client|curl)/i.test(ua);
-        if (!viteInstance && isReadinessProbe && (req.path === '/' || req.path === '/index.html')) {
-          return res.status(200).send('OK');
-        }
-        const vite = viteInstance || (await getViteServer());
-        return vite.middlewares(req, res, next);
-      } catch (err) {
-        return next(err);
-      }
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Server running on http://0.0.0.0:${PORT}`);
+    setImmediate(() => {
+      getViteServer().catch(err => console.error('[Server] Vite init error:', err));
     });
+  });
+} else if (hasDist) {
+  console.log('[Server] Serving production static assets from dist...');
+  app.use(express.static(distPath));
+  app.get('*', (req, res) => {
+    res.sendFile(path.join(distPath, 'index.html'));
+  });
 
-    app.listen(PORT, '0.0.0.0', () => {
-      console.log(`Server running on http://0.0.0.0:${PORT}`);
-      // Warm up Vite right after the HTTP socket is listening on port 3000
-      setImmediate(() => {
-        getViteServer().catch(err => console.error('[Server] Vite init error:', err));
-      });
-    });
-  } else {
-    console.log('[Server] Serving production static assets from dist...');
-    app.use(express.static(distPath));
-    app.get('*', (req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
-    });
-
+  if (!process.env.VERCEL) {
     app.listen(PORT, '0.0.0.0', () => {
       console.log(`Server running on http://0.0.0.0:${PORT}`);
     });
   }
 }
 
-startServer();
+export default app;
 
