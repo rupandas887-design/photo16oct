@@ -100,6 +100,41 @@ const MainAppContent: React.FC = () => {
   const [appLoaded, setAppLoaded] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
 
+  const [networkBanner, setNetworkBanner] = useState<{ type: 'offline' | 'slow'; text: string } | null>(() => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return { type: 'offline', text: 'Connection lost. Please check your internet.' };
+    }
+    return null;
+  });
+
+  useEffect(() => {
+    const handleOffline = () => {
+      setNetworkBanner({ type: 'offline', text: 'Connection lost. Please check your internet.' });
+    };
+    const handleOnline = () => {
+      setNetworkBanner(null);
+    };
+    const handleSlow = (e: Event) => {
+      const ce = e as CustomEvent;
+      setNetworkBanner({ type: 'slow', text: ce.detail?.message || 'Slow connection. Please wait...' });
+    };
+    const handleRecovered = () => {
+      setNetworkBanner(prev => (prev?.type === 'slow' ? null : prev));
+    };
+
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('erp-network-slow', handleSlow as EventListener);
+    window.addEventListener('erp-network-recovered', handleRecovered);
+
+    return () => {
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('erp-network-slow', handleSlow as EventListener);
+      window.removeEventListener('erp-network-recovered', handleRecovered);
+    };
+  }, []);
+
   const [unlockRequests, setUnlockRequests] = useState<any[]>([]);
 
   // Automatically ensure every opened modal/popup across all dashboards scrolls into viewport and resets internal scroll to top,
@@ -968,6 +1003,14 @@ const MainAppContent: React.FC = () => {
 
   return (
     <>
+      {networkBanner && (
+        <div className={`fixed top-0 left-0 right-0 z-50 px-4 py-2 text-center text-xs font-mono font-bold tracking-wider shadow-lg flex items-center justify-center gap-2 ${
+          networkBanner.type === 'offline' ? 'bg-rose-600 text-white' : 'bg-amber-500 text-zinc-950 animate-pulse'
+        }`}>
+          <span>{networkBanner.type === 'offline' ? '⚠️' : '⏳'}</span>
+          <span>{networkBanner.text}</span>
+        </div>
+      )}
       {showInitialLoader && (
         <StudioLoader 
           onComplete={() => setShowInitialLoader(false)} 
