@@ -63,15 +63,7 @@ export const SalesPackagesManager: React.FC<SalesPackagesManagerProps> = (props)
     canEdit
   } = props;
 
-  // Ensure document scroll is never locked when viewing or interacting with package forms
-  useEffect(() => {
-    document.body.style.overflow = '';
-    document.documentElement.style.overflow = '';
-    return () => {
-      document.body.style.overflow = '';
-      document.documentElement.style.overflow = '';
-    };
-  }, [isAddFormOpen, editingPackage]);
+  // Body scroll lock lifecycle is handled centrally by modalViewportHandler
 
   const [showDiscardModal, setShowDiscardModal] = useState(false);
   const baselineStateRef = useRef<string | null>(null);

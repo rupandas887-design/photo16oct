@@ -199,9 +199,6 @@ export const PendingPaymentsReport: React.FC = () => {
 
   useEffect(() => {
     if (showPaymentModal) {
-      const originalOverflow = document.body.style.overflow;
-      document.body.style.overflow = 'hidden';
-
       ensureModalScrolledToTop('#update_payment_modal_content');
       const resetScroll = () => {
         const el = document.getElementById('update_payment_modal_content');
@@ -215,7 +212,6 @@ export const PendingPaymentsReport: React.FC = () => {
       }, 50);
 
       return () => {
-        document.body.style.overflow = originalOverflow;
         cancelAnimationFrame(raf);
         clearTimeout(timer);
       };

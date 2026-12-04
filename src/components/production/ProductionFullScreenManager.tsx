@@ -100,34 +100,12 @@ export const ProductionFullScreenManager: React.FC = () => {
     };
 
     const lockBackground = () => {
-      if (isLockedRef.current) return;
-      savedScrollYRef.current = window.scrollY || window.pageYOffset || document.documentElement.scrollTop || 0;
-      
-      document.body.style.position = 'fixed';
-      document.body.style.top = `-${savedScrollYRef.current}px`;
-      document.body.style.left = '0';
-      document.body.style.right = '0';
-      document.body.style.width = '100%';
-      document.body.style.height = '100%';
-      document.body.style.overflow = 'hidden';
-      document.documentElement.style.overflow = 'hidden';
-
+      // Background scroll lock is managed centrally by modalViewportHandler
       isLockedRef.current = true;
     };
 
     const unlockBackground = () => {
       if (!isLockedRef.current) return;
-
-      document.body.style.position = '';
-      document.body.style.top = '';
-      document.body.style.left = '';
-      document.body.style.right = '';
-      document.body.style.width = '';
-      document.body.style.height = '';
-      document.body.style.overflow = '';
-      document.documentElement.style.overflow = '';
-
-      window.scrollTo(0, savedScrollYRef.current);
       document.querySelectorAll('.prod-fullscreen-ancestor').forEach((elem) => {
         elem.classList.remove('prod-fullscreen-ancestor');
       });

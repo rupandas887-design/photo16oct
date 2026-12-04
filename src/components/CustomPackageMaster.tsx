@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { supabaseClient } from '../supabaseClient';
 import { CustomRole, CustomDeliverable } from '../types';
 import { useRole } from './RoleContext';
@@ -19,6 +19,7 @@ import {
   Layers
 } from 'lucide-react';
 import { formatDateDDMMYY } from '../utils';
+import { withTimeout } from '../utils/asyncTimeout';
 
 export const CustomPackageMaster: React.FC = () => {
   const { packages, leads, leadPackages, pushDelete, orders, staffAssignments } = useRole();
@@ -57,6 +58,7 @@ export const CustomPackageMaster: React.FC = () => {
   const [deliverableError, setDeliverableError] = useState<string>('');
 
   const [isSaving, setIsSaving] = useState<boolean>(false);
+  const isSavingRef = useRef<boolean>(false);
 
   // Toast notification
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
@@ -329,6 +331,7 @@ export const CustomPackageMaster: React.FC = () => {
 
   const handleSaveRole = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSavingRef.current || isSaving) return;
     setRoleError('');
 
     const trimmedName = roleName.trim();
@@ -348,6 +351,7 @@ export const CustomPackageMaster: React.FC = () => {
       return;
     }
 
+    isSavingRef.current = true;
     setIsSaving(true);
     try {
       const payload = {
@@ -360,10 +364,14 @@ export const CustomPackageMaster: React.FC = () => {
       if (editingRole) {
         // Update existing role
         if (supabaseClient) {
-          const { error } = await supabaseClient
-            .from('custom_roles')
-            .update(payload)
-            .eq('id', editingRole.id);
+          const { error } = await withTimeout(
+            supabaseClient
+              .from('custom_roles')
+              .update(payload)
+              .eq('id', editingRole.id),
+            12000,
+            'Update custom role'
+          );
           if (error && error.code !== '42P01') {
             console.warn('Supabase update role error:', error.message);
           }
@@ -384,10 +392,14 @@ export const CustomPackageMaster: React.FC = () => {
         };
 
         if (supabaseClient) {
-          const { data: insData, error } = await supabaseClient
-            .from('custom_roles')
-            .insert([{ role_name: payload.role_name, description: payload.description, status: payload.status }])
-            .select();
+          const { data: insData, error } = await withTimeout(
+            supabaseClient
+              .from('custom_roles')
+              .insert([{ role_name: payload.role_name, description: payload.description, status: payload.status }])
+              .select(),
+            12000,
+            'Insert custom role'
+          );
           
           if (!error && insData && insData[0]) {
             newRoleRecord.id = insData[0].id;
@@ -406,6 +418,7 @@ export const CustomPackageMaster: React.FC = () => {
       console.error('Failed to save Custom Role:', err);
       setRoleError(`Save failed: ${err.message || err}`);
     } finally {
+      isSavingRef.current = false;
       setIsSaving(false);
     }
   };
@@ -524,6 +537,7 @@ export const CustomPackageMaster: React.FC = () => {
 
   const handleSaveDeliverable = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSavingRef.current || isSaving) return;
     setDeliverableError('');
 
     const trimmedName = deliverableName.trim();
@@ -543,6 +557,7 @@ export const CustomPackageMaster: React.FC = () => {
       return;
     }
 
+    isSavingRef.current = true;
     setIsSaving(true);
     try {
       const payload = {
@@ -555,10 +570,14 @@ export const CustomPackageMaster: React.FC = () => {
       if (editingDeliverable) {
         // Update existing deliverable
         if (supabaseClient) {
-          const { error } = await supabaseClient
-            .from('custom_deliverables')
-            .update(payload)
-            .eq('id', editingDeliverable.id);
+          const { error } = await withTimeout(
+            supabaseClient
+              .from('custom_deliverables')
+              .update(payload)
+              .eq('id', editingDeliverable.id),
+            12000,
+            'Update custom deliverable'
+          );
           if (error && error.code !== '42P01') {
             console.warn('Supabase update deliverable error:', error.message);
           }
@@ -578,10 +597,14 @@ export const CustomPackageMaster: React.FC = () => {
         };
 
         if (supabaseClient) {
-          const { data: insData, error } = await supabaseClient
-            .from('custom_deliverables')
-            .insert([{ deliverable_name: payload.deliverable_name, description: payload.description, status: payload.status }])
-            .select();
+          const { data: insData, error } = await withTimeout(
+            supabaseClient
+              .from('custom_deliverables')
+              .insert([{ deliverable_name: payload.deliverable_name, description: payload.description, status: payload.status }])
+              .select(),
+            12000,
+            'Insert custom deliverable'
+          );
           
           if (!error && insData && insData[0]) {
             newDeliverableRecord.id = insData[0].id;
@@ -600,6 +623,7 @@ export const CustomPackageMaster: React.FC = () => {
       console.error('Failed to save Custom Deliverable:', err);
       setDeliverableError(`Save failed: ${err.message || err}`);
     } finally {
+      isSavingRef.current = false;
       setIsSaving(false);
     }
   };

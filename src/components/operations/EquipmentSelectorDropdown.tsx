@@ -266,7 +266,7 @@ const EquipmentSelectorDropdownComponent: React.FC<EquipmentSelectorDropdownProp
     });
 
     // 2. Add records from props
-    (equipment || []).forEach((item, idx) => {
+    (equipment || []).forEach((item: any, idx) => {
       if (!item) return;
       if (typeof item === 'string' && item.trim()) {
         const eqName = item.trim();

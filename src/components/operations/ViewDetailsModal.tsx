@@ -42,17 +42,9 @@ export const ViewDetailsModal: React.FC<ViewDetailsModalProps> = ({
   const modalScrollRef = React.useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (isOpen) {
-      document.body.style.overflow = 'hidden';
-      if (modalScrollRef.current) {
-        modalScrollRef.current.scrollTop = 0;
-      }
-    } else {
-      document.body.style.overflow = '';
+    if (isOpen && modalScrollRef.current) {
+      modalScrollRef.current.scrollTop = 0;
     }
-    return () => {
-      document.body.style.overflow = '';
-    };
   }, [isOpen]);
 
   const { 
@@ -378,12 +370,13 @@ export const ViewDetailsModal: React.FC<ViewDetailsModalProps> = ({
       if (Array.isArray(sa.equipment)) {
         eqList = sa.equipment;
       } else if (typeof sa.equipment === 'string') {
+        const rawEqStr: string = sa.equipment;
         try {
-          const parsed = JSON.parse(sa.equipment);
+          const parsed = JSON.parse(rawEqStr);
           if (Array.isArray(parsed)) eqList = parsed;
-          else eqList = sa.equipment.split(',').map(s => s.trim()).filter(Boolean);
+          else eqList = rawEqStr.split(',').map((s: string) => s.trim()).filter(Boolean);
         } catch (e) {
-          eqList = sa.equipment.split(',').map(s => s.trim()).filter(Boolean);
+          eqList = rawEqStr.split(',').map((s: string) => s.trim()).filter(Boolean);
         }
       }
 
@@ -612,7 +605,7 @@ export const ViewDetailsModal: React.FC<ViewDetailsModalProps> = ({
       }
       return true;
     }).map(h => {
-      let photoUrl = '';
+      let photoUrl = (h as any).photo_url || '';
       let rawFootageLink = '';
       let proofType = h.equipment_status || 'Proof';
       if (h.remarks) {

@@ -8,7 +8,8 @@ import {
 import { Staff } from '../../types';
 import { motion, AnimatePresence } from 'motion/react';
 import { supabaseClient } from '../../supabaseClient';
-import { checkGlobalStaffUniqueness, formatStaffErrorMessage, verifyStaffDatabaseUniqueness, cleanPhone, cleanEmail, scrollToFirstError } from '../../utils';
+import { checkGlobalStaffUniqueness, formatStaffErrorMessage, verifyStaffDatabaseUniqueness, cleanPhone, cleanEmail, scrollToFirstError, formatDateDDMMYY, formatTime12Hour } from '../../utils';
+import { withTimeout } from '../../utils/asyncTimeout';
 import { parseDateTimeToTimestamp } from '../ui/ListSortFilter';
 
 export const OperationsStaffManagement: React.FC = () => {
@@ -18,6 +19,7 @@ export const OperationsStaffManagement: React.FC = () => {
   // Modal / Form state
   const [editingId, setEditingId] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
+  const isSavingRef = useRef(false);
   const [skills, setSkills] = useState<string[]>([]);
   const [newSkill, setNewSkill] = useState('');
   const [showStaffModal, setShowStaffModal] = useState(false);
@@ -116,17 +118,7 @@ export const OperationsStaffManagement: React.FC = () => {
   });
 
   const [selectedStaffBookings, setSelectedStaffBookings] = useState<{ staffName: string; bookings: any[] } | null>(null);
-
-  useEffect(() => {
-    if (showStaffModal || selectedStaffBookings) {
-      document.body.style.overflow = 'hidden';
-    } else {
-      document.body.style.overflow = '';
-    }
-    return () => {
-      document.body.style.overflow = '';
-    };
-  }, [showStaffModal, selectedStaffBookings]);
+  // Background scroll lock is managed centrally by modalViewportHandler
   const [searchQuery, setSearchQuery] = useState('');
   const [operatingId, setOperatingId] = useState<string | null>(null);
 
@@ -229,6 +221,7 @@ export const OperationsStaffManagement: React.FC = () => {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSavingRef.current || isSaving) return;
     setFormError('');
     setMobileError('');
     setEmailError('');
@@ -275,6 +268,7 @@ export const OperationsStaffManagement: React.FC = () => {
       Staff_Type: form.staff_type
     };
 
+    isSavingRef.current = true;
     setIsSaving(true);
     try {
       let targetUserId = null;
@@ -297,19 +291,22 @@ export const OperationsStaffManagement: React.FC = () => {
 
       // Duplicate Check Validation against production_staff, users, operations_staff when onboarding new staff
       if (!editingId) {
-        const uniquenessCheck = await verifyStaffDatabaseUniqueness(
-          supabaseClient,
-          cleanMob,
-          form.email || finalEmail,
-          null,
-          targetUserId,
-          originalMobile,
-          originalEmail
+        const uniquenessCheck = await withTimeout(
+          verifyStaffDatabaseUniqueness(
+            supabaseClient,
+            cleanMob,
+            form.email || finalEmail,
+            null,
+            targetUserId,
+            originalMobile,
+            originalEmail
+          ),
+          12000,
+          'Staff uniqueness check'
         );
 
         if (uniquenessCheck.queryFailed) {
           setFormError(uniquenessCheck.error || "Database query failed while checking staff uniqueness.");
-          setIsSaving(false);
           return;
         }
 
@@ -327,7 +324,6 @@ export const OperationsStaffManagement: React.FC = () => {
           } else {
             setFormError(uniquenessCheck.error || "Registration validation failed.");
           }
-          setIsSaving(false);
           return;
         }
       }
@@ -385,6 +381,7 @@ export const OperationsStaffManagement: React.FC = () => {
         setFormError(errMsg);
       }
     } finally {
+      isSavingRef.current = false;
       setIsSaving(false);
     }
   };
@@ -610,7 +607,7 @@ export const OperationsStaffManagement: React.FC = () => {
               </button>
             </div>
 
-            <div className="p-5 overflow-y-auto custom-scrollbar flex-1">
+            <div className="p-5 overflow-y-auto custom-scrollbar flex-1 min-h-0 overscroll-contain">
               <form onSubmit={handleSubmit} noValidate className="space-y-4 text-xs flex flex-col">
                 {formError && (
                   <div className="bg-rose-500/10 border border-rose-500/30 text-rose-400 p-3 rounded-xl flex items-center gap-2">
@@ -1138,7 +1135,7 @@ export const OperationsStaffManagement: React.FC = () => {
               </div>
 
               {/* Modal Content */}
-              <div className="p-6 overflow-y-auto space-y-4 flex-1">
+              <div className="p-6 overflow-y-auto space-y-4 flex-1 min-h-0 overscroll-contain">
                 {/* Search Bar */}
                 {selectedStaffBookings.bookings.length > 0 && (
                   <div className="relative max-w-md w-full">

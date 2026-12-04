@@ -1274,7 +1274,7 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
     currentActiveTabRows.forEach((r, index) => {
       if (y > maxY) {
         doc.addPage();
-        printHeader(doc.internal.getNumberOfPages());
+        printHeader(doc.getNumberOfPages());
         y = 46;
       }
 
@@ -1325,7 +1325,7 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
       y += rowHeight;
     });
 
-    const totalPages = doc.internal.getNumberOfPages();
+    const totalPages = doc.getNumberOfPages();
     for (let i = 1; i <= totalPages; i++) {
       doc.setPage(i);
       doc.setFontSize(7.5);

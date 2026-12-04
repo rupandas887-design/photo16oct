@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useRole } from './RoleContext';
 import { 
   Users, UserPlus, Shield, ToggleLeft, ToggleRight, Key, Mail, Phone, Calendar, PenTool, CheckCircle, Ban, RefreshCw, X, AlertOctagon, HelpCircle, Activity, Server, Database, Check, AlertCircle, Terminal, HelpCircle as HelpIcon, Eye, EyeOff
@@ -152,14 +152,17 @@ export const UserManagementModule: React.FC = () => {
   const [showResetPassword, setShowResetPassword] = useState(false);
   const [confirmResetPassword, setConfirmResetPassword] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const isSavingRef = useRef(false);
 
   const handleAddSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSavingRef.current || isSaving) return;
     if (!newName.trim() || !newEmail.trim() || !newMobile.trim() || !newPassword.trim()) {
       alert('Please fill out all required fields.');
       return;
     }
 
+    isSavingRef.current = true;
     try {
       setIsSaving(true);
       setAddFormError('');
@@ -180,6 +183,7 @@ export const UserManagementModule: React.FC = () => {
       setAddFormError(errMsg);
       alert(errMsg);
     } finally {
+      isSavingRef.current = false;
       setIsSaving(false);
     }
   };
@@ -200,12 +204,13 @@ export const UserManagementModule: React.FC = () => {
 
   const handleEditSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingUser) return;
+    if (!editingUser || isSavingRef.current || isSaving) return;
     if (!editName.trim() || !editEmail.trim() || !editMobile.trim()) {
       alert('Required values cannot be left empty.');
       return;
     }
 
+    isSavingRef.current = true;
     try {
       setIsSaving(true);
       await editUser(editingUser.id, {
@@ -222,13 +227,14 @@ export const UserManagementModule: React.FC = () => {
     } catch (err: any) {
       alert(`Failed to update user: ${err.message || err}`);
     } finally {
+      isSavingRef.current = false;
       setIsSaving(false);
     }
   };
 
   const handleResetPasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!resettingPasswordUser) return;
+    if (!resettingPasswordUser || isSavingRef.current || isSaving) return;
     if (!newResetPasswordValue.trim()) {
       alert('Password cannot be spaces.');
       return;
@@ -238,6 +244,7 @@ export const UserManagementModule: React.FC = () => {
       return;
     }
 
+    isSavingRef.current = true;
     try {
       setIsSaving(true);
       await resetUserPassword(resettingPasswordUser.id, newResetPasswordValue);
@@ -248,6 +255,7 @@ export const UserManagementModule: React.FC = () => {
     } catch (err: any) {
       alert(`Failed to reset password: ${err.message || err}`);
     } finally {
+      isSavingRef.current = false;
       setIsSaving(false);
     }
   };
@@ -1238,7 +1246,7 @@ export const UserManagementModule: React.FC = () => {
             </div>
 
             {/* Modal body */}
-            <div className="p-5 space-y-4 overflow-y-auto text-xs font-sans text-left flex-1">
+            <div className="p-5 space-y-4 overflow-y-auto text-xs font-sans text-left flex-1 min-h-0 overscroll-contain">
               <p className="text-slate-400 leading-relaxed text-[11px]">
                 This panel executes live handshakes with the active Supabase Postgres engine. Every CRUD operation must validate successfully to secure full real-time state synchronization.
               </p>

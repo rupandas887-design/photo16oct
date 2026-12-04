@@ -122,7 +122,7 @@ export const OwnerSalesDetailed: React.FC = () => {
         />
         <CameraLensStatsCard
           label="Conversion Rate"
-          val={metrics.conversionRate}
+          val={Number(metrics.conversionRate)}
           isPercentage={true}
           theme="green"
           trendText="Efficiency Index"

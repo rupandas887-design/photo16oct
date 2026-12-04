@@ -54,7 +54,7 @@ import { OrderHistoryModal } from './OrderHistoryModal';
 import { SafeProofImage } from './ui/SafeProofImage';
 import { formatINR, formatTime12Hour, formatDateDDMMYY, formatDateToDDMMYYYY, deserializeLeadEvents, resolveStorageUrl } from '../utils';
 import { performBusinessOwnerReview } from '../utils/businessOwnerReview';
-import { Order, Lead, Production, Payment } from '../types';
+import { Order, Lead, Production, Payment, UserRole } from '../types';
 import { AssignedStaffDropdown } from './AssignedStaffDropdown';
 import { OwnerPasswordResetModule } from './OwnerPasswordResetModule';
 import { compareRecordsByDate, compareAlphanumeric } from './ui/ListSortFilter';
@@ -417,6 +417,7 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
     users = [],
     clientAcceptanceVerifications = [],
     updateOrderStage, 
+    updateLead,
     updateProduction, 
     logActivity,
     refreshData,
@@ -1499,7 +1500,8 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
 
       if (ld?.events) {
         try {
-          const leadEvents = deserializeLeadEvents(ld.events);
+          const parsedLeadEvents = deserializeLeadEvents(ld.events);
+          const leadEvents = Array.isArray(parsedLeadEvents) ? parsedLeadEvents : (parsedLeadEvents?.events || []);
           if (leadEvents && leadEvents.length > 0) {
             const matchedEv = leadEvents.find((e: any) => e.event_name && ord.custom_event_name && e.event_name.trim().toLowerCase() === ord.custom_event_name.trim().toLowerCase()) || leadEvents[0];
             if (matchedEv) {
@@ -2146,8 +2148,8 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
         throw new Error("Target Lead or Order record could not be found.");
       }
 
-      // 1. Update unlock_requests status to Approved
-      console.log("[DEBUG handleApproveUnlock] Step 3: Update unlock_requests status to Approved");
+      // Execute unlock_requests update, lead unlock (via context updateLead), and notification insert in parallel (eliminates duplicate leads write)
+      const unlockOps: Promise<any>[] = [];
       if (supabaseClient) {
         let reqQuery = supabaseClient.from('unlock_requests').update({ 
            request_status: 'Approved',
@@ -2168,26 +2170,51 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
           reqQuery = reqQuery.eq('order_id', effectiveOrderId);
         }
 
-        const { error: updErr } = await reqQuery;
-
-        if (updErr) {
-          console.error("[DEBUG handleApproveUnlock] unlock_requests update error:", updErr);
-          throw new Error(`Failed to update unlock request status: ${updErr.message}`);
-        }
-
-        // 2. Update lead in Supabase: set quotation_locked = false
-        if (effectiveLeadId) {
-          const { error: leadErr } = await supabaseClient
-            .from('leads')
-            .update({ quotation_locked: false, updated_at: new Date().toISOString() })
-            .eq('lead_id', effectiveLeadId);
-          if (leadErr) {
-            console.warn("[DEBUG handleApproveUnlock] leads table quotation_locked=false update warning:", leadErr.message);
-          } else {
-            console.log("[DEBUG handleApproveUnlock] Successfully updated lead quotation_locked = false for", effectiveLeadId);
+        unlockOps.push((async () => {
+          const { error: updErr } = await reqQuery;
+          if (updErr) {
+            console.error("[DEBUG handleApproveUnlock] unlock_requests update error:", updErr);
+            throw new Error(`Failed to update unlock request status: ${updErr.message}`);
           }
+        })());
+
+        unlockOps.push((async () => {
+          const { error: ntfErr } = await supabaseClient.from('notifications').insert({
+            notification_id: `NTF-${Math.floor(Math.random() * 100000)}`,
+            title: "Quotation Unlocked",
+            message: `Your request to unlock quotation for ${request.customer_name || 'lead'} (${effectiveLeadId}) has been approved.`,
+            notification_type: 'Alert',
+            read_status: false,
+            is_read: false,
+            recipient_role: 'Sales Team',
+            recipient_user_id: request.sales_staff_id || request.requested_by_user_id || null,
+            project_id: effectiveOrderId || effectiveLeadId
+          });
+          if (ntfErr) {
+            console.warn("[DEBUG handleApproveUnlock] notification insert warning:", ntfErr.message);
+          }
+        })());
+      }
+
+      if (effectiveLeadId) {
+        if (typeof updateLead === 'function') {
+          unlockOps.push(
+            updateLead(effectiveLeadId, { quotation_locked: false } as any).catch((leadErr: any) => {
+              console.warn("[DEBUG handleApproveUnlock] updateLead quotation_locked=false warning:", leadErr?.message || leadErr);
+            })
+          );
+        } else if (supabaseClient) {
+          unlockOps.push((async () => {
+            const { error: leadErr } = await supabaseClient
+              .from('leads')
+              .update({ quotation_locked: false, updated_at: new Date().toISOString() })
+              .eq('lead_id', effectiveLeadId);
+            if (leadErr) console.warn("[DEBUG handleApproveUnlock] leads table quotation_locked=false update warning:", leadErr.message);
+          })());
         }
       }
+
+      await Promise.all(unlockOps);
 
       // 4. Log activity
       if (typeof logActivity === 'function') {
@@ -2203,31 +2230,10 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
         }
       }
 
-      // 5. Send notification to Sales Staff
-      console.log("[DEBUG handleApproveUnlock] Step 5: Send notification to Sales Staff");
-      if (supabaseClient) {
-        const { error: ntfErr } = await supabaseClient.from('notifications').insert({
-          notification_id: `NTF-${Math.floor(Math.random() * 100000)}`,
-          title: "Quotation Unlocked",
-          message: `Your request to unlock quotation for ${request.customer_name || 'lead'} (${effectiveLeadId}) has been approved.`,
-          notification_type: 'Alert',
-          read_status: false,
-          is_read: false,
-          recipient_role: 'Sales Team',
-          recipient_user_id: request.sales_staff_id || request.requested_by_user_id || null,
-          project_id: effectiveOrderId || effectiveLeadId
-        });
-
-        if (ntfErr) {
-          console.warn("[DEBUG handleApproveUnlock] notification insert warning:", ntfErr.message);
-        }
-      }
-
       // 6. Refresh UI
-      console.log("[DEBUG handleApproveUnlock] Step 6: Refresh UI");
       setUnlockRequests(prev => Array.isArray(prev) ? prev.filter(r => r.request_id !== request.request_id && r.order_id !== effectiveOrderId && r.lead_id !== effectiveLeadId) : []);
-      if (effectiveLeadId && setLeads) {
-        setLeads(prev => prev.map(l => l.lead_id === effectiveLeadId ? { ...l, quotation_locked: false } : l));
+      if (typeof refreshData === 'function') {
+        refreshData().catch(() => {});
       }
       setUnlockRequestModal(null);
       setApprovalFeedback(`Quotation for ${request.customer_name || 'lead'} has been successfully unlocked.`);
@@ -2245,8 +2251,12 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
   };
 
   const handleRejectUnlock = async (request: any) => {
+    if (!request) return;
+    const reqKey = request.request_id || request.order_id || request.lead_id || 'unlock';
+    if (inFlightUnlockRef.current.has(reqKey)) return;
+    inFlightUnlockRef.current.add(reqKey);
+
     try {
-      if (!request) return;
       const targetLeadId = request.lead_id || request.order_id;
       const targetOrderId = request.order_id || request.lead_id;
 
@@ -2267,8 +2277,21 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
           reqQuery = reqQuery.eq('order_id', targetOrderId);
         }
 
-        const { error: updErr } = await reqQuery;
-        if (updErr) throw new Error(`Supabase error rejecting unlock request: ${updErr.message}`);
+        const [updRes] = await Promise.all([
+          reqQuery,
+          supabaseClient.from('notifications').insert({
+            notification_id: `NTF-${Math.floor(Math.random() * 100000)}`,
+            title: "Quotation Unlock Rejected",
+            message: `Your request to unlock quotation for ${request.customer_name || 'lead'} (${targetLeadId}) was rejected.`,
+            notification_type: 'Alert',
+            read_status: false,
+            is_read: false,
+            recipient_role: 'Sales Team',
+            recipient_user_id: request.sales_staff_id || request.requested_by_user_id || null,
+            project_id: targetOrderId || targetLeadId
+          })
+        ]);
+        if (updRes?.error) throw new Error(`Supabase error rejecting unlock request: ${updRes.error.message}`);
       }
         
       if (typeof logActivity === 'function') {
@@ -2283,21 +2306,6 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
           console.warn("logActivity warning:", logErr?.message || logErr);
         }
       }
-      
-      // Notify Sales Staff
-      if (supabaseClient) {
-        await supabaseClient.from('notifications').insert({
-          notification_id: `NTF-${Math.floor(Math.random() * 100000)}`,
-          title: "Quotation Unlock Rejected",
-          message: `Your request to unlock quotation for ${request.customer_name || 'lead'} (${targetLeadId}) was rejected.`,
-          notification_type: 'Alert',
-          read_status: false,
-          is_read: false,
-          recipient_role: 'Sales Team',
-          recipient_user_id: request.sales_staff_id || request.requested_by_user_id || null,
-          project_id: targetOrderId || targetLeadId
-        });
-      }
 
       setUnlockRequests(prev => prev.filter(r => r.request_id !== request.request_id && r.order_id !== targetOrderId && r.lead_id !== targetLeadId));
       setUnlockRequestModal(null);
@@ -2305,6 +2313,8 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
     } catch (err: any) {
       console.error(err);
       alert(err.message || "Failed to reject unlock");
+    } finally {
+      inFlightUnlockRef.current.delete(reqKey);
     }
   };
 
@@ -2337,52 +2347,62 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
 
       const targetProdId = prod ? prod.production_id : (`PRD-${order.lead_id || order.order_id}`);
 
-      // 1. Call context update function
+      // Execute order/lead closure, production closure, and editor assignment completion in parallel (eliminates redundant triple-writes)
+      const closeTasks: Promise<any>[] = [];
       if (updateOrderStage) {
-        await updateOrderStage(order.order_id, 'Order Closed');
+        closeTasks.push(updateOrderStage(order.order_id, 'Order Closed'));
+      } else if (supabaseClient) {
+        const timestamp = new Date().toISOString();
+        const userName = currentUserName || 'Business Owner';
+        closeTasks.push((async () => {
+          const { error: errOrd } = await supabaseClient
+            .from('orders')
+            .update({ current_stage: 'Order Closed', updated_by: userName, updated_at: timestamp })
+            .eq('order_id', order.order_id);
+          if (errOrd) throw new Error("Orders update error: " + errOrd.message);
+        })());
+        const targetLeadId = order.lead_id || order.order_id;
+        if (targetLeadId) {
+          closeTasks.push((async () => {
+            const { error: errLead } = await supabaseClient
+              .from('leads')
+              .update({ status: 'Order Closed', current_status: 'Order Closed', updated_by: userName, updated_at: timestamp })
+              .eq('lead_id', targetLeadId);
+            if (errLead) throw new Error("Leads update error: " + errLead.message);
+          })());
+        }
       }
 
       if (updateProduction) {
-        await updateProduction(targetProdId, {
-          editing_status: 'Order Closed',
-          production_status: 'Order Closed',
-          current_status: 'Order Closed',
-          remarks: `Final Approval granted & Order Closed by Business Owner (${currentUserName || 'Business Owner'}) on ${formatDateDDMMYY(new Date())}`
-        } as any);
+        closeTasks.push(
+          updateProduction(targetProdId, {
+            editing_status: 'Order Closed',
+            production_status: 'Order Closed',
+            current_status: 'Order Closed',
+            remarks: `Final Approval granted & Order Closed by Business Owner (${currentUserName || 'Business Owner'}) on ${formatDateDDMMYY(new Date())}`
+          } as any)
+        );
+      } else if (supabaseClient) {
+        closeTasks.push((async () => {
+          const { error: errProd } = await supabaseClient
+            .from('production')
+            .update({ editing_status: 'Order Closed', production_status: 'Order Closed', current_status: 'Order Closed' })
+            .eq('production_id', targetProdId);
+          if (errProd) console.warn("[handleApproveAndCloseOrder] production update warning:", errProd);
+        })());
       }
 
-      // 2. Direct Supabase update to ensure database persistence
       if (supabaseClient) {
-        const timestamp = new Date().toISOString();
-        const userName = currentUserName || 'Business Owner';
-
-        const { error: errOrd } = await supabaseClient
-          .from('orders')
-          .update({ current_stage: 'Order Closed', updated_by: userName, updated_at: timestamp })
-          .eq('order_id', order.order_id);
-        if (errOrd) throw new Error("Orders update error: " + errOrd.message);
-
-        const targetLeadId = order.lead_id || order.order_id;
-        if (targetLeadId) {
-          const { error: errLead } = await supabaseClient
-            .from('leads')
-            .update({ status: 'Order Closed', current_status: 'Order Closed', updated_by: userName, updated_at: timestamp })
-            .eq('lead_id', targetLeadId);
-          if (errLead) throw new Error("Leads update error: " + errLead.message);
-        }
-
-        const { error: errProd } = await supabaseClient
-          .from('production')
-          .update({ editing_status: 'Order Closed', production_status: 'Order Closed', current_status: 'Order Closed' })
-          .eq('production_id', targetProdId);
-        if (errProd) console.warn("[handleApproveAndCloseOrder] production update warning:", errProd);
-
-        const { error: errEa } = await supabaseClient
-          .from('editor_assignments')
-          .update({ status: 'Completed' })
-          .eq('production_id', targetProdId);
-        if (errEa) console.warn("[handleApproveAndCloseOrder] editor_assignments update warning:", errEa);
+        closeTasks.push((async () => {
+          const { error: errEa } = await supabaseClient
+            .from('editor_assignments')
+            .update({ status: 'Completed' })
+            .eq('production_id', targetProdId);
+          if (errEa) console.warn("[handleApproveAndCloseOrder] editor_assignments update warning:", errEa);
+        })());
       }
+
+      await Promise.all(closeTasks);
 
       if (logActivity) {
         logActivity(
@@ -2392,18 +2412,6 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
           'Business Owner Review',
           'Order Closed'
         );
-      }
-
-      // Optimistically update local states immediately via updateOrderStage and refreshData
-      if (updateOrderStage) {
-        await updateOrderStage(order.order_id, 'Order Closed');
-      }
-      if (typeof setProduction === 'function') {
-        setProduction((prev: any[]) => (prev || []).map((p: any) => 
-          (p.order_id === order.order_id || p.tracking_id === order.lead_id || p.production_id === targetProdId)
-            ? { ...p, editing_status: 'Order Closed', production_status: 'Order Closed', current_status: 'Order Closed' }
-            : p
-        ));
       }
 
       setApprovalFeedback(`Order ${order.order_id} (${order.customer_name}) has been successfully approved and closed.`);
@@ -2425,41 +2433,54 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
 
   // Handle Reject Back to Production
   const handleRejectBackToProduction = async (order: Order) => {
-    const prod = production.find(p => p.tracking_id === order.lead_id || p.order_id === order.lead_id || p.tracking_id === order.order_id || p.order_id === order.order_id);
-    
-    if (updateOrderStage) {
-      await updateOrderStage(order.order_id, 'Production' as any);
-    }
-    
-    if (prod && updateProduction) {
-      await updateProduction(prod.production_id, {
-        editing_status: 'Assigned Editor' as any,
-        production_status: 'In Progress' as any,
-        remarks: `Rejected back to Production by Business Owner (${currentUserName || 'Business Owner'}) on ${formatDateDDMMYY(new Date())}`
-      });
-      
-      if (supabaseClient) {
-        await supabaseClient
-          .from('editor_assignments')
-          .update({ status: 'Assigned' })
-          .eq('production_id', prod.production_id);
+    if (!order || !order.order_id) return;
+    if (inFlightClosingOrderRef.current.has(order.order_id)) return;
+    inFlightClosingOrderRef.current.add(order.order_id);
+
+    try {
+      const prod = production.find(p => p.tracking_id === order.lead_id || p.order_id === order.lead_id || p.tracking_id === order.order_id || p.order_id === order.order_id);
+      const rejectTasks: Promise<any>[] = [];
+
+      if (updateOrderStage) {
+        rejectTasks.push(updateOrderStage(order.order_id, 'Production' as any));
       }
-    }
+      if (prod && updateProduction) {
+        rejectTasks.push(updateProduction(prod.production_id, {
+          editing_status: 'Assigned Editor' as any,
+          production_status: 'In Progress' as any,
+          remarks: `Rejected back to Production by Business Owner (${currentUserName || 'Business Owner'}) on ${formatDateDDMMYY(new Date())}`
+        }));
+      }
+      if (prod && supabaseClient) {
+        rejectTasks.push(
+          supabaseClient
+            .from('editor_assignments')
+            .update({ status: 'Assigned' })
+            .eq('production_id', prod.production_id) as unknown as Promise<any>
+        );
+      }
 
-    if (logActivity) {
-      logActivity(
-        `Order ${order.order_id} rejected and sent back to production by Business Owner.`,
-        'Business Owner',
-        order.order_id,
-        'Business Owner Review',
-        'Production'
-      );
-    }
+      if (rejectTasks.length > 0) {
+        await Promise.all(rejectTasks);
+      }
 
-    setApprovalFeedback(`Order ${order.order_id} has been rejected back to production.`);
-    setReviewModalOrder(null);
-    setCalendarEventModal(null);
-    setTimeout(() => setApprovalFeedback(null), 5000);
+      if (logActivity) {
+        logActivity(
+          `Order ${order.order_id} rejected and sent back to production by Business Owner.`,
+          'Business Owner',
+          order.order_id,
+          'Business Owner Review',
+          'Production'
+        );
+      }
+
+      setApprovalFeedback(`Order ${order.order_id} has been rejected back to production.`);
+      setReviewModalOrder(null);
+      setCalendarEventModal(null);
+      setTimeout(() => setApprovalFeedback(null), 5000);
+    } finally {
+      inFlightClosingOrderRef.current.delete(order.order_id);
+    }
   };
 
   return (
@@ -5674,23 +5695,7 @@ const ReviewAndCloseModal: React.FC<ReviewAndCloseModalProps> = ({
     }
   };
 
-  useEffect(() => {
-    document.body.style.overflow = 'hidden';
-    document.documentElement.style.overflow = 'hidden';
-
-    return () => {
-      document.body.style.overflow = '';
-      document.body.style.height = '';
-      document.body.style.minHeight = '';
-      document.body.style.position = '';
-      document.body.style.padding = '';
-      document.body.style.margin = '';
-      document.body.style.width = '';
-      document.documentElement.style.overflow = '';
-      document.documentElement.style.height = '';
-      document.documentElement.style.minHeight = '';
-    };
-  }, []);
+  // Background scroll lock is managed centrally by modalViewportHandler
 
   const lead = (leads || []).find(l => l && (order && (l.lead_id === order.lead_id || l.lead_id === order.order_id)));
   const prod = (production || []).find(p => p && (order && (p.tracking_id === order.lead_id || p.order_id === order.lead_id || p.tracking_id === order.order_id || p.order_id === order.order_id)));
@@ -6250,22 +6255,7 @@ const UnlockRequestReviewModal: React.FC<UnlockRequestReviewModalProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const isBusyRef = useRef(false);
 
-  useEffect(() => {
-    document.body.style.overflow = 'hidden';
-    document.documentElement.style.overflow = 'hidden';
-    return () => {
-      document.body.style.overflow = '';
-      document.body.style.height = '';
-      document.body.style.minHeight = '';
-      document.body.style.position = '';
-      document.body.style.padding = '';
-      document.body.style.margin = '';
-      document.body.style.width = '';
-      document.documentElement.style.overflow = '';
-      document.documentElement.style.height = '';
-      document.documentElement.style.minHeight = '';
-    };
-  }, []);
+  // Background scroll lock is managed centrally by modalViewportHandler
 
   const handleApproveClick = async () => {
     if (isBusyRef.current || isApproving || isRejecting) return;
@@ -6427,22 +6417,7 @@ const CalendarEventDetailModal: React.FC<CalendarEventDetailModalProps> = ({
   const { leads, staffAssignments } = useRole();
   const [selectedIdx, setSelectedIdx] = useState(0);
 
-  useEffect(() => {
-    document.body.style.overflow = 'hidden';
-    document.documentElement.style.overflow = 'hidden';
-    return () => {
-      document.body.style.overflow = '';
-      document.body.style.height = '';
-      document.body.style.minHeight = '';
-      document.body.style.position = '';
-      document.body.style.padding = '';
-      document.body.style.margin = '';
-      document.body.style.width = '';
-      document.documentElement.style.overflow = '';
-      document.documentElement.style.height = '';
-      document.documentElement.style.minHeight = '';
-    };
-  }, []);
+  // Background scroll lock is managed centrally by modalViewportHandler
 
   if (typeof document === 'undefined') return null;
 

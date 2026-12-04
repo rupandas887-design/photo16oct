@@ -105,7 +105,7 @@ export const OwnerOperationsDetailed: React.FC = () => {
         />
         <CameraLensStatsCard
           label="Completion Rate"
-          val={metrics.completionRate}
+          val={Number(metrics.completionRate)}
           isPercentage={true}
           theme="emerald"
           trendText="Operational Efficiency"

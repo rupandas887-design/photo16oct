@@ -41,7 +41,7 @@ import { AddressAutocomplete } from './AddressAutocomplete';
 import { TimePicker12Hour } from './TimePicker12Hour';
 import { jsPDF } from 'jspdf';
 import { SearchablePackageSelect } from './sales/SearchablePackageSelect';
-import { fetchAndResolveLatestPaymentData, verifyAndFormatLeadPackagePayload } from './SalesUtils';
+import { fetchAndResolveLatestPaymentData, verifyAndFormatLeadPackagePayload, getStep3FinalQuotationAmount, checkIsLeadCrmLocked, parseTeamMembersJsonToRecord, parseDeliverablesJsonToRecord } from './SalesUtils';
 
 interface LocalEditableInputProps {
   value: string;
@@ -2067,6 +2067,7 @@ export const SalesModule: React.FC<SalesModuleProps> = ({ activeSubTab: external
 
   // Toggle modes
   const [internalTab, setInternalTab] = useState<'list' | 'create' | 'profiles' | 'packages' | 'calendar'>('list');
+  const [filterEventDateOption, setFilterEventDateOption] = useState<'all' | 'most_recent' | 'last_event' | ''>('');
   const activeTab = externalActiveTab || internalTab;
   const setActiveTab = externalSetActiveTab || setInternalTab;
 
@@ -3170,18 +3171,7 @@ export const SalesModule: React.FC<SalesModuleProps> = ({ activeSubTab: external
   const [showConfirmModal, setShowConfirmModal] = useState(false);
   const [isCustomerInfoExpanded, setIsCustomerInfoExpanded] = useState(true);
 
-  // Manage scroll locking when Booking Confirmation modal is active
-  useEffect(() => {
-    if (showConfirmModal) {
-      // Prevent background dashboard scrolling while modal is active
-      const originalOverflow = document.body.style.overflow;
-      document.body.style.overflow = 'hidden';
-
-      return () => {
-        document.body.style.overflow = originalOverflow;
-      };
-    }
-  }, [showConfirmModal]);
+  // Background scroll lock for modals is managed centrally by modalViewportHandler
   const [confirmForm, setConfirmForm] = useState<{
     package_name: string;
     quotation_amount: number;
@@ -3599,9 +3589,9 @@ export const SalesModule: React.FC<SalesModuleProps> = ({ activeSubTab: external
           localStorage.removeItem(`erp_quote_services_${leadId}`);
         } catch (e) {}
 
-        // Global refresh
+        // Non-blocking background refresh
         if (refreshData) {
-          await refreshData();
+          refreshData().catch((e) => console.warn('[SalesModule saveStep3DataRealtime] Background refresh warning:', e));
         }
 
         setStep3AutoSaveStatus('saved');
@@ -4297,48 +4287,6 @@ export const SalesModule: React.FC<SalesModuleProps> = ({ activeSubTab: external
     if (!isModalOpen) return;
 
     triggerAutoScrollAndFocus('#add_edit_package_modal', 150);
-
-    const scrollY = window.scrollY || window.pageYOffset || document.documentElement.scrollTop || 0;
-    const originalBodyOverflow = document.body.style.overflow;
-    const originalHtmlOverflow = document.documentElement.style.overflow;
-
-    document.body.style.overflow = 'hidden';
-    document.documentElement.style.overflow = 'hidden';
-
-    const handleWheel = (e: WheelEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (!target) return;
-      const scrollBody = target.closest('#add_edit_package_modal_body') as HTMLElement | null;
-      if (!scrollBody) {
-        e.preventDefault();
-        return;
-      }
-      const isAtTop = scrollBody.scrollTop <= 0 && e.deltaY < 0;
-      const isAtBottom = scrollBody.scrollTop + scrollBody.clientHeight >= scrollBody.scrollHeight - 1 && e.deltaY > 0;
-      if (isAtTop || isAtBottom) {
-        e.preventDefault();
-      }
-    };
-
-    const handleTouchMove = (e: TouchEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (!target) return;
-      const scrollBody = target.closest('#add_edit_package_modal_body') as HTMLElement | null;
-      if (!scrollBody) {
-        e.preventDefault();
-      }
-    };
-
-    window.addEventListener('wheel', handleWheel, { passive: false });
-    window.addEventListener('touchmove', handleTouchMove, { passive: false });
-
-    return () => {
-      window.removeEventListener('wheel', handleWheel);
-      window.removeEventListener('touchmove', handleTouchMove);
-      document.body.style.overflow = originalBodyOverflow;
-      document.documentElement.style.overflow = originalHtmlOverflow;
-      window.scrollTo(0, scrollY);
-    };
   }, [isAddFormOpen, editingPackage]);
 
   React.useEffect(() => {
@@ -5520,18 +5468,15 @@ export const SalesModule: React.FC<SalesModuleProps> = ({ activeSubTab: external
           <div>
             {currentEvents && currentEvents.length > 0 ? (
               currentEvents.map((event, eventIdx) => {
-                const eventKey = `${selectedPkgId}_${event.id}`;
-                const nameKey = `${selectedPkgId}_${event.event_name || event.event_type || 'Unnamed Event'}`;
-                const customKey = `Custom Package_${event.id}`;
-                const customNameKey = `Custom Package_${event.event_name || event.event_type || 'Unnamed Event'}`;
-                const customLowerKey = `custom_package_${event.id}`;
-                const customLowerNameKey = `custom_package_${event.event_name || event.event_type || 'Unnamed Event'}`;
-
                 const isMulti = currentEvents && currentEvents.length > 1;
                 const evId = String(event.id || event.event_id || `EV-${eventIdx + 1}`);
                 const eventKey = `${selectedPkgId}_${evId}`;
+                const nameKey = `${selectedPkgId}_${event.event_name || event.event_type || 'Unnamed Event'}`;
                 const altKey = `Custom Package_${evId}`;
                 const customKey = `custom_package_${evId}`;
+                const customNameKey = `Custom Package_${event.event_name || event.event_type || 'Unnamed Event'}`;
+                const customLowerKey = `custom_package_${event.id}`;
+                const customLowerNameKey = `custom_package_${event.event_name || event.event_type || 'Unnamed Event'}`;
 
                 const directTm = event.team_members || event.inclusions || event.Team_Members || event.team_members_included;
                 const parsedDirectTm = directTm ? (Array.isArray(directTm) ? directTm.map((m: any) => {
@@ -5621,7 +5566,6 @@ export const SalesModule: React.FC<SalesModuleProps> = ({ activeSubTab: external
                 const startTimeStr = event.event_start_time ? convertTo12Hour(event.event_start_time) : 'N/A';
                 const endTimeStr = event.event_end_time ? convertTo12Hour(event.event_end_time) : 'N/A';
                 const guestPaxVal = event.guest_pax !== '' && event.guest_pax !== null && event.guest_pax !== undefined ? event.guest_pax : 'N/A';
-                const isMulti = currentEvents && currentEvents.length > 1;
                 const specificEventLocation = (event.event_location || (event as any).location || (event as any).venue_address || (event as any).venue || (event as any).event_venue || '').trim();
                 const eventLocationDisplay = specificEventLocation || (!isMulti ? (wizardLeadData.event_location || selectedLead?.event_location || 'N/A') : 'N/A');
 
@@ -14268,6 +14212,7 @@ export const SalesModule: React.FC<SalesModuleProps> = ({ activeSubTab: external
                                     const isMulti = crmEvents && crmEvents.length > 1;
                                     const evId = String(event.id || event.event_id || `EV-${eventIdx + 1}`);
                                     const eventKey = `${selectedPkgId}_${evId}`;
+                                    const nameKey = `${selectedPkgId}_${event.event_name || event.event_type || 'Unnamed Event'}`;
                                     const altKey = `Custom Package_${evId}`;
                                     const customKey = `custom_package_${evId}`;
 
@@ -14359,7 +14304,6 @@ export const SalesModule: React.FC<SalesModuleProps> = ({ activeSubTab: external
                                     const startTimeStr = event.event_start_time ? convertTo12Hour(event.event_start_time) : 'N/A';
                                     const endTimeStr = event.event_end_time ? convertTo12Hour(event.event_end_time) : 'N/A';
                                     const guestPaxVal = event.guest_pax !== '' && event.guest_pax !== null && event.guest_pax !== undefined ? event.guest_pax : 'N/A';
-                                    const isMulti = crmEvents && crmEvents.length > 1;
                                     const specificEventLocation = (event.event_location || (event as any).location || (event as any).venue_address || (event as any).venue || (event as any).event_venue || '').trim();
                                     const eventLocationDisplay = specificEventLocation || (!isMulti ? (wizardLeadData.event_location || selectedLead?.event_location || 'N/A') : 'N/A');
 

@@ -12,6 +12,7 @@ import { AddNoteModal } from './AddNoteModal';
 import { ListSortFilter, SortOrder } from './ui/ListSortFilter';
 import * as utils from '../utils';
 import { formatDateDDMMYY, formatTime12Hour, formatISTTimestamp, formatISTDate, formatISTTime12Hour, processAndCompressImage } from '../utils';
+import { fetchWithTimeout, withTimeout } from '../utils/asyncTimeout';
 
 const formatDateDMY = (dateStr?: string | null): string => {
   if (!dateStr || dateStr === '—') return '—';
@@ -543,42 +544,10 @@ const StaffEquipmentDetailsCell = ({ b, proofStatus }: { b: any, proofStatus: an
   const buttonRef = useRef<HTMLButtonElement>(null);
   const [coords, setCoords] = useState({ top: 0, left: 0, openUpward: false });
 
-  const hasEquipment = b.equipmentItems && b.equipmentItems.length > 0;
-  
-  if (!hasEquipment) {
-    return (
-      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-zinc-800/80 text-zinc-400 border border-zinc-700 text-xs font-bold font-mono">
-        Not Assigned
-      </span>
-    );
-  }
-
-  const handleToggle = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (!isOpen && buttonRef.current) {
-      const rect = buttonRef.current.getBoundingClientRect();
-      const popupWidth = 320;
-      const left = Math.min(
-        Math.max(12, rect.left + rect.width / 2 - popupWidth / 2),
-        window.innerWidth - popupWidth - 12
-      );
-      const spaceBelow = window.innerHeight - rect.bottom;
-      const spaceAbove = rect.top;
-      const openUpward = spaceBelow < 280 && spaceAbove > spaceBelow;
-      
-      setCoords({
-        left,
-        top: openUpward ? rect.top - 6 : rect.bottom + 6,
-        openUpward
-      });
-      setIsOpen(true);
-    } else {
-      setIsOpen(false);
-    }
-  };
+  const hasEquipment = Boolean(b.equipmentItems && b.equipmentItems.length > 0);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen || !hasEquipment) return;
     const handleOutside = (e: MouseEvent | TouchEvent) => {
       const target = e.target;
       if (!target || !(target instanceof Node)) return;
@@ -628,7 +597,39 @@ const StaffEquipmentDetailsCell = ({ b, proofStatus }: { b: any, proofStatus: an
       window.removeEventListener('scroll', handleScrollOrResize, { capture: true });
       window.removeEventListener('resize', handleScrollOrResize);
     };
-  }, [isOpen, b.orderId, b.key]);
+  }, [isOpen, hasEquipment, b.orderId, b.key]);
+
+  if (!hasEquipment) {
+    return (
+      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-zinc-800/80 text-zinc-400 border border-zinc-700 text-xs font-bold font-mono">
+        Not Assigned
+      </span>
+    );
+  }
+
+  const handleToggle = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!isOpen && buttonRef.current) {
+      const rect = buttonRef.current.getBoundingClientRect();
+      const popupWidth = 320;
+      const left = Math.min(
+        Math.max(12, rect.left + rect.width / 2 - popupWidth / 2),
+        window.innerWidth - popupWidth - 12
+      );
+      const spaceBelow = window.innerHeight - rect.bottom;
+      const spaceAbove = rect.top;
+      const openUpward = spaceBelow < 280 && spaceAbove > spaceBelow;
+      
+      setCoords({
+        left,
+        top: openUpward ? rect.top - 6 : rect.bottom + 6,
+        openUpward
+      });
+      setIsOpen(true);
+    } else {
+      setIsOpen(false);
+    }
+  };
 
   const eqStatusText = proofStatus.isHandoverComplete ? 'Handed Over' : proofStatus.assetImageUploaded ? 'Received' : 'Assigned';
 
@@ -917,6 +918,7 @@ export const StaffModule: React.FC = () => {
   const photoModalScrollRef = useRef<HTMLDivElement>(null);
   const photoModalRef = useRef<HTMLDivElement>(null);
   const calendarModalScrollRef = useRef<HTMLDivElement>(null);
+  const submittingLockRef = useRef(false);
 
   const [selectedBookingDetails, setSelectedBookingDetails] = useState<any | null>(null);
   const [photoModalData, setPhotoModalData] = useState<{
@@ -927,26 +929,13 @@ export const StaffModule: React.FC = () => {
   const [calendarModalDate, setCalendarModalDate] = useState<string | null>(null);
   const [submitError, setSubmitError] = useState<{ title: string; message: string; details?: string[] } | null>(null);
 
-  // Lock background body scroll and auto-scroll modals to top when active
+  // Auto-scroll modal bodies to top when opened (body lock managed centrally by modalViewportHandler)
   useEffect(() => {
-    if (photoModalData) {
-      document.body.style.overflow = 'hidden';
-      if (photoModalScrollRef.current) {
-        photoModalScrollRef.current.scrollTop = 0;
-      }
-    } else if (calendarModalDate) {
-      document.body.style.overflow = 'hidden';
-      if (calendarModalScrollRef.current) {
-        calendarModalScrollRef.current.scrollTop = 0;
-      }
-    } else if (selectedBookingDetails) {
-      document.body.style.overflow = 'hidden';
-    } else {
-      document.body.style.overflow = '';
+    if (photoModalData && photoModalScrollRef.current) {
+      photoModalScrollRef.current.scrollTop = 0;
+    } else if (calendarModalDate && calendarModalScrollRef.current) {
+      calendarModalScrollRef.current.scrollTop = 0;
     }
-    return () => {
-      document.body.style.overflow = '';
-    };
   }, [selectedBookingDetails, photoModalData, calendarModalDate]);
 
   // Ensure modal scroll position is reset to top when opened
@@ -1028,6 +1017,36 @@ export const StaffModule: React.FC = () => {
             }
           }
         }
+      }
+
+      // 2. Fallback to leadEquipmentHistory 'Assigned' records for this exact order + staff when sa.equipment was previously null
+      if (eqNames.length === 0 && leadEquipmentHistory && leadEquipmentHistory.length > 0 && orderIdStr) {
+        const targetAsgnId = saObj?.assignment_id || '';
+        const targetEvId = saObj?.event_id || evObj?.id || '';
+        const proofLabelSet = new Set([
+          'asset collection photo proof', 'asset collection', 'event start', 'event start photo proof',
+          'event end photo proof', 'event completion photo proof', 'event complete',
+          'equipment handover', 'equipment handover photo proof', 'asset return photo proof',
+          'raw footage verification', 'footage handover'
+        ]);
+        leadEquipmentHistory.forEach((h: any) => {
+          if (h.order_id !== orderIdStr && (!leadIdStr || h.lead_id !== leadIdStr)) return;
+          const eqName = String(h.equipment_name || '').trim();
+          if (!eqName || proofLabelSet.has(eqName.toLowerCase())) return;
+          const st = String(h.equipment_status || '').toLowerCase();
+          if (st && st !== 'assigned' && st !== 'equipment received' && st !== 'in use') return;
+          let parsed: any = {};
+          if (h.remarks && typeof h.remarks === 'string' && h.remarks.startsWith('{')) {
+            try { parsed = JSON.parse(h.remarks); } catch (_) {}
+          }
+          const hAsgn = h.assignment_id || parsed.assignment_id || '';
+          if (targetAsgnId && hAsgn && hAsgn !== targetAsgnId) return;
+          const hEv = h.event_id || parsed.event_id || '';
+          if (targetEvId && targetEvId !== 'ev' && targetEvId !== 'gen' && hEv && hEv !== 'ev' && hEv !== 'gen' && hEv !== targetEvId) return;
+          const assignedTo = String(h.assigned_to_name || h.returned_by || parsed.staff_name || '').trim().toLowerCase();
+          if (assignedTo && assignedTo !== normName && !assignedTo.includes(normName) && !normName.includes(assignedTo)) return;
+          eqNames.push(eqName);
+        });
       }
 
       // Filter invalid placeholders
@@ -1476,7 +1495,7 @@ export const StaffModule: React.FC = () => {
     // Strictly sort all assigned bookings Latest -> Oldest
     deduplicatedBookings.sort(sortBookingsLatestFirst);
     setActiveBookings(deduplicatedBookings);
-  }, [leads, orders, operations, staffAssignments, staffName, staff, equipment, staffStatuses]);
+  }, [leads, orders, operations, staffAssignments, leadEquipmentHistory, staffName, staff, equipment, staffStatuses]);
 
   // Helper to safely upload base64 images without throwing SyntaxError on HTML server error responses
   const safeUploadImage = async (base64Url: string, fileName: string): Promise<string> => {
@@ -1516,12 +1535,16 @@ export const StaffModule: React.FC = () => {
         
         const blob = new Blob(byteArrays, { type: resolvedMime });
 
-        const { data, error } = await supabaseClient.storage
-          .from('img')
-          .upload(finalFileName, blob, {
-            contentType: resolvedMime,
-            upsert: true
-          });
+        const { data, error } = await withTimeout(
+          supabaseClient.storage
+            .from('img')
+            .upload(finalFileName, blob, {
+              contentType: resolvedMime,
+              upsert: true
+            }),
+          25000,
+          'Image upload'
+        );
 
         if (!error && data) {
           const { data: publicData } = supabaseClient.storage
@@ -1536,19 +1559,15 @@ export const StaffModule: React.FC = () => {
       console.warn("[UploadProof] Direct client-side upload failed, falling back to server API...", clientUploadErr);
     }
 
-    // 2. Fallback to server API with 8s timeout controller
+    // 2. Fallback to server API with bounded 25s timeout
     try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 8000);
-
-      const uploadRes = await fetch('/api/upload-proof', {
+      const uploadRes = await fetchWithTimeout('/api/upload-proof', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ base64: base64Url, fileName: finalFileName, contentType: resolvedMime, bucketName: 'img' }),
-        signal: controller.signal
-      });
-      clearTimeout(timeoutId);
+        body: JSON.stringify({ base64: base64Url, fileName: finalFileName, contentType: resolvedMime, bucketName: 'img' })
+      }, 25000);
       
+      let serverErrMsg = `Storage upload failed (HTTP ${uploadRes.status})`;
       if (uploadRes.ok) {
         const text = await uploadRes.text();
         try {
@@ -1556,17 +1575,22 @@ export const StaffModule: React.FC = () => {
           if (uploadData && uploadData.success && uploadData.publicUrl) {
             return uploadData.publicUrl;
           }
+          if (uploadData?.error) serverErrMsg = uploadData.error;
+        } catch (e) {}
+      } else {
+        try {
+          const errJson = await uploadRes.json();
+          if (errJson?.error) serverErrMsg = errJson.error;
         } catch (e) {}
       }
-    } catch (proxyErr) {
-      console.warn("[UploadProof] Server API upload failed or timed out", proxyErr);
+      throw new Error(serverErrMsg);
+    } catch (proxyErr: any) {
+      console.error("[UploadProof] Server API upload failed or timed out", proxyErr);
+      throw new Error(proxyErr?.message || 'Image upload to storage failed. Please check your connection and try again.');
     }
-
-    // Fallback: Return base64 data URI if storage uploads fail so user submission succeeds
-    return base64Url;
   };
 
-  // Close Photo Verification Modal and cleanly reset state & body scroll
+  // Close Photo Verification Modal and cleanly reset state
   const closePhotoModal = () => {
     setPhotoModalData(null);
     setModalPhotos({});
@@ -1575,7 +1599,7 @@ export const StaffModule: React.FC = () => {
     setUploadingItemKey(null);
     setSubmitError(null);
     setIsSubmitting(false);
-    document.body.style.overflow = '';
+    submittingLockRef.current = false;
   };
 
   // Open Equipment Photo Verification Modal
@@ -1630,7 +1654,20 @@ export const StaffModule: React.FC = () => {
       return true;
     });
 
-    for (const h of relevantHistory) {
+    // Sort oldest -> newest so the latest uploaded/replaced photo always wins
+    const sortedRelevantHistory = [...relevantHistory].sort((a, b) => {
+      const getTs = (rec: any) => {
+        let p: any = {};
+        try {
+          if (rec.remarks && typeof rec.remarks === 'string' && rec.remarks.startsWith('{')) p = JSON.parse(rec.remarks);
+        } catch (_) {}
+        const t = p.uploaded_at || rec.returned_at || rec.created_at;
+        return t ? new Date(t).getTime() : 0;
+      };
+      return getTs(a) - getTs(b);
+    });
+
+    for (const h of sortedRelevantHistory) {
       let photoUrl = '';
       let parsedRemarks: any = {};
       try {
@@ -1731,15 +1768,23 @@ export const StaffModule: React.FC = () => {
     });
 
     if (saRecord) {
+      let saProofsObj: any = {};
+      if (saRecord.proofs) {
+        try {
+          saProofsObj = typeof saRecord.proofs === 'string' ? JSON.parse(saRecord.proofs) : saRecord.proofs;
+        } catch (_) {}
+      }
       if (stage === 'Equipment Handover') {
-        if (saRecord.equipment_handover_photo && saRecord.equipment_handover_photo !== saRecord.equipment_received_photo) {
-          existingPhotos['Equipment Handover Photo Proof'] = saRecord.equipment_handover_photo;
-          existingPhotos['Equipment Handover Image'] = saRecord.equipment_handover_photo;
-          existingPhotos['Asset Return Photo Proof'] = saRecord.equipment_handover_photo;
-          if (saRecord.equipment_handover_time) {
-            existingTimestamps['Equipment Handover Photo Proof'] = saRecord.equipment_handover_time;
-            existingTimestamps['Equipment Handover Image'] = saRecord.equipment_handover_time;
-            existingTimestamps['Asset Return Photo Proof'] = saRecord.equipment_handover_time;
+        const savedHandoverPhoto = saRecord.equipment_handover_photo || saProofsObj?.equipment_handover_photo || null;
+        const savedHandoverTime = (saRecord as any).equipment_handover_time || saProofsObj?.equipment_handover_time || null;
+        if (savedHandoverPhoto && savedHandoverPhoto !== saRecord.equipment_received_photo) {
+          existingPhotos['Equipment Handover Photo Proof'] = savedHandoverPhoto;
+          existingPhotos['Equipment Handover Image'] = savedHandoverPhoto;
+          existingPhotos['Asset Return Photo Proof'] = savedHandoverPhoto;
+          if (savedHandoverTime) {
+            existingTimestamps['Equipment Handover Photo Proof'] = savedHandoverTime;
+            existingTimestamps['Equipment Handover Image'] = savedHandoverTime;
+            existingTimestamps['Asset Return Photo Proof'] = savedHandoverTime;
           }
         }
       } else if (stage === 'Event Complete') {
@@ -1750,33 +1795,37 @@ export const StaffModule: React.FC = () => {
           }
         }
       } else if (stage === 'Event Start' || stage === 'Equipment Received') {
-        if (saRecord.equipment_received_photo) {
-          existingPhotos['Asset Collection Photo Proof'] = saRecord.equipment_received_photo;
-          existingPhotos['Equipment Received Image'] = saRecord.equipment_received_photo;
-          existingPhotos['Equipment Received / Asset Picture'] = saRecord.equipment_received_photo;
-          if (saRecord.equipment_received_time) {
-            existingTimestamps['Asset Collection Photo Proof'] = saRecord.equipment_received_time;
-            existingTimestamps['Equipment Received Image'] = saRecord.equipment_received_time;
-            existingTimestamps['Equipment Received / Asset Picture'] = saRecord.equipment_received_time;
+        const savedRecPhoto = saRecord.equipment_received_photo || saProofsObj?.equipment_received_photo || null;
+        const savedRecTime = (saRecord as any).equipment_received_time || saProofsObj?.equipment_received_time || null;
+        if (savedRecPhoto) {
+          existingPhotos['Asset Collection Photo Proof'] = savedRecPhoto;
+          existingPhotos['Equipment Received Image'] = savedRecPhoto;
+          existingPhotos['Equipment Received / Asset Picture'] = savedRecPhoto;
+          if (savedRecTime) {
+            existingTimestamps['Asset Collection Photo Proof'] = savedRecTime;
+            existingTimestamps['Equipment Received Image'] = savedRecTime;
+            existingTimestamps['Equipment Received / Asset Picture'] = savedRecTime;
           }
         }
-        if (saRecord.event_start_photo) {
-          existingPhotos['Event Start Photo Proof'] = saRecord.event_start_photo;
-          existingPhotos['Event Start Image'] = saRecord.event_start_photo;
-          if (saRecord.event_start_time) {
-            existingTimestamps['Event Start Photo Proof'] = saRecord.event_start_time;
-            existingTimestamps['Event Start Image'] = saRecord.event_start_time;
+        const savedStartPhoto = saRecord.event_start_photo || saProofsObj?.event_start_photo || null;
+        const savedStartTime = saRecord.event_start_time || saProofsObj?.event_start_time || null;
+        if (savedStartPhoto) {
+          existingPhotos['Event Start Photo Proof'] = savedStartPhoto;
+          existingPhotos['Event Start Image'] = savedStartPhoto;
+          if (savedStartTime) {
+            existingTimestamps['Event Start Photo Proof'] = savedStartTime;
+            existingTimestamps['Event Start Image'] = savedStartTime;
           }
         }
       }
     }
 
-    // Check local staffProofs fallback (strictly for this staff member's key and matching stage)
+    // Check local staffProofs fallback ONLY when database records did not already supply a photo
     const staffKey = `${booking.orderId}_${booking.eventId || 'ev'}_${booking.assignmentId || 'no_asst'}_${staffName.trim().toLowerCase()}`;
     const genKey = `${booking.orderId}_gen_${booking.assignmentId || 'no_asst'}_${staffName.trim().toLowerCase()}`;
     const localProofObj = staffProofs[booking.key] || staffProofs[staffKey] || staffProofs[genKey];
     if (localProofObj) {
-      if (stage === 'Equipment Handover' && localProofObj.equipmentHandoverProofs) {
+      if (stage === 'Equipment Handover' && localProofObj.equipmentHandoverProofs && !existingPhotos['Asset Return Photo Proof']) {
         for (const p of localProofObj.equipmentHandoverProofs) {
           if (p.photoUrl) {
             existingPhotos['Equipment Handover Photo Proof'] = p.photoUrl;
@@ -1926,7 +1975,10 @@ export const StaffModule: React.FC = () => {
         : stage === 'Equipment Handover' ? 'EquipmentHandover'
         : stage.replace(/\s+/g, '_');
       const fileName = `proofs/${booking.orderId || booking.leadId}_${prefix}_${Date.now()}.jpg`;
-      const uploadedUrl = (await safeUploadImage(compressedBase64, fileName)) || compressedBase64;
+      const uploadedUrl = await safeUploadImage(compressedBase64, fileName);
+      if (!uploadedUrl || uploadedUrl.startsWith('data:image')) {
+        throw new Error('Failed to upload image to storage. Please try again.');
+      }
 
       setModalPhotos(prev => {
         const next = { ...prev, [eqName]: uploadedUrl };
@@ -2025,7 +2077,7 @@ export const StaffModule: React.FC = () => {
                 existingProofs = typeof existingSA.proofs === 'string' ? JSON.parse(existingSA.proofs) : existingSA.proofs;
               } catch (e) {}
             }
-            await pushUpdate('staff_assignments', 'assignment_id', targetAssignmentId, {
+            const eqRecUpdRes = await pushUpdate('staff_assignments', 'assignment_id', targetAssignmentId, {
               equipment_received_photo: uploadedUrl,
               equipment_received_time: captureTime,
               proofs: {
@@ -2035,6 +2087,9 @@ export const StaffModule: React.FC = () => {
                 equipment_received_date: captureTime.split('T')[0]
               }
             });
+            if (eqRecUpdRes && eqRecUpdRes.success === false) {
+              throw new Error(eqRecUpdRes.error || 'Failed to save Equipment Received image to database.');
+            }
           }
 
           // Update local staffProofs cache
@@ -2184,8 +2239,9 @@ export const StaffModule: React.FC = () => {
               existingProofs = typeof existingSA.proofs === 'string' ? JSON.parse(existingSA.proofs) : existingSA.proofs;
             } catch (e) {}
           }
-          await pushUpdate('staff_assignments', 'assignment_id', targetAssignmentId, {
+          const handoverUpdRes = await pushUpdate('staff_assignments', 'assignment_id', targetAssignmentId, {
             equipment_handover_photo: uploadedUrl,
+            equipment_handover_to: staffName,
             equipment_handover_time: captureTime,
             equipment_handover_date: captureTime.split('T')[0],
             proofs: {
@@ -2195,6 +2251,9 @@ export const StaffModule: React.FC = () => {
               equipment_handover_date: captureTime.split('T')[0]
             }
           });
+          if (handoverUpdRes && handoverUpdRes.success === false) {
+            throw new Error(handoverUpdRes.error || 'Failed to save Equipment Handover image to database.');
+          }
         }
 
         // Update local staffProofs cache
@@ -2218,9 +2277,9 @@ export const StaffModule: React.FC = () => {
 
         showToast("✓ Equipment Handover photo saved!");
       }
-    } catch (err) {
+    } catch (err: any) {
       console.error('Error processing photo:', err);
-      showToast('❌ Failed to process photo. Please try again.');
+      showToast(`❌ ${err?.message || 'Failed to upload image. Please try again.'}`);
     } finally {
       setUploadingItemKey(null);
     }
@@ -2228,7 +2287,7 @@ export const StaffModule: React.FC = () => {
 
   // Submit Equipment Photos & Update Task Status
   const handleConfirmStatusUpdate = async () => {
-    if (!photoModalData || isSubmitting) return;
+    if (!photoModalData || submittingLockRef.current || isSubmitting) return;
     const { booking, stage } = photoModalData;
     setSubmitError(null);
 
@@ -2260,6 +2319,7 @@ export const StaffModule: React.FC = () => {
         return;
       }
 
+      submittingLockRef.current = true;
       try {
         setIsSubmitting(true);
         const timestamp = new Date().toISOString();
@@ -2466,7 +2526,7 @@ export const StaffModule: React.FC = () => {
 
             if (existingSA) {
               targetAssignmentId = existingSA.assignment_id;
-              await pushUpdate('staff_assignments', 'assignment_id', targetAssignmentId, {
+              const updRes = await pushUpdate('staff_assignments', 'assignment_id', targetAssignmentId, {
                 task_status: 'Event Started',
                 assignment_status: 'Assigned',
                 updated_at: timestamp,
@@ -2475,10 +2535,13 @@ export const StaffModule: React.FC = () => {
                 ...(eqReceivedPhoto ? { equipment_received_photo: eqReceivedPhoto, equipment_received_time: actualEqTime } : {}),
                 ...(startPhotoUrl ? { event_start_photo: startPhotoUrl, event_start_time: actualStartTime } : {})
               });
+              if (updRes && updRes.success === false) {
+                throw new Error(updRes.error || 'Failed to save Event Start status to database.');
+              }
             } else {
               const newAssignmentId = targetAssignmentId || `SA-${booking.orderId}-${booking.eventId || 'ev'}-${Date.now()}`;
               targetAssignmentId = newAssignmentId;
-              await pushInsert('staff_assignments', {
+              const insRes = await pushInsert('staff_assignments', {
                 assignment_id: newAssignmentId,
                 order_id: booking.orderId,
                 lead_id: booking.leadId || null,
@@ -2495,11 +2558,14 @@ export const StaffModule: React.FC = () => {
                 ...(eqReceivedPhoto ? { equipment_received_photo: eqReceivedPhoto, equipment_received_time: actualEqTime } : {}),
                 ...(startPhotoUrl ? { event_start_photo: startPhotoUrl, event_start_time: actualStartTime } : {})
               });
+              if (insRes && insRes.success === false) {
+                throw new Error(insRes.error || 'Failed to create Event Start assignment record in database.');
+              }
             }
 
-            // Insert into dedicated staff_task_submissions audit table
-            try {
-              await pushInsert('staff_task_submissions', {
+            // Run audit submission insert and parent status updates in parallel
+            const eventStartPostTasks: Promise<any>[] = [
+              pushInsert('staff_task_submissions', {
                 assignment_id: targetAssignmentId || null,
                 order_id: booking.orderId,
                 lead_id: booking.leadId || null,
@@ -2514,12 +2580,9 @@ export const StaffModule: React.FC = () => {
                 proof_photos: allProofsToSave,
                 remarks: `Event started by ${staffName} on ${timestamp}`,
                 created_at: timestamp
-              });
-            } catch (subErr) {
-              console.warn('[StaffModule] staff_task_submissions insert fallback note:', subErr);
-            }
+              }).catch(subErr => console.warn('[StaffModule] staff_task_submissions insert fallback note:', subErr))
+            ];
 
-            // Wrap parent status updates safely so minor errors never crash submission
             try {
               const allStaffStatuses = getAllStaffStatusesForOrder(booking.orderId, staffName, 'Event Started', nextStatuses, orders, leads, staffAssignments);
               const currentOrd = orders?.find(o => o.order_id === booking.orderId);
@@ -2534,43 +2597,50 @@ export const StaffModule: React.FC = () => {
                 remarks: `Event Started by ${staffName} on ${timestamp}`
               };
               if (calculatedOverallStage !== currentStage) {
-                 payload.event_status = calculatedOverallStage;
-                 payload.remarks += ` (Parent status updated to ${calculatedOverallStage})`;
+                payload.event_status = calculatedOverallStage;
+                payload.remarks += ` (Parent status updated to ${calculatedOverallStage})`;
               } else {
-                 payload.remarks += ` (Waiting for remaining assigned crew to start)`;
+                payload.remarks += ` (Waiting for remaining assigned crew to start)`;
               }
 
-              await pushUpdate('operations', 'order_id', booking.orderId, payload);
+              eventStartPostTasks.push(
+                pushUpdate('operations', 'order_id', booking.orderId, payload)
+                  .catch(parentErr => console.warn('[StaffModule] Operations update warning on Event Start:', parentErr))
+              );
 
               if (calculatedOverallStage !== currentStage) {
-                await pushUpdate('orders', 'order_id', booking.orderId, {
-                  current_stage: calculatedOverallStage,
-                  updated_by: staffName,
-                  updated_at: timestamp
-                });
+                eventStartPostTasks.push(
+                  pushUpdate('orders', 'order_id', booking.orderId, {
+                    current_stage: calculatedOverallStage,
+                    updated_by: staffName,
+                    updated_at: timestamp
+                  }).catch(parentErr => console.warn('[StaffModule] Orders update warning on Event Start:', parentErr))
+                );
 
                 if (booking.leadId) {
-                  await updateLead(booking.leadId, {
-                    status: calculatedOverallStage as any,
-                    current_status: calculatedOverallStage as any,
-                    updated_by: staffName
-                  });
+                  eventStartPostTasks.push(
+                    updateLead(booking.leadId, {
+                      status: calculatedOverallStage as any,
+                      current_status: calculatedOverallStage as any,
+                      updated_by: staffName
+                    }).catch(parentErr => console.warn('[StaffModule] Lead update warning on Event Start:', parentErr))
+                  );
                 }
               }
             } catch (parentErr) {
-              console.warn('[StaffModule] Parent status update warning on Event Start:', parentErr);
+              console.warn('[StaffModule] Parent status calculation warning on Event Start:', parentErr);
             }
+
+            await Promise.all(eventStartPostTasks);
           }
 
           // Close modal immediately and restore scrolling
           closePhotoModal();
           showToast("✅ Event Started confirmed and saved successfully!");
 
-          try {
-            await refreshData();
-          } catch (e) {
+          refreshData().catch((e) => {
             console.warn('refreshData error ignored:', e);
-          }
+          });
       } catch (error: any) {
         console.error('Error updating Event Start status:', error);
         setSubmitError({
@@ -2582,9 +2652,8 @@ export const StaffModule: React.FC = () => {
           photoModalScrollRef.current.scrollTop = 0;
         }
       } finally {
+        submittingLockRef.current = false;
         setIsSubmitting(false);
-        document.body.style.overflow = '';
-        closePhotoModal();
       }
       return;
     }
@@ -2634,22 +2703,26 @@ export const StaffModule: React.FC = () => {
       return;
     }
 
+    submittingLockRef.current = true;
     try {
       setIsSubmitting(true);
       const timestamp = new Date().toISOString();
       const uploadedProofs: EquipmentProofItem[] = [];
 
       const hasHandoverPhoto = stage === 'Equipment Handover' && hasEquipment && (
-        !!modalPhotos['Equipment Handover Photo Proof'] || !!modalPhotos['Asset Return Photo Proof'] ||
+        !!modalPhotos['Equipment Handover Photo Proof'] ||
+        !!modalPhotos['Equipment Handover Image'] ||
+        !!modalPhotos['Asset Return Photo Proof'] ||
+        !!modalPhotos['Equipment Handover'] ||
         (booking.equipmentItems && booking.equipmentItems.some((eq: any) => !!modalPhotos[`Equipment Handover: ${eq.name}`]))
       );
 
       for (const item of reqItems) {
         let rawUrl = null;
         if (stage === 'Equipment Received') {
-          rawUrl = modalPhotos[item.name] || modalPhotos['Asset Collection Photo Proof'] || modalPhotos['Equipment Received / Asset Picture'];
+          rawUrl = modalPhotos[item.name] || modalPhotos['Asset Collection Photo Proof'] || modalPhotos['Equipment Received Image'] || modalPhotos['Equipment Received / Asset Picture'];
         } else if (stage === 'Equipment Handover') {
-          rawUrl = modalPhotos[item.name] || modalPhotos['Equipment Handover Photo Proof'] || modalPhotos['Asset Return Photo Proof'];
+          rawUrl = modalPhotos[item.name] || modalPhotos['Equipment Handover Photo Proof'] || modalPhotos['Equipment Handover Image'] || modalPhotos['Asset Return Photo Proof'] || modalPhotos['Equipment Handover'];
         } else {
           rawUrl = modalPhotos[item.name];
         }
@@ -2662,7 +2735,7 @@ export const StaffModule: React.FC = () => {
           // Capture exact system timestamp at the moment upload completes
           const itemUploadTime = isNewUpload
             ? new Date().toISOString()
-            : (modalPhotoTimestamps[item.name] || modalPhotoTimestamps['Asset Collection Photo Proof'] || modalPhotoTimestamps['Equipment Handover Photo Proof'] || modalPhotoTimestamps['Event Completion Photo Proof'] || (stage === 'Event Complete' ? booking.eventEndPhotoTime : stage === 'Equipment Handover' ? booking.equipmentHandoverTime : booking.equipmentReceivedTime) || new Date().toISOString());
+            : (modalPhotoTimestamps[item.name] || modalPhotoTimestamps['Asset Collection Photo Proof'] || modalPhotoTimestamps['Equipment Handover Photo Proof'] || modalPhotoTimestamps['Equipment Handover Image'] || modalPhotoTimestamps['Asset Return Photo Proof'] || modalPhotoTimestamps['Event Completion Photo Proof'] || (stage === 'Event Complete' ? booking.eventEndPhotoTime : stage === 'Equipment Handover' ? booking.equipmentHandoverTime : booking.equipmentReceivedTime) || new Date().toISOString());
 
           uploadedProofs.push({
             equipmentName: item.name,
@@ -2676,9 +2749,9 @@ export const StaffModule: React.FC = () => {
       if (uploadedProofs.length === 0) {
         let fallbackPhoto = null;
         if (stage === 'Equipment Received') {
-          fallbackPhoto = modalPhotos['Asset Collection Photo Proof'] || modalPhotos['Equipment Received / Asset Picture'] || modalPhotos['Equipment Received'];
+          fallbackPhoto = modalPhotos['Asset Collection Photo Proof'] || modalPhotos['Equipment Received Image'] || modalPhotos['Equipment Received / Asset Picture'] || modalPhotos['Equipment Received'];
         } else if (stage === 'Equipment Handover') {
-          fallbackPhoto = modalPhotos['Equipment Handover Photo Proof'] || modalPhotos['Asset Return Photo Proof'] || modalPhotos['Equipment Handover'];
+          fallbackPhoto = modalPhotos['Equipment Handover Photo Proof'] || modalPhotos['Equipment Handover Image'] || modalPhotos['Asset Return Photo Proof'] || modalPhotos['Equipment Handover'];
         }
         if (fallbackPhoto) {
           const isNewFallback = !fallbackPhoto.startsWith('http://') && !fallbackPhoto.startsWith('https://');
@@ -2766,15 +2839,18 @@ export const StaffModule: React.FC = () => {
             })
           };
 
-          await pushInsert('lead_equipment_history', historyRecord);
+          const proofHistoryBatch: Promise<any>[] = [
+            pushInsert('lead_equipment_history', historyRecord)
+          ];
 
           // If stage is Event Complete, also record with 'Event End Photo Proof' so DB view v_task_assignment_details (which filters by 'Event End Photo Proof') populates event_end_photo
           if (stage === 'Event Complete' && p.equipmentName === 'Event Completion Photo Proof') {
-            await pushInsert('lead_equipment_history', {
+            proofHistoryBatch.push(pushInsert('lead_equipment_history', {
               ...historyRecord,
               equipment_name: 'Event End Photo Proof'
-            });
+            }));
           }
+          await Promise.all(proofHistoryBatch);
         }
       } else if (stage === 'Equipment Handover') {
         if (hasEquipment) {
@@ -2850,12 +2926,21 @@ export const StaffModule: React.FC = () => {
         }
       }
 
-      // If stage is Equipment Handover, explicitly mark every assigned equipment item as returned
+      // If stage is Equipment Handover, explicitly mark every assigned equipment item as returned in parallel
       if (stage === 'Equipment Handover' && booking.equipmentItems && booking.equipmentItems.length > 0) {
+        const handoverProofPhotoUrl =
+          uploadedProofs.find(p => p.photoUrl)?.photoUrl ||
+          modalPhotos['Asset Return Photo Proof'] ||
+          modalPhotos['Equipment Handover Photo Proof'] ||
+          modalPhotos['Equipment Handover Image'] ||
+          modalPhotos['Equipment Handover'] ||
+          matchingSA?.equipment_handover_photo ||
+          null;
+        const handoverTasks: Promise<any>[] = [];
         for (const eqItem of booking.equipmentItems) {
           if (!eqItem?.name) continue;
-          try {
-            await pushInsert('lead_equipment_history', {
+          handoverTasks.push(
+            pushInsert('lead_equipment_history', {
               lead_id: booking.leadId || null,
               order_id: booking.orderId || null,
               assignment_id: targetAssignmentId || booking.assignmentId || null,
@@ -2863,7 +2948,7 @@ export const StaffModule: React.FC = () => {
               equipment_status: 'Equipment Handover Completed',
               returned_by: staffName,
               returned_at: timestamp,
-              photo_url: null,
+              photo_url: handoverProofPhotoUrl,
               asset_id: eqItem.assetId || null,
               proof_type: 'Equipment Handover',
               event_id: booking.eventId || null,
@@ -2875,7 +2960,7 @@ export const StaffModule: React.FC = () => {
                 staff_name: staffName,
                 staff_role: booking.assignedRole || '',
                 staff_id: staffMember?.id || currentUser?.id || '',
-                photo_url: null,
+                photo_url: handoverProofPhotoUrl,
                 event_id: booking.eventId,
                 event_name: booking.eventName,
                 order_id: booking.orderId,
@@ -2885,9 +2970,11 @@ export const StaffModule: React.FC = () => {
                 uploaded_by: staffName,
                 current_status: nextStatus
               })
-            });
+            }).catch(itemErr => console.warn('[StaffModule] Error saving equipment item history:', itemErr))
+          );
 
-            await pushInsert('equipment_handovers', {
+          handoverTasks.push(
+            pushInsert('equipment_handovers', {
               handover_id: `HND-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`,
               order_id: booking.orderId || booking.leadId || '',
               equipment_name: eqItem.name,
@@ -2896,10 +2983,11 @@ export const StaffModule: React.FC = () => {
               returned_by: staffName,
               notes: `Returned at footage handover by ${staffName}`,
               created_at: timestamp
-            });
-          } catch (itemErr) {
-            console.warn('[StaffModule] Error saving equipment item return record:', itemErr);
-          }
+            }).catch(itemErr => console.warn('[StaffModule] Error saving equipment item handover:', itemErr))
+          );
+        }
+        if (handoverTasks.length > 0) {
+          await Promise.all(handoverTasks);
         }
       }
 
@@ -2947,7 +3035,9 @@ export const StaffModule: React.FC = () => {
           }
         }
 
-        if (booking.orderId) {
+        // Prepare raw_footage task to run in parallel with staff_assignments + audit + parent updates
+        const rfWriteTask = (async () => {
+          if (!booking.orderId) return;
           try {
             const targetAsgId = targetAssignmentId || booking.assignmentId || '';
             const existingRf = rawFootage?.find(rf => targetAsgId && rf.assignment_id === targetAsgId);
@@ -2974,7 +3064,7 @@ export const StaffModule: React.FC = () => {
           } catch (rfErr) {
             console.warn('[StatusUpdate] raw_footage save warning:', rfErr);
           }
-        }
+        })();
 
         const nextStatuses = {
           ...staffStatuses,
@@ -3036,6 +3126,13 @@ export const StaffModule: React.FC = () => {
           } catch (e) {}
         }
 
+        if (stage === 'Equipment Handover' && !updateAssignmentPayload.equipment_handover_photo) {
+          const preservedHandoverPhoto = existingSA?.equipment_handover_photo || dbExistingProofs?.equipment_handover_photo || null;
+          if (preservedHandoverPhoto) {
+            updateAssignmentPayload.equipment_handover_photo = preservedHandoverPhoto;
+          }
+        }
+
         const updatedProofs = {
           ...dbExistingProofs,
           ...(stage === 'Equipment Received' && targetPhotoUrl ? {
@@ -3044,44 +3141,55 @@ export const StaffModule: React.FC = () => {
             equipment_received_date: targetPhotoTime.split('T')[0]
           } : {}),
           ...(stage === 'Equipment Handover' ? {
-            equipment_handover_photo: targetPhotoUrl || existingSA?.equipment_handover_photo,
+            equipment_handover_photo: targetPhotoUrl || existingSA?.equipment_handover_photo || dbExistingProofs?.equipment_handover_photo || null,
             equipment_handover_time: targetPhotoTime,
             equipment_handover_date: targetPhotoTime.split('T')[0]
           } : {})
         };
         updateAssignmentPayload.proofs = updatedProofs;
 
-        if (existingSA) {
-          targetAssignmentId = existingSA.assignment_id;
-          await pushUpdate('staff_assignments', 'assignment_id', targetAssignmentId, {
-            ...updateAssignmentPayload,
-            assignment_status: 'Assigned'
-          });
-        } else {
-          const newAssignmentId = targetAssignmentId || `SA-${booking.orderId}-${booking.eventId || 'ev'}-${Date.now()}`;
-          targetAssignmentId = newAssignmentId;
-          await pushInsert('staff_assignments', {
-            assignment_id: newAssignmentId,
-            order_id: booking.orderId,
-            lead_id: booking.leadId || null,
-            event_id: booking.eventId || null,
-            event_name: booking.eventName || null,
-            event_date: booking.eventDate || null,
-            staff_name: staffName,
-            staff_role: booking.assignedRole || 'Staff',
-            assignment_status: 'Assigned',
-            ...updateAssignmentPayload
-          });
-        }
+        const effectiveAssignmentId = existingSA
+          ? existingSA.assignment_id
+          : (targetAssignmentId || `SA-${booking.orderId}-${booking.eventId || 'ev'}-${Date.now()}`);
+        targetAssignmentId = effectiveAssignmentId;
 
-        // Insert into dedicated staff_task_submissions audit table
-        try {
-          const subType = stage === 'Equipment Received' ? 'equipment_received'
-            : stage === 'Equipment Handover' ? 'equipment_handover'
-            : 'event_complete';
+        const assignmentWriteTask = (async () => {
+          if (existingSA) {
+            const updRes = await pushUpdate('staff_assignments', 'assignment_id', effectiveAssignmentId, {
+              ...updateAssignmentPayload,
+              assignment_status: 'Assigned'
+            });
+            if (updRes && updRes.success === false) {
+              throw new Error(updRes.error || `Failed to save ${stage} status to database.`);
+            }
+          } else {
+            const insRes = await pushInsert('staff_assignments', {
+              assignment_id: effectiveAssignmentId,
+              order_id: booking.orderId,
+              lead_id: booking.leadId || null,
+              event_id: booking.eventId || null,
+              event_name: booking.eventName || null,
+              event_date: booking.eventDate || null,
+              staff_name: staffName,
+              staff_role: booking.assignedRole || 'Staff',
+              assignment_status: 'Assigned',
+              ...updateAssignmentPayload
+            });
+            if (insRes && insRes.success === false) {
+              throw new Error(insRes.error || `Failed to create ${stage} assignment record in database.`);
+            }
+          }
+        })();
 
-          await pushInsert('staff_task_submissions', {
-            assignment_id: targetAssignmentId || null,
+        const subType = stage === 'Equipment Received' ? 'equipment_received'
+          : stage === 'Equipment Handover' ? 'equipment_handover'
+          : 'event_complete';
+
+        const parallelStageTasks: Promise<any>[] = [
+          rfWriteTask,
+          assignmentWriteTask,
+          pushInsert('staff_task_submissions', {
+            assignment_id: effectiveAssignmentId || null,
             order_id: booking.orderId,
             lead_id: booking.leadId || null,
             event_id: booking.eventId || null,
@@ -3096,10 +3204,8 @@ export const StaffModule: React.FC = () => {
             raw_footage_link: modalRawFootageLink || null,
             remarks: `${stage} updated by ${staffName} on ${timestamp}`,
             created_at: timestamp
-          });
-        } catch (subErr) {
-          console.warn('[StaffModule] staff_task_submissions insert fallback note:', subErr);
-        }
+          }).catch(subErr => console.warn('[StaffModule] staff_task_submissions insert fallback note:', subErr))
+        ];
 
         try {
           const allStaffStatuses = getAllStaffStatusesForOrder(booking.orderId, staffName, nextStatus, nextStatuses, orders, leads, staffAssignments);
@@ -3120,28 +3226,37 @@ export const StaffModule: React.FC = () => {
             opsPayload.event_status = calculatedOverallStage;
             opsPayload.remarks += ` (Parent status updated to ${calculatedOverallStage})`;
 
-            await pushUpdate('operations', 'order_id', booking.orderId, opsPayload);
-
-            await pushUpdate('orders', 'order_id', booking.orderId, { 
-              current_stage: calculatedOverallStage,
-              updated_by: staffName,
-              updated_at: timestamp
-            });
+            parallelStageTasks.push(
+              pushUpdate('operations', 'order_id', booking.orderId, opsPayload)
+                .catch(e => console.warn('[StaffModule] Operations update error ignored:', e)),
+              pushUpdate('orders', 'order_id', booking.orderId, { 
+                current_stage: calculatedOverallStage,
+                updated_by: staffName,
+                updated_at: timestamp
+              }).catch(e => console.warn('[StaffModule] Orders update error ignored:', e))
+            );
 
             if (booking.leadId) {
-              await updateLead(booking.leadId, { 
-                status: calculatedOverallStage as any,
-                current_status: calculatedOverallStage as any,
-                updated_by: staffName
-              });
+              parallelStageTasks.push(
+                updateLead(booking.leadId, { 
+                  status: calculatedOverallStage as any,
+                  current_status: calculatedOverallStage as any,
+                  updated_by: staffName
+                }).catch(e => console.warn('[StaffModule] Lead update error ignored:', e))
+              );
             }
           } else {
             opsPayload.remarks += ' (Waiting for remaining assigned crew)';
-            await pushUpdate('operations', 'order_id', booking.orderId, opsPayload);
+            parallelStageTasks.push(
+              pushUpdate('operations', 'order_id', booking.orderId, opsPayload)
+                .catch(e => console.warn('[StaffModule] Operations update error ignored:', e))
+            );
           }
         } catch (parentErr) {
           console.warn('[StaffModule] Parent stage calculation error ignored:', parentErr);
         }
+
+        await Promise.all(parallelStageTasks);
       }
 
       // Close modal immediately and restore scrolling
@@ -3149,18 +3264,23 @@ export const StaffModule: React.FC = () => {
       const stageLabel = stage === 'Event Complete' ? 'Event End' : stage;
       showToast(`✅ ${stageLabel} submitted & saved successfully!`);
 
-      try {
-        await refreshData();
-      } catch (e) {
+      refreshData().catch((e) => {
         console.warn('refreshData error ignored:', e);
-      }
+      });
 
     } catch (error: any) {
       console.error('Error updating status:', error);
+      setSubmitError({
+        title: 'EVENT SUBMISSION FAILED',
+        message: error?.message || 'Failed to submit status update. Please try again.'
+      });
       showToast(`❌ Failed to submit ${stage}: ${error.message || 'Unknown error'}`);
+      if (photoModalScrollRef.current) {
+        photoModalScrollRef.current.scrollTop = 0;
+      }
     } finally {
+      submittingLockRef.current = false;
       setIsSubmitting(false);
-      document.body.style.overflow = '';
     }
   };
 
@@ -3791,7 +3911,7 @@ export const StaffModule: React.FC = () => {
               </button>
             </div>
 
-            <div ref={photoModalScrollRef} className="p-6 overflow-y-auto space-y-5">
+            <div ref={photoModalScrollRef} className="p-6 overflow-y-auto flex-1 min-h-0 overscroll-contain space-y-5">
               {submitError && (
                 <div className="bg-rose-500/10 border border-rose-500/30 rounded-2xl p-4 text-xs text-rose-300 flex items-start gap-3 animate-in fade-in">
                   <AlertCircle className="w-5 h-5 shrink-0 text-rose-400 mt-0.5" />

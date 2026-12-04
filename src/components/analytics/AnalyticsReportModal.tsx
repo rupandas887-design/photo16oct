@@ -277,7 +277,7 @@ export const AnalyticsReportModal: React.FC<AnalyticsReportModalProps> = ({
 
   // 3. Search and filter rows
   const filteredRows = useMemo(() => {
-    let result = rawRows;
+    let result: Record<string, any>[] = rawRows as Record<string, any>[];
 
     // Filter by local date range
     result = result.filter(row => {

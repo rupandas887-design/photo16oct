@@ -5,6 +5,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import { useRole } from './RoleContext';
 import { supabaseClient } from '../supabaseClient';
 import { formatDateDDMMYY, formatTime12Hour } from '../utils';
+import { withTimeout } from '../utils/asyncTimeout';
 
 interface NoteHistory {
   id: string;
@@ -37,9 +38,11 @@ export const AddNoteModal: React.FC<AddNoteModalProps> = ({
   const [isSaving, setIsSaving] = useState(false);
   const [history, setHistory] = useState<NoteHistory[]>([]);
   const [isLoading, setIsLoading] = useState(false);
+  const [noteError, setNoteError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'view' | 'add' | 'all'>(initialMode || 'add');
   const textareaRef = React.useRef<HTMLTextAreaElement>(null);
   const historyRef = React.useRef<HTMLDivElement>(null);
+  const savingLockRef = React.useRef(false);
 
   // Compute author name
   let resolvedName = currentUser?.name;
@@ -54,6 +57,7 @@ export const AddNoteModal: React.FC<AddNoteModalProps> = ({
   useEffect(() => {
     if (isOpen) {
       setNote('');
+      setNoteError(null);
       fetchHistory();
       setActiveTab(initialMode || 'add');
       
@@ -66,13 +70,6 @@ export const AddNoteModal: React.FC<AddNoteModalProps> = ({
           historyRef.current?.scrollIntoView({ behavior: 'smooth' });
         }, 120);
       }
-      
-      // Prevent background scrolling while modal is open
-      const originalOverflow = document.body.style.overflow;
-      document.body.style.overflow = 'hidden';
-      return () => {
-        document.body.style.overflow = originalOverflow;
-      };
     }
   }, [isOpen, leadId, orderId, initialMode]);
 
@@ -105,42 +102,59 @@ export const AddNoteModal: React.FC<AddNoteModalProps> = ({
         query = query.eq('order_id', orderId);
       }
 
-      const { data, error } = await query.order('created_at', { ascending: false });
+      const { data, error } = await withTimeout(
+        query.order('created_at', { ascending: false }),
+        15000,
+        'Load note history'
+      );
       
       if (!error && data) {
         setHistory(data);
       }
     } catch (e) {
       console.error(e);
+    } finally {
+      setIsLoading(false);
     }
-    setIsLoading(false);
   };
 
   const handleSave = async () => {
-    if (!note.trim()) return;
+    if (!note.trim() || savingLockRef.current) return;
+    savingLockRef.current = true;
     setIsSaving(true);
+    setNoteError(null);
     
     try {
-      const { data, error } = await supabaseClient.from('lead_status_history').insert({
-        lead_id: leadId,
-        order_id: orderId || null,
-        old_status: 'NOTE',
-        new_status: 'NOTE',
-        changed_by: authorName,
-        changed_by_role: currentRole || 'Business Owner',
-        remarks: note.trim()
-      }).select().single();
+      const { data, error } = await withTimeout(
+        supabaseClient.from('lead_status_history').insert({
+          lead_id: leadId,
+          order_id: orderId || null,
+          old_status: 'NOTE',
+          new_status: 'NOTE',
+          changed_by: authorName,
+          changed_by_role: currentRole || 'Business Owner',
+          remarks: note.trim()
+        }).select().single(),
+        15000,
+        'Save note'
+      );
 
-      if (!error && data) {
+      if (error) {
+        throw new Error(error.message || 'Failed to save note');
+      }
+
+      if (data) {
         setNote('');
         setHistory(prev => [data, ...prev]);
         setActiveTab('view');
       }
-    } catch (e) {
+    } catch (e: any) {
       console.error(e);
+      setNoteError(e?.message || 'Failed to save note. Please try again.');
+    } finally {
+      savingLockRef.current = false;
+      setIsSaving(false);
     }
-    
-    setIsSaving(false);
   };
 
   if (!isOpen) return null;
@@ -230,10 +244,16 @@ export const AddNoteModal: React.FC<AddNoteModalProps> = ({
             <textarea
               ref={textareaRef}
               value={note}
-              onChange={(e) => setNote(e.target.value)}
+              onChange={(e) => {
+                setNote(e.target.value);
+                if (noteError) setNoteError(null);
+              }}
               placeholder="Enter note..."
               className="w-full bg-zinc-900 border border-zinc-800 rounded-xl p-3 text-sm text-white placeholder-zinc-600 focus:outline-none focus:border-amber-500/50 min-h-[85px] sm:min-h-[100px] resize-y"
             />
+            {noteError && (
+              <p className="text-xs text-rose-400 font-medium">{noteError}</p>
+            )}
             <div className="flex justify-end pt-1">
               <button
                 type="button"

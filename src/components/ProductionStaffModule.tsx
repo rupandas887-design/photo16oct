@@ -16,6 +16,7 @@ import { AddNoteModal } from './AddNoteModal';
 import { TimePicker12Hour } from './TimePicker12Hour';
 import { ListSortFilter, SortOrder, compareRecordsByDate } from './ui/ListSortFilter';
 import { parseQtyAndText, formatQtyItem, deserializeLeadEvents, parseDeliverablesWithQty, uploadProofToStorage, resolveStorageUrl, parseCustomerProof, ParsedCustomerProof, formatDateDDMMYY, triggerAutoScrollAndFocus, processAndCompressImage } from '../utils';
+import { withTimeout } from '../utils/asyncTimeout';
 
 // Format ISO string to DD MMM YYYY (e.g. 12 Sep 2026, 05 Jan 2026)
 const formatISTDate = (isoStr?: string | null): string => {
@@ -218,16 +219,24 @@ const ActionMenuDropdown: React.FC<ActionMenuDropdownProps> = ({
 // Image compression helper - uses processAndCompressImage with solid white background fill to prevent blackout
 const compressImage = async (file: File): Promise<string> => {
   try {
-    const processed = await processAndCompressImage(file);
+    const processed = await withTimeout(processAndCompressImage(file), 20000, 'Image compression');
     return processed.dataUrl;
   } catch (err) {
     console.warn('[compressImage] Processing error fallback:', err);
-    return new Promise((resolve) => {
-      const reader = new FileReader();
-      reader.onload = (e) => resolve((e.target?.result as string) || '');
-      reader.onerror = () => resolve('');
-      reader.readAsDataURL(file);
-    });
+    try {
+      return await withTimeout(
+        new Promise<string>((resolve) => {
+          const reader = new FileReader();
+          reader.onload = (e) => resolve((e.target?.result as string) || '');
+          reader.onerror = () => resolve('');
+          reader.readAsDataURL(file);
+        }),
+        10000,
+        'Image fallback read'
+      );
+    } catch {
+      return '';
+    }
   }
 };
 
@@ -632,12 +641,27 @@ export const ProductionStaffModule: React.FC = () => {
   const isProdStaff = currentRole === 'Production Staff' || currentUser?.role === 'Production Staff' || !currentRole || currentRole === 'Operation Staff';
   
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const submittingLockRef = useRef(false);
+  const isMountedRef = useRef(true);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [selectedNote, setSelectedNote] = useState<string | null>(null);
 
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
   const showToast = (msg: string) => {
+    if (!isMountedRef.current) return;
     setToastMessage(msg);
-    setTimeout(() => setToastMessage(null), 4000);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => {
+      if (isMountedRef.current) setToastMessage(null);
+    }, 4000);
   };
   const [activeDropdownId, setActiveDropdownId] = useState<string | null>(null);
   const [noteModalData, setNoteModalData] = useState<{ leadId: string, orderId?: string, customerName: string } | null>(null);
@@ -948,69 +972,7 @@ export const ProductionStaffModule: React.FC = () => {
     });
   };
 
-  // Auto-scroll popup/modal into view whenever ANY modal popup is opened from Production Staff Dashboard
-  useEffect(() => {
-    if (
-      editingStartedModal ||
-      customerReviewModal ||
-      whatsappModal ||
-      editingCompletedModal ||
-      selectedProjectForDetail
-    ) {
-      const timer = setTimeout(() => {
-        let activeEl: HTMLElement | null = null;
-
-        if (editingStartedModal) {
-          activeEl = document.getElementById('editing_started_modal_card');
-        } else if (customerReviewModal) {
-          activeEl = document.getElementById('customer_review_modal_card');
-        } else if (whatsappModal) {
-          activeEl = document.getElementById('whatsapp_modal_card');
-        } else if (editingCompletedModal) {
-          activeEl = document.getElementById('editing_completed_modal_card');
-        } else if (selectedProjectForDetail) {
-          activeEl = document.getElementById('project_detail_modal_card') || document.getElementById('project_detail_master_modal');
-        }
-
-        // Fallback search for any active popup/dialog
-        if (!activeEl) {
-          activeEl = document.querySelector(
-            '#editing_started_modal_card, #customer_review_modal_card, #whatsapp_modal_card, #editing_completed_modal_card, #project_detail_modal_card, [role="dialog"]'
-          ) as HTMLElement;
-        }
-
-        if (activeEl) {
-          const rect = activeEl.getBoundingClientRect();
-          const windowHeight = window.innerHeight || document.documentElement.clientHeight;
-          const windowWidth = window.innerWidth || document.documentElement.clientWidth;
-
-          // Check if popup/element is already fully within the visible viewport
-          const isFullyVisible = (
-            rect.top >= 8 &&
-            rect.left >= 8 &&
-            rect.bottom <= (windowHeight - 8) &&
-            rect.right <= (windowWidth - 8)
-          );
-
-          if (!isFullyVisible) {
-            activeEl.scrollIntoView({
-              behavior: 'smooth',
-              block: 'center',
-              inline: 'nearest'
-            });
-          }
-        }
-      }, 100);
-
-      return () => clearTimeout(timer);
-    }
-  }, [
-    editingStartedModal,
-    customerReviewModal,
-    whatsappModal,
-    editingCompletedModal,
-    selectedProjectForDetail
-  ]);
+  // Modal visibility & scroll positioning are managed cleanly by modalViewportHandler.ts without interfering scrollIntoView jumps.
 
 
 
@@ -1281,7 +1243,7 @@ export const ProductionStaffModule: React.FC = () => {
   // 1. Submit Editing Started Modal
   const handleEditingStartedSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingStartedModal) return;
+    if (submittingLockRef.current || !editingStartedModal) return;
     if (!editingStartedForm.estimated_completion_date || !editingStartedForm.estimated_completion_time) {
       alert("Please provide both Estimated Completion Date and Estimated Completion Time.");
       return;
@@ -1291,22 +1253,32 @@ export const ProductionStaffModule: React.FC = () => {
       return;
     }
 
+    submittingLockRef.current = true;
     setIsSubmitting(true);
     try {
       const b = editingStartedModal.group;
       const deliverablesToUpdate = b.deliverables.filter((d: any) => editingStartedForm.selectedIds.includes(d.assignmentId));
 
-      for (const deliv of deliverablesToUpdate) {
-        const startPayload = {
-          target_finish_date: editingStartedForm.estimated_completion_date,
-          status: 'Editing Started'
-        };
-
-        // Update Editor Assignment locally and calculate production status
-        await updateEditorAssignmentStatus(deliv.assignmentId, 'Editing Started' as any, startPayload);
-
-        // Ensure update is persisted directly to Supabase editor_assignments table
-        const saveRes = await pushUpdate('editor_assignments', 'assignment_id', deliv.assignmentId, startPayload);
+      // Update all deliverables in parallel and synchronize parent production status once on the final item
+      const startPayload = {
+        target_finish_date: editingStartedForm.estimated_completion_date,
+        status: 'Editing Started'
+      };
+      if (deliverablesToUpdate.length > 1) {
+        const leadingResults = await Promise.all(
+          deliverablesToUpdate.slice(0, -1).map((deliv: any) =>
+            updateEditorAssignmentStatus(deliv.assignmentId, 'Editing Started' as any, startPayload, { skipProductionSync: true })
+          )
+        );
+        for (const saveRes of leadingResults) {
+          if (saveRes && saveRes.success === false) {
+            throw new Error(saveRes.error || 'Failed to save Editing Started status to database');
+          }
+        }
+      }
+      const lastDeliv = deliverablesToUpdate[deliverablesToUpdate.length - 1];
+      if (lastDeliv) {
+        const saveRes = await updateEditorAssignmentStatus(lastDeliv.assignmentId, 'Editing Started' as any, startPayload);
         if (saveRes && saveRes.success === false) {
           throw new Error(saveRes.error || 'Failed to save Editing Started status to database');
         }
@@ -1314,20 +1286,21 @@ export const ProductionStaffModule: React.FC = () => {
 
       setEditingStartedModal(null);
       setEditingStartedForm({ expected_delivery_date: '', estimated_completion_date: '', estimated_completion_time: '', selectedIds: [] });
-      await refreshData();
       showToast('🚀 Status updated to Editing Started!');
+      refreshData().catch(err => console.warn('[ProductionStaffModule] Background refresh warning:', err));
     } catch (err: any) {
       console.error('Error submitting Editing Started:', err);
       alert('Failed to update status: ' + (err.message || 'Please try again.'));
     } finally {
-      setIsSubmitting(false);
+      submittingLockRef.current = false;
+      if (isMountedRef.current) setIsSubmitting(false);
     }
   };
 
   // 2A. Save Server Upload Confirmation directly inside Customer Review Modal
   const handleSaveCustomerReviewServerConfirmation = async (e?: React.MouseEvent) => {
     if (e) e.preventDefault();
-    if (!customerReviewModal) return;
+    if (submittingLockRef.current || !customerReviewModal) return;
 
     const b = customerReviewModal.group;
     const deliverablesToUpdate = b.deliverables.filter((d: any) => customerReviewForm.selectedIds.includes(d.assignmentId));
@@ -1338,7 +1311,7 @@ export const ProductionStaffModule: React.FC = () => {
 
     const uniqueEventKeys: string[] = deliverablesToUpdate.map((d: any) => d.assignmentId);
     for (const evtKey of uniqueEventKeys) {
-      const cfg = customerReviewForm.event_configs[evtKey] || {
+      const cfg: any = customerReviewForm.event_configs[evtKey] || {
         confirmed: customerReviewForm.server_upload_confirmed,
         eventDate: customerReviewForm.server_upload_event_date,
         folderName: customerReviewForm.server_upload_folder_name,
@@ -1349,12 +1322,9 @@ export const ProductionStaffModule: React.FC = () => {
         alert(`Please tick "Edited Folder Uploaded in Server" and enter Event Date, Folder Name, and Server File Link for ${evtName}.`);
         return;
       }
-      if (!cfg.serverFileLink?.trim()) {
-        alert(`Please provide the Server File Link for ${cfg.eventName || 'the event'}.`);
-        return;
-      }
     }
 
+    submittingLockRef.current = true;
     setIsSubmitting(true);
     try {
       let imgUrl = customerReviewForm.customer_review_image?.trim() || '';
@@ -1365,9 +1335,9 @@ export const ProductionStaffModule: React.FC = () => {
       }
       const timestamp = new Date().toISOString();
 
-      for (const deliv of deliverablesToUpdate) {
+      await Promise.all(deliverablesToUpdate.map((deliv: any) => {
         const evtKey = deliv.assignmentId;
-        const cfg = customerReviewForm.event_configs[evtKey] || {
+        const cfg: any = customerReviewForm.event_configs[evtKey] || {
           confirmed: true,
           eventDate: customerReviewForm.server_upload_event_date,
           folderName: customerReviewForm.server_upload_folder_name
@@ -1406,9 +1376,8 @@ export const ProductionStaffModule: React.FC = () => {
           assignPayload.edited_drive_link = customerReviewForm.edited_drive_link.trim();
         }
 
-        await updateEditorAssignment(deliv.assignmentId, assignPayload);
-        await pushUpdate('editor_assignments', 'assignment_id', deliv.assignmentId, assignPayload);
-      }
+        return updateEditorAssignment(deliv.assignmentId, assignPayload);
+      }));
 
       // Update local state to mark as saved
       setCustomerReviewForm(prev => {
@@ -1431,25 +1400,27 @@ export const ProductionStaffModule: React.FC = () => {
         };
       });
 
-      await refreshData();
       showToast("✅ Edited Folder Server Upload Confirmed & Saved!");
+      refreshData().catch(err => console.warn('[ProductionStaffModule] Background refresh warning:', err));
     } catch (err: any) {
       console.error("Error saving server upload confirmation:", err);
       alert("❌ Failed to save confirmation: " + (err.message || String(err)));
     } finally {
-      setIsSubmitting(false);
+      submittingLockRef.current = false;
+      if (isMountedRef.current) setIsSubmitting(false);
     }
   };
 
   // 2B. Submit Customer Review Modal
   const handleCustomerReviewSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!customerReviewModal) return;
+    if (submittingLockRef.current || !customerReviewModal) return;
     if (customerReviewForm.selectedIds.length === 0) {
       alert("Please select at least one deliverable to update.");
       return;
     }
 
+    submittingLockRef.current = true;
     setIsSubmitting(true);
     try {
       let imgUrl = customerReviewForm.customer_review_image?.trim() || '';
@@ -1464,9 +1435,9 @@ export const ProductionStaffModule: React.FC = () => {
 
       const deliverablesToUpdate = b.deliverables.filter((d: any) => customerReviewForm.selectedIds.includes(d.assignmentId));
 
-      for (const deliv of deliverablesToUpdate) {
+      const buildReviewPayload = (deliv: any) => {
         const evtKey = deliv.assignmentId;
-        const cfg = customerReviewForm.event_configs[evtKey] || {
+        const cfg: any = customerReviewForm.event_configs[evtKey] || {
           confirmed: customerReviewForm.server_upload_confirmed,
           eventDate: customerReviewForm.server_upload_event_date,
           folderName: customerReviewForm.server_upload_folder_name
@@ -1503,17 +1474,34 @@ export const ProductionStaffModule: React.FC = () => {
             assignPayload.upload_link_path = cfg.serverFileLink.trim();
           }
         }
+        return assignPayload;
+      };
 
-        await updateEditorAssignmentStatus(deliv.assignmentId, 'Customer Review' as any, assignPayload);
-
-        const saveRes = await pushUpdate('editor_assignments', 'assignment_id', deliv.assignmentId, assignPayload);
-
-        if (saveRes && saveRes.success === false) {
-          throw new Error(saveRes.error || 'Failed to save Customer Review updates to editor_assignments table');
+      // Persist deliverables in parallel (sync parent production status once on the final item) + client acceptance verifications in parallel
+      if (deliverablesToUpdate.length > 1) {
+        const leadingResults = await Promise.all(
+          deliverablesToUpdate.slice(0, -1).map((deliv: any) =>
+            updateEditorAssignmentStatus(deliv.assignmentId, 'Customer Review' as any, buildReviewPayload(deliv), { skipProductionSync: true })
+          )
+        );
+        for (const saveRes of leadingResults) {
+          if (saveRes && saveRes.success === false) {
+            throw new Error(saveRes.error || 'Failed to save Customer Review updates to editor_assignments table');
+          }
         }
       }
 
-      // Persist unified Client Acceptance Verification records
+      const lastReviewDeliv = deliverablesToUpdate[deliverablesToUpdate.length - 1];
+      const finalReviewTasks: Promise<any>[] = [];
+      if (lastReviewDeliv) {
+        finalReviewTasks.push((async () => {
+          const saveRes = await updateEditorAssignmentStatus(lastReviewDeliv.assignmentId, 'Customer Review' as any, buildReviewPayload(lastReviewDeliv));
+          if (saveRes && saveRes.success === false) {
+            throw new Error(saveRes.error || 'Failed to save Customer Review updates to editor_assignments table');
+          }
+        })());
+      }
+
       if (saveClientAcceptanceVerification) {
         for (const deliv of deliverablesToUpdate) {
           const orderId = deliv.orderId || b.orderId || b.leadId || '';
@@ -1525,9 +1513,9 @@ export const ProductionStaffModule: React.FC = () => {
           };
           const fName = (cfg.folderName || '').trim();
           const lPath = (editedLink || '').trim();
-          
+
           if (orderId) {
-            await saveClientAcceptanceVerification({
+            finalReviewTasks.push(saveClientAcceptanceVerification({
               order_id: orderId,
               event_id: deliv.eventId || 'default',
               assignment_id: deliv.assignmentId,
@@ -1537,9 +1525,13 @@ export const ProductionStaffModule: React.FC = () => {
               client_communication_consent_proof: imgUrl || '',
               proof_file_name: imgUrl ? (imgUrl.split('/').pop()?.split('?')[0] || `Proof_${orderId}`) : '',
               consent_proof_verified: Boolean(cfg.confirmed)
-            });
+            }));
           }
         }
+      }
+
+      if (finalReviewTasks.length > 0) {
+        await Promise.all(finalReviewTasks);
       }
 
       // Prepare WhatsApp popup payload
@@ -1568,8 +1560,8 @@ Thank you.`;
         server_upload_folder_name: '',
         event_configs: {} 
       });
-      await refreshData();
       showToast('📁 Customer Review saved & moved to Customer Review!');
+      refreshData().catch(err => console.warn('[ProductionStaffModule] Background refresh warning:', err));
 
       // Automatically open 2nd popup: WhatsApp review message
       setWhatsappModal({
@@ -1583,14 +1575,15 @@ Thank you.`;
       console.error('Error submitting Customer Review:', err);
       alert('Failed to submit: ' + (err.message || 'Please try again.'));
     } finally {
-      setIsSubmitting(false);
+      submittingLockRef.current = false;
+      if (isMountedRef.current) setIsSubmitting(false);
     }
   };
 
   // 3. Submit Editing Completed Modal
   const handleEditingCompletedSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingCompletedModal) return;
+    if (submittingLockRef.current || !editingCompletedModal) return;
 
     if (!editingCompletedForm.confirmation_proof.trim()) {
       alert("Validation Failed: Please upload or provide Customer Approved Image Proof.");
@@ -1616,7 +1609,8 @@ Thank you.`;
         confirmed: editingCompletedForm.server_upload_confirmed,
         eventDate: editingCompletedForm.server_upload_event_date,
         folderName: editingCompletedForm.server_upload_folder_name,
-        eventName: 'Event'
+        eventName: 'Event',
+        serverFileLink: ''
       };
       if (!cfg.confirmed || !cfg.eventDate?.trim() || !cfg.folderName?.trim() || !cfg.serverFileLink?.trim()) {
         const evtName = cfg.eventName || 'the event';
@@ -1625,37 +1619,36 @@ Thank you.`;
       }
     }
 
+    submittingLockRef.current = true;
     setIsSubmitting(true);
     try {
       const timestamp = new Date().toISOString();
       const proofInput = editingCompletedForm.confirmation_proof.trim();
 
-      // 1. Upload proof image to Supabase Storage bucket ('img') if file/data-uri, or resolve public URL
-      let mainProofUrl = '';
-      let mainProofUploadTime = '';
+      // 1. Upload proof image ONCE to Supabase Storage bucket ('img') if file/data-uri, or resolve public URL
+      const primaryCleanId = (deliverablesToUpdate[0]?.assignmentId || 'proof').replace(/[^a-zA-Z0-9_-]/g, '_');
+      const uploadedProofUrl = await uploadProofToStorage(proofInput, `cust_confirmation_${primaryCleanId}`);
+      if (!uploadedProofUrl || !uploadedProofUrl.trim()) {
+        throw new Error("Proof upload failed: Returned Storage URL is null or empty.");
+      }
+      const imageUploadTime = new Date().toISOString();
+      const mainProofUrl = uploadedProofUrl;
+      const mainProofUploadTime = imageUploadTime;
 
-      // 2. Save status and proof references to editor_assignments table
-      for (const deliv of deliverablesToUpdate) {
-        const cleanId = (deliv.assignmentId || 'proof').replace(/[^a-zA-Z0-9_-]/g, '_');
-        const uploadedProofUrl = await uploadProofToStorage(proofInput, `cust_confirmation_${cleanId}`);
-        const imageUploadTime = new Date().toISOString();
-        if (!uploadedProofUrl || !uploadedProofUrl.trim()) {
-          throw new Error("Proof upload failed: Returned Storage URL is null or empty.");
-        }
-        mainProofUrl = uploadedProofUrl;
-        mainProofUploadTime = imageUploadTime;
-        console.log(`[ProductionStaffModule] Proof Storage URL generated for ${deliv.assignmentId}:`, uploadedProofUrl);
-
+      // 2. Save status and proof references to editor_assignments in parallel (sync parent production once on final item) + client acceptance verifications in parallel
+      const buildCompletedPayload = (deliv: any) => {
         const evtKey = deliv.assignmentId;
         const cfg = editingCompletedForm.event_configs[evtKey] || {
           confirmed: true,
           eventDate: editingCompletedForm.server_upload_event_date,
-          folderName: editingCompletedForm.server_upload_folder_name
+          folderName: editingCompletedForm.server_upload_folder_name,
+          serverFileLink: ''
         };
         const serverEventDate = (cfg.eventDate || deliv.eventDate || '').trim();
         const serverFolderName = (cfg.folderName || '').trim();
+        const serverLinkTrimmed = (cfg.serverFileLink || '').trim();
 
-        const assignPayload = {
+        return {
           confirmation_proof: uploadedProofUrl,
           customer_communication_proof: uploadedProofUrl,
           client_communication_proof: uploadedProofUrl,
@@ -1672,24 +1665,36 @@ Thank you.`;
           server_upload_confirmed_at: timestamp,
           server_upload_confirmed_by: staffName || currentUser?.name || 'Production Staff',
           edited_folder_uploaded_to_server: true,
-          server_file_link: (cfg.serverFileLink || '').trim(),
-          upload_link: (cfg.serverFileLink || '').trim(),
-          upload_link_path: (cfg.serverFileLink || '').trim()
+          server_file_link: serverLinkTrimmed,
+          upload_link: serverLinkTrimmed,
+          upload_link_path: serverLinkTrimmed
         };
+      };
 
-        await updateEditorAssignmentStatus(deliv.assignmentId, 'Editing Completed' as any, assignPayload);
-
-        const resAssign = await pushUpdate('editor_assignments', 'assignment_id', deliv.assignmentId, {
-          status: 'Editing Completed',
-          ...assignPayload
+      if (deliverablesToUpdate.length > 1) {
+        const leadingResults = await Promise.all(
+          deliverablesToUpdate.slice(0, -1).map((deliv: any) =>
+            updateEditorAssignmentStatus(deliv.assignmentId, 'Editing Completed' as any, buildCompletedPayload(deliv), { skipProductionSync: true })
+          )
+        );
+        leadingResults.forEach((resAssign, idx) => {
+          if (resAssign && resAssign.success === false) {
+            throw new Error(`Failed to update editor assignment (${deliverablesToUpdate[idx]?.assignmentId}): ${resAssign.error || 'Database update failed'}`);
+          }
         });
-
-        if (resAssign && resAssign.success === false) {
-          throw new Error(`Failed to update editor assignment (${deliv.assignmentId}): ${resAssign.error || 'Database update failed'}`);
-        }
       }
 
-      // Persist unified Client Acceptance Verification records
+      const lastCompDeliv = deliverablesToUpdate[deliverablesToUpdate.length - 1];
+      const finalCompletedTasks: Promise<any>[] = [];
+      if (lastCompDeliv) {
+        finalCompletedTasks.push((async () => {
+          const resAssign = await updateEditorAssignmentStatus(lastCompDeliv.assignmentId, 'Editing Completed' as any, buildCompletedPayload(lastCompDeliv));
+          if (resAssign && resAssign.success === false) {
+            throw new Error(`Failed to update editor assignment (${lastCompDeliv.assignmentId}): ${resAssign.error || 'Database update failed'}`);
+          }
+        })());
+      }
+
       if (saveClientAcceptanceVerification) {
         for (const deliv of deliverablesToUpdate) {
           const orderId = deliv.orderId || b.orderId || b.leadId || '';
@@ -1697,13 +1702,14 @@ Thank you.`;
           const cfg = editingCompletedForm.event_configs[evtKey] || {
             confirmed: true,
             eventDate: editingCompletedForm.server_upload_event_date,
-            folderName: editingCompletedForm.server_upload_folder_name
+            folderName: editingCompletedForm.server_upload_folder_name,
+            serverFileLink: ''
           };
           const fName = (cfg.folderName || editingCompletedForm.server_upload_folder_name || '').trim();
           const lPath = (cfg.serverFileLink || deliv.editedDriveLink || deliv.assignmentObj?.server_file_link || deliv.assignmentObj?.upload_link || deliv.assignmentObj?.edited_drive_link || deliv.assignmentObj?.Edited_Drive_Link || '').trim();
           
           if (orderId) {
-            await saveClientAcceptanceVerification({
+            finalCompletedTasks.push(saveClientAcceptanceVerification({
               order_id: orderId,
               event_id: deliv.eventId || 'default',
               assignment_id: deliv.assignmentId,
@@ -1714,9 +1720,13 @@ Thank you.`;
               proof_file_name: mainProofUrl ? (mainProofUrl.split('/').pop()?.split('?')[0] || `Proof_${orderId}`) : '',
               consent_proof_verified: true,
               proof_uploaded_at: mainProofUploadTime || new Date().toISOString()
-            } as any);
+            } as any));
           }
         }
+      }
+
+      if (finalCompletedTasks.length > 0) {
+        await Promise.all(finalCompletedTasks);
       }
 
       setEditingCompletedModal(null);
@@ -1728,14 +1738,15 @@ Thank you.`;
         server_upload_folder_name: '',
         event_configs: {}
       });
-      await refreshData();
       showToast("✅ Customer Review Proof & Server Upload confirmed!");
+      refreshData().catch(err => console.warn('[ProductionStaffModule] Background refresh warning:', err));
       alert("✅ Customer Review Proof and Server Upload confirmed successfully!");
     } catch (err: any) {
       console.error("[ProductionStaffModule] Error saving confirmation proof:", err);
       alert("❌ Failed to save Customer Review Proof: " + (err.message || String(err)));
     } finally {
-      setIsSubmitting(false);
+      submittingLockRef.current = false;
+      if (isMountedRef.current) setIsSubmitting(false);
     }
   };
 
@@ -2848,7 +2859,7 @@ Thank you.`;
               </button>
             </div>
 
-            <div className="overflow-y-auto pr-2 custom-scrollbar">
+            <div className="overflow-y-auto pr-2 custom-scrollbar flex-1 min-h-0 overscroll-contain">
               {renderOrderHeader(editingStartedModal.group)}
               
               <p className="text-xs text-zinc-400 mb-4">
@@ -2959,7 +2970,7 @@ Thank you.`;
                 </button>
               </div>
 
-              <div className="overflow-y-auto pr-2 custom-scrollbar">
+              <div className="overflow-y-auto pr-2 custom-scrollbar flex-1 min-h-0 overscroll-contain">
                 {renderOrderHeader(customerReviewModal.group)}
 
                 <p className="text-xs text-zinc-400 mb-4">
@@ -3018,8 +3029,8 @@ Thank you.`;
       {/* ========================================================= */}
       {whatsappModal && (
         <div className="fixed inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div id="whatsapp_modal_card" className="bg-zinc-900 border border-emerald-500/40 rounded-2xl w-full w-full max-w-md shadow-2xl p-6 space-y-5 animate-in fade-in zoom-in-95">
-            <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
+          <div id="whatsapp_modal_card" className="bg-zinc-900 border border-emerald-500/40 rounded-2xl w-full max-w-md shadow-2xl p-6 space-y-5 animate-in fade-in zoom-in-95 flex flex-col max-h-[90vh] max-h-[90dvh]">
+            <div className="flex items-center justify-between border-b border-zinc-800 pb-3 shrink-0">
               <div className="flex items-center gap-2">
                 <MessageSquare className="w-5 h-5 text-emerald-400" />
                 <h3 className="text-base font-bold text-white">WhatsApp Review Message</h3>
@@ -3032,23 +3043,25 @@ Thank you.`;
               </button>
             </div>
 
-            <p className="text-xs text-zinc-400">
-              Pre-filled WhatsApp review message generated for <strong className="text-zinc-200">{whatsappModal.customerName}</strong> ({whatsappModal.phone || 'No Phone Registered'}).
-            </p>
+            <div className="overflow-y-auto flex-1 min-h-0 pr-1 space-y-4 custom-scrollbar overscroll-contain">
+              <p className="text-xs text-zinc-400">
+                Pre-filled WhatsApp review message generated for <strong className="text-zinc-200">{whatsappModal.customerName}</strong> ({whatsappModal.phone || 'No Phone Registered'}).
+              </p>
 
-            <div className="space-y-2">
-              <label className="block text-[11px] font-mono font-bold text-emerald-400 uppercase">
-                Generated Message
-              </label>
-              <textarea
-                readOnly
-                rows={8}
-                value={whatsappModal.message}
-                className="w-full bg-zinc-950 border border-zinc-800 rounded-xl p-3 text-xs text-zinc-200 font-mono leading-relaxed focus:outline-none resize-none select-all"
-              />
+              <div className="space-y-2">
+                <label className="block text-[11px] font-mono font-bold text-emerald-400 uppercase">
+                  Generated Message
+                </label>
+                <textarea
+                  readOnly
+                  rows={8}
+                  value={whatsappModal.message}
+                  className="w-full bg-zinc-950 border border-zinc-800 rounded-xl p-3 text-xs text-zinc-200 font-mono leading-relaxed focus:outline-none resize-none select-all"
+                />
+              </div>
             </div>
 
-            <div className="flex flex-wrap items-center justify-end gap-2 pt-3 border-t border-zinc-800">
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-3 border-t border-zinc-800 shrink-0">
               <button
                 type="button"
                 onClick={() => {
@@ -3127,7 +3140,7 @@ Thank you.`;
                 </button>
               </div>
 
-              <div className="overflow-y-auto pr-2 custom-scrollbar">
+              <div className="overflow-y-auto pr-2 custom-scrollbar flex-1 min-h-0 overscroll-contain">
                 {renderOrderHeader(editingCompletedModal.group)}
 
                 <p className="text-xs text-zinc-400 mb-4">
@@ -3147,9 +3160,21 @@ Thank you.`;
                         id="customer_confirmation_file_input"
                         accept="image/*"
                         onChange={async (e) => {
-                          if (e.target.files && e.target.files[0]) {
-                            const compressed = await compressImage(e.target.files[0]);
-                            setEditingCompletedForm({ ...editingCompletedForm, confirmation_proof: compressed });
+                          const inputEl = e.target;
+                          const file = inputEl.files?.[0];
+                          if (!file) return;
+                          try {
+                            const compressed = await compressImage(file);
+                            if (!compressed) {
+                              alert('Unable to read the selected image file. Please try another image.');
+                              return;
+                            }
+                            setEditingCompletedForm(prev => ({ ...prev, confirmation_proof: compressed }));
+                          } catch (imgErr: any) {
+                            console.error('[ProductionStaffModule] Image selection error:', imgErr);
+                            alert('Failed to process image: ' + (imgErr?.message || 'Please try another file.'));
+                          } finally {
+                            inputEl.value = '';
                           }
                         }}
                         className="hidden"
@@ -3444,7 +3469,7 @@ Thank you.`;
               </div>
             </div>
 
-            <div className="p-4 overflow-auto flex-1 flex items-center justify-center bg-black/40 min-h-[300px]">
+            <div className="p-4 overflow-auto flex-1 min-h-0 overscroll-contain flex items-center justify-center bg-black/40 min-h-[200px]">
               <img
                 src={previewProofModal.url}
                 alt="Customer Confirmation Proof"
@@ -3496,13 +3521,13 @@ Thank you.`;
       {selectedNote && (
         <div className="fixed inset-0 z-[1000] flex items-center justify-center p-4 bg-zinc-950/80 backdrop-blur-sm">
           <div className="bg-zinc-900 border border-zinc-700 rounded-2xl w-full max-w-lg shadow-2xl flex flex-col max-h-[80vh]">
-            <div className="p-4 border-b border-zinc-700 flex justify-between items-center">
+            <div className="p-4 border-b border-zinc-700 flex justify-between items-center shrink-0">
               <h3 className="text-white font-bold text-sm">Note</h3>
               <button onClick={() => setSelectedNote(null)} className="text-zinc-400 hover:text-white">
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <div className="p-4 overflow-y-auto text-zinc-300 text-sm whitespace-pre-wrap">
+            <div className="p-4 overflow-y-auto flex-1 min-h-0 overscroll-contain text-zinc-300 text-sm whitespace-pre-wrap">
               {selectedNote}
             </div>
           </div>

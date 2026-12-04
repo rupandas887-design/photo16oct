@@ -92,6 +92,9 @@ async function startServer() {
 
   app.use(express.json({ limit: '50mb' }));
 
+  let cachedUploadAdminClient: any = null;
+  const verifiedStorageBuckets = new Set<string>();
+
   app.post('/api/upload-proof', async (req, res) => {
     try {
       const { base64, fileName, contentType, bucketName } = req.body;
@@ -100,7 +103,10 @@ async function startServer() {
       }
 
       const targetBucket = bucketName && typeof bucketName === 'string' && bucketName.trim() ? bucketName.trim() : 'img';
-      const supabaseAdmin = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
+      if (!cachedUploadAdminClient) {
+        cachedUploadAdminClient = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
+      }
+      const supabaseAdmin = cachedUploadAdminClient;
       
       const base64Data = base64.includes(';base64,') ? base64.split(';base64,')[1] : base64.replace(/^data:[^;]+;base64,/, '');
       const buffer = Buffer.from(base64Data, 'base64');
@@ -119,21 +125,59 @@ async function startServer() {
         }
       }
       
-      // Ensure target bucket exists and is public
-      try {
-        const { data: buckets } = await supabaseAdmin.storage.listBuckets();
-        if (buckets && !buckets.some(b => b.name === targetBucket)) {
-          console.log(`[Server Storage] Creating public bucket ${targetBucket}...`);
-          await supabaseAdmin.storage.createBucket(targetBucket, { public: true });
+      // Ensure target bucket exists and is public (cached per bucket to avoid an extra network roundtrip on every upload)
+      if (!verifiedStorageBuckets.has(targetBucket)) {
+        try {
+          const { data: buckets } = await withServerTimeout<any>(
+            supabaseAdmin.storage.listBuckets(),
+            10000,
+            'Storage listBuckets'
+          );
+          if (buckets && !buckets.some((b: any) => b.name === targetBucket)) {
+            console.log(`[Server Storage] Creating public bucket ${targetBucket}...`);
+            await withServerTimeout<any>(
+              supabaseAdmin.storage.createBucket(targetBucket, { public: true }),
+              10000,
+              'Storage createBucket'
+            );
+          }
+          verifiedStorageBuckets.add(targetBucket);
+        } catch (bErr) {
+          console.warn('[Server Storage] Bucket list/create check warning:', bErr);
         }
-      } catch (bErr) {
-        console.warn('[Server Storage] Bucket list/create check warning:', bErr);
       }
 
-      const { data, error } = await supabaseAdmin.storage.from(targetBucket).upload(fileName, buffer, {
-        contentType: resolvedMime,
-        upsert: true
-      });
+      let { data, error } = await withServerTimeout<any>(
+        supabaseAdmin.storage.from(targetBucket).upload(fileName, buffer, {
+          contentType: resolvedMime,
+          upsert: true
+        }),
+        25000,
+        'Storage upload'
+      );
+
+      // If cached bucket was deleted externally, recreate once and retry upload
+      if (error && /bucket.*not.*found/i.test(String(error.message || ''))) {
+        verifiedStorageBuckets.delete(targetBucket);
+        try {
+          await withServerTimeout<any>(
+            supabaseAdmin.storage.createBucket(targetBucket, { public: true }),
+            10000,
+            'Storage createBucket retry'
+          );
+          verifiedStorageBuckets.add(targetBucket);
+          const retryRes = await withServerTimeout<any>(
+            supabaseAdmin.storage.from(targetBucket).upload(fileName, buffer, {
+              contentType: resolvedMime,
+              upsert: true
+            }),
+            25000,
+            'Storage upload retry'
+          );
+          data = retryRes.data;
+          error = retryRes.error;
+        } catch (_) {}
+      }
       
       if (error) {
         console.error('Storage upload error (Admin):', error);
@@ -272,13 +316,9 @@ async function startServer() {
     const p1 = errorMsg.match(/Could not find the ['"]([^'"]+)['"] column/i);
     if (p1 && p1[1]) return p1[1];
 
-    const p2 = errorMsg.match(/column ['"]([^'"]+)['"] (of relation|does not exist)/i);
+    const p2 = errorMsg.match(/column ['"]?([^'"]+)['"]? (?:of relation [^\s]+ )?does not exist/i);
     if (p2 && p2[1]) return p2[1];
 
-    const p3 = errorMsg.match(/column ['"]([^'"]+)['"]/i);
-    if (p3 && p3[1] && !['of', 'in', 'on', 'from'].includes(p3[1].toLowerCase())) {
-      return p3[1];
-    }
     return null;
   };
 
@@ -347,8 +387,14 @@ async function startServer() {
       'payment_history_id'
     ];
 
-    // If the error explicitly mentions a column, remove it
-    const colName = extractMissingColumnName(errorMsg);
+    // Only strip columns when the database error specifically indicates an unknown/missing column or stale schema cache
+    const isMissingColumnError =
+      /could not find the ['"][^'"]+['"] column|column ['"]?[^'"]+['"]? (?:of relation [^\s]+ )?does not exist|schema cache/i.test(
+        errorMsg
+      );
+
+    // If the error explicitly mentions a missing column, remove it
+    const colName = isMissingColumnError ? extractMissingColumnName(errorMsg) : null;
     
     if (colName && colName in nextPayload) {
       console.warn(`[Server Self-Healing] Found specific stale column "${colName}" for table "${table}". Stripping...`);
@@ -358,14 +404,16 @@ async function startServer() {
       healed = true;
     }
 
-    // Also strip any known potential columns if mentioned in the general error message
-    for (const col of potentialStaleCols) {
-      if (lowerMsg.includes(col.toLowerCase()) && col in nextPayload) {
-        console.warn(`[Server Self-Healing] Stripping matching stale column "${col}" from error message...`);
-        const val = nextPayload[col];
-        delete nextPayload[col];
-        appendFallbackNote(col, val);
-        healed = true;
+    // Also strip any known potential stale columns ONLY when the error is a missing-column / schema-cache error
+    if (isMissingColumnError) {
+      for (const col of potentialStaleCols) {
+        if (lowerMsg.includes(col.toLowerCase()) && col in nextPayload) {
+          console.warn(`[Server Self-Healing] Stripping matching stale column "${col}" from error message...`);
+          const val = nextPayload[col];
+          delete nextPayload[col];
+          appendFallbackNote(col, val);
+          healed = true;
+        }
       }
     }
 
@@ -546,31 +594,49 @@ async function startServer() {
         clone.assignment_id = rawId.length > 50 ? rawId.slice(0, 50) : rawId;
       }
 
-      if (Array.isArray(clone.equipment)) {
-        clone.equipment = clone.equipment.length > 0 ? clone.equipment : null;
-      } else if (typeof clone.equipment === 'string') {
-        const trimmed = clone.equipment.trim();
-        clone.equipment = trimmed ? trimmed.split(',').map((s: string) => s.trim()).filter(Boolean) : null;
-      } else if (!clone.equipment) {
-        clone.equipment = null;
+      if ('equipment' in clone) {
+        if (Array.isArray(clone.equipment)) {
+          clone.equipment = clone.equipment.length > 0 ? clone.equipment : null;
+        } else if (typeof clone.equipment === 'string') {
+          const trimmed = clone.equipment.trim();
+          clone.equipment = trimmed ? trimmed.split(',').map((s: string) => s.trim()).filter(Boolean) : null;
+        } else if (!clone.equipment) {
+          clone.equipment = null;
+        }
       }
 
-      if (Array.isArray(clone.assigned_equipment)) {
-        clone.assigned_equipment = clone.assigned_equipment.length > 0 ? clone.assigned_equipment : null;
-      } else if (typeof clone.assigned_equipment === 'string') {
-        const trimmed = clone.assigned_equipment.trim();
-        clone.assigned_equipment = trimmed ? trimmed.split(',').map((s: string) => s.trim()).filter(Boolean) : null;
-      } else if (!clone.assigned_equipment) {
-        clone.assigned_equipment = null;
+      if ('assigned_equipment' in clone) {
+        if (Array.isArray(clone.assigned_equipment)) {
+          clone.assigned_equipment = clone.assigned_equipment.length > 0 ? clone.assigned_equipment : null;
+        } else if (typeof clone.assigned_equipment === 'string') {
+          const trimmed = clone.assigned_equipment.trim();
+          clone.assigned_equipment = trimmed ? trimmed.split(',').map((s: string) => s.trim()).filter(Boolean) : null;
+        } else if (!clone.assigned_equipment) {
+          clone.assigned_equipment = null;
+        }
       }
 
-      if (Array.isArray(clone.proofs)) {
-        clone.proofs = clone.proofs.length > 0 ? clone.proofs : null;
-      } else if (typeof clone.proofs === 'string') {
-        const trimmed = clone.proofs.trim();
-        clone.proofs = trimmed ? trimmed.split(',').map((s: string) => s.trim()).filter(Boolean) : null;
-      } else if (!clone.proofs) {
-        clone.proofs = null;
+      if ('proofs' in clone) {
+        if (Array.isArray(clone.proofs)) {
+          clone.proofs = clone.proofs.length > 0 ? clone.proofs : null;
+        } else if (typeof clone.proofs === 'string') {
+          const trimmed = clone.proofs.trim();
+          if (!trimmed) {
+            clone.proofs = null;
+          } else if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+            try {
+              clone.proofs = JSON.parse(trimmed);
+            } catch {
+              clone.proofs = trimmed;
+            }
+          } else {
+            clone.proofs = trimmed.split(',').map((s: string) => s.trim()).filter(Boolean);
+          }
+        } else if (clone.proofs && typeof clone.proofs === 'object') {
+          clone.proofs = Object.keys(clone.proofs).length > 0 ? clone.proofs : null;
+        } else if (!clone.proofs) {
+          clone.proofs = null;
+        }
       }
 
       const varchar50Cols = ['assignment_id', 'task_id', 'order_id', 'lead_id', 'staff_id', 'assignment_status', 'task_status', 'reporting_time', 'staff_type', 'event_id', 'updated_by'];
@@ -1080,9 +1146,21 @@ async function startServer() {
   let directoryCacheInFlight: Promise<any> | null = null;
   const DIRECTORY_CACHE_TTL_MS = 10_000;
 
+  function withServerTimeout<T>(promiseOrThenable: PromiseLike<T>, timeoutMs: number, label: string): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    return Promise.race([
+      Promise.resolve(promiseOrThenable),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
+      })
+    ]).finally(() => {
+      if (timer !== undefined) clearTimeout(timer);
+    });
+  }
+
   let selectAllCache: { timestamp: number; payload: { success: boolean; data: any[]; errors: any[] } } | null = null;
   let selectAllInFlight: Promise<{ success: boolean; data: any[]; errors: any[] }> | null = null;
-  const SELECT_ALL_CACHE_TTL_MS = 3_000;
+  const SELECT_ALL_CACHE_TTL_MS = 120_000;
 
   const authUserEmailCache = new Map<string, { email: string; timestamp: number }>();
   const AUTH_EMAIL_CACHE_TTL_MS = 60_000;
@@ -1099,15 +1177,19 @@ async function startServer() {
       return directoryCache;
     }
     if (directoryCacheInFlight) {
-      return directoryCacheInFlight;
+      return withServerTimeout(directoryCacheInFlight, 15000, 'Directory cache fetch');
     }
     directoryCacheInFlight = (async () => {
       try {
-        const [opRes, prodRes, usersRes] = await Promise.all([
-          db.from('operations_staff').select('*').order('name'),
-          db.from('production_staff').select('*'),
-          db.from('users').select('*')
-        ]);
+        const [opRes, prodRes, usersRes] = await withServerTimeout(
+          Promise.all([
+            db.from('operations_staff').select('*').order('name'),
+            db.from('production_staff').select('*'),
+            db.from('users').select('*')
+          ]),
+          15000,
+          'Directory cache queries'
+        );
         const entry = {
           timestamp: Date.now(),
           opData: opRes.data || [],
@@ -1206,8 +1288,8 @@ async function startServer() {
     // UUID-safe insert handler for lead_events (lead_events.id is uuid with default gen_random_uuid())
     if (table === 'lead_events' && operation === 'insert') {
       const items = Array.isArray(payload) ? payload : [payload];
-      const insertedRows: any[] = [];
       const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+      const cleanItems: any[] = [];
 
       for (const rawItem of items) {
         if (!rawItem) continue;
@@ -1224,6 +1306,25 @@ async function startServer() {
         if (cleanItem.event_shoot_type === undefined || cleanItem.event_shoot_type === null) cleanItem.event_shoot_type = '';
         if (cleanItem.event_location === undefined || cleanItem.event_location === null) cleanItem.event_location = '';
 
+        cleanItems.push(cleanItem);
+      }
+
+      if (cleanItems.length === 0) {
+        return { success: true, data: Array.isArray(payload) ? [] : null };
+      }
+
+      // Single batch insert for multi-event saves (falls back to per-row insert only if batch errors)
+      if (cleanItems.length > 1) {
+        const { data: batchData, error: batchErr } = await db.from('lead_events').insert(cleanItems).select();
+        if (!batchErr) {
+          const rows = (batchData && batchData.length > 0) ? batchData : cleanItems;
+          return { success: true, data: rows };
+        }
+        console.warn('[Server DB lead_events batch insert fallback]:', batchErr.message);
+      }
+
+      const insertedRows: any[] = [];
+      for (const cleanItem of cleanItems) {
         const { data: insData, error: insErr } = await db.from('lead_events').insert(cleanItem).select();
 
         if (!insErr && insData && insData.length > 0) {
@@ -1687,7 +1788,7 @@ async function startServer() {
       }
 
       lastError = res.error;
-      // Attempt self-healing BEFORE any upsert fallback so stale columns or invalid syntax are fixed on update first
+      // Attempt self-healing for genuinely missing columns or invalid syntax before failing
       const healed = healPayload(table, currentPayload, res.error.message || String(res.error));
       if (healed) {
         console.log(`[Server Self-Healing Loop] Stripped non-matching field, retrying ${operation} on ${table}: ${res.error.message}`);
@@ -1695,13 +1796,7 @@ async function startServer() {
         continue;
       }
 
-      if (operation === 'update' && res.error && matchCol && matchVal !== undefined && !Array.isArray(currentPayload)) {
-        const upsertPayload = { ...currentPayload, [matchCol]: matchVal };
-        const upsertRes = await db.from(table).upsert(upsertPayload, { onConflict: matchCol }).select();
-        if (!upsertRes.error) {
-          return { success: true, data: upsertRes.data };
-        }
-      }
+      // Do NOT fall back from 'update' to 'upsert' on error — converting a failed update into an insert/upsert risks creating partial or ghost records (B-09)
       break;
     }
 
@@ -1763,7 +1858,8 @@ async function startServer() {
           method: 'POST',
           headers: { 'Content-Type': 'text/plain;charset=utf-8' },
           body: jsonString,
-          redirect: 'follow'
+          redirect: 'follow',
+          signal: AbortSignal.timeout(10000)
         }).catch(() => null);
 
         // Attempt 2: If 405 Method Not Allowed, fallback to GET (in case Google Apps Script web app only implemented doGet)
@@ -1778,7 +1874,8 @@ async function startServer() {
 
             response = await fetch(urlObj.toString(), {
               method: 'GET',
-              redirect: 'follow'
+              redirect: 'follow',
+              signal: AbortSignal.timeout(10000)
             }).catch(() => null);
           } catch (_) {
             // Ignore URL parse error for fallback
@@ -1791,7 +1888,8 @@ async function startServer() {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: jsonString,
-            redirect: 'follow'
+            redirect: 'follow',
+            signal: AbortSignal.timeout(10000)
           }).catch(() => null);
         }
 
@@ -2018,12 +2116,22 @@ async function startServer() {
               db.from('payment_history').select('*')
             ];
 
-            const results = await Promise.all(
-              queries.map(q => Promise.resolve(q).catch(err => ({ data: [], error: { message: err?.message || String(err) } })))
+            const results = await withServerTimeout(
+              Promise.all(
+                queries.map((q, idx) =>
+                  withServerTimeout(
+                    Promise.resolve(q),
+                    15000,
+                    `select-all query #${idx}`
+                  ).catch(err => ({ data: [], error: { message: err?.message || String(err) } }))
+                )
+              ),
+              20000,
+              'select-all batch'
             );
 
-            const data = results.map(r => r?.data || []);
-            const errors = results.map(r => r?.error ? r.error.message : null);
+            const data = results.map((r: any) => r?.data || []);
+            const errors = results.map((r: any) => r?.error ? r.error.message : null);
 
             // Warm directory cache from select-all results
             if (!errors[0] && !errors[8] && !errors[22]) {
@@ -2046,11 +2154,16 @@ async function startServer() {
           }
         })();
       }
-      const responsePayload = await selectAllInFlight;
+      const responsePayload = await withServerTimeout(selectAllInFlight, 22000, '/api/db/select-all').catch((err) => {
+        selectAllInFlight = null;
+        throw err;
+      });
       res.json(responsePayload);
     } catch (err: any) {
       console.error('[Server DB Select All Exception]', err);
-      res.status(500).json({ success: false, error: err.message || String(err) });
+      if (!res.headersSent) {
+        res.status(500).json({ success: false, error: err.message || String(err) });
+      }
     }
   });
 
@@ -2276,16 +2389,22 @@ async function startServer() {
           final_image_customer_name: savedRecord.final_image_customer_name || null,
           final_image_production_id: savedRecord.final_image_production_id || null
         };
-        const { error: upsertErr } = await db
-          .from('client_acceptance_verifications')
-          .upsert(fullSupabasePayload, { onConflict: 'order_id,event_id' });
+        const { error: upsertErr } = await withServerTimeout<any>(
+          db.from('client_acceptance_verifications').upsert(fullSupabasePayload, { onConflict: 'order_id,event_id' }),
+          8000,
+          'CA upsert'
+        );
 
         if (upsertErr) {
           const msg = String(upsertErr.message || upsertErr.details || '');
           if (upsertErr.code === 'PGRST204' || upsertErr.code === '42703' || /column/i.test(msg)) {
-            await db.from('client_acceptance_verifications').upsert(legacySupabasePayload, {
-              onConflict: 'order_id,event_id'
-            });
+            await withServerTimeout<any>(
+              db.from('client_acceptance_verifications').upsert(legacySupabasePayload, {
+                onConflict: 'order_id,event_id'
+              }),
+              8000,
+              'CA legacy upsert'
+            );
           } else {
             console.warn('[Server CA Storage] Supabase upsert warning:', upsertErr);
           }
@@ -2299,20 +2418,28 @@ async function startServer() {
         const db = getServerSupabase();
         let matchedProds: any[] | null = null;
         if (final_image_production_id) {
-          const { data: exactProds } = await db.from('production')
-            .select('production_id, validated_server_uploads')
-            .eq('production_id', String(final_image_production_id).trim())
-            .limit(1);
+          const { data: exactProds } = await withServerTimeout<any>(
+            db.from('production')
+              .select('production_id, validated_server_uploads')
+              .eq('production_id', String(final_image_production_id).trim())
+              .limit(1),
+            8000,
+            'CA sync prod exact'
+          );
           if (Array.isArray(exactProds) && exactProds.length > 0) {
             matchedProds = exactProds;
           }
         }
         if (!matchedProds || matchedProds.length === 0) {
           const orFilters = [`order_id.eq.${cleanOrderId}`, `tracking_id.eq.${cleanOrderId}`];
-          const { data: orderProds } = await db.from('production')
-            .select('production_id, validated_server_uploads')
-            .or(orFilters.join(','))
-            .limit(5);
+          const { data: orderProds } = await withServerTimeout<any>(
+            db.from('production')
+              .select('production_id, validated_server_uploads')
+              .or(orFilters.join(','))
+              .limit(5),
+            8000,
+            'CA sync prod order'
+          );
           matchedProds = orderProds;
         }
 
@@ -2375,11 +2502,19 @@ async function startServer() {
                 final_image_customer_name: final_image_url ? (savedRecord.final_image_customer_name || '') : null
               } : {})
             };
-            const { error: prodUpErr } = await db.from('production').update(fullProdUp).eq('production_id', mProd.production_id);
+            const { error: prodUpErr } = await withServerTimeout<any>(
+              db.from('production').update(fullProdUp).eq('production_id', mProd.production_id),
+              8000,
+              'CA sync prod update'
+            );
             if (prodUpErr) {
               const pMsg = String(prodUpErr.message || prodUpErr.details || '');
               if (prodUpErr.code === 'PGRST204' || prodUpErr.code === '42703' || /column/i.test(pMsg)) {
-                await db.from('production').update(legacyProdUp).eq('production_id', mProd.production_id);
+                await withServerTimeout<any>(
+                  db.from('production').update(legacyProdUp).eq('production_id', mProd.production_id),
+                  8000,
+                  'CA sync legacy prod update'
+                );
               }
             }
           }
@@ -2407,7 +2542,11 @@ async function startServer() {
       if (!caSupabaseTableMissing) {
         try {
           const db = getServerSupabase();
-          const { data: dbRecords, error } = await db.from('client_acceptance_verifications').select('*');
+          const { data: dbRecords, error } = await withServerTimeout<any>(
+            db.from('client_acceptance_verifications').select('*'),
+            8000,
+            'CA list select'
+          );
           if (error && (error.message?.includes('Could not find the table') || error.message?.includes('does not exist'))) {
             caSupabaseTableMissing = true;
           } else if (!error && Array.isArray(dbRecords) && dbRecords.length > 0) {
@@ -3072,102 +3211,124 @@ async function startServer() {
       return null;
     }
 
-    // Fast path 1: check staff tables (operations_staff & production_staff) for notes.auth_user_id
-    if (targetEmail || (targetMobile && targetMobile.length >= 7 && targetMobile !== '0000000000')) {
+    // Fast path 1 & 2 in parallel: check staff tables (notes.auth_user_id) and public.users simultaneously
+    const hasValidMobile = Boolean(targetMobile && targetMobile.length >= 7 && targetMobile !== '0000000000');
+    if (targetEmail || hasValidMobile) {
       try {
-        const [opCheck, prodCheck] = await Promise.all([
+        const [opCheck, prodCheck, userByEmail, userByMobile] = await Promise.all([
           targetEmail
             ? db.from('operations_staff').select('notes, mobile').ilike('email', targetEmail).maybeSingle()
             : db.from('operations_staff').select('notes, mobile').eq('mobile', targetMobile).maybeSingle(),
           targetEmail
             ? db.from('production_staff').select('notes, mobile').ilike('email', targetEmail).maybeSingle()
-            : db.from('production_staff').select('notes, mobile').eq('mobile', targetMobile).maybeSingle()
+            : db.from('production_staff').select('notes, mobile').eq('mobile', targetMobile).maybeSingle(),
+          targetEmail
+            ? db.from('users').select('id').ilike('email', targetEmail).maybeSingle()
+            : Promise.resolve({ data: null }),
+          hasValidMobile
+            ? db.from('users').select('id').eq('mobile', targetMobile).maybeSingle()
+            : Promise.resolve({ data: null })
         ]);
-        const notesIds = [
+
+        const candidateAuthIds = Array.from(new Set([
           extractNotesAuthUserIdServer(opCheck?.data?.notes),
-          extractNotesAuthUserIdServer(prodCheck?.data?.notes)
-        ].filter(Boolean) as string[];
-        for (const nid of notesIds) {
-          if (nid && nid !== opts.authId) {
-            const { data: byIdData, error: byIdErr } = await db.auth.admin.getUserById(nid);
-            if (!byIdErr && byIdData?.user) {
-              return byIdData.user;
+          extractNotesAuthUserIdServer(prodCheck?.data?.notes),
+          userByEmail?.data?.id || null,
+          userByMobile?.data?.id || null
+        ].filter((id): id is string => Boolean(id) && id !== opts.authId)));
+
+        if (candidateAuthIds.length > 0) {
+          const authResults = await Promise.all(
+            candidateAuthIds.map((nid) =>
+              db.auth.admin.getUserById(nid).catch(() => ({ data: null, error: true }))
+            )
+          );
+          for (const res of authResults) {
+            if (!res?.error && res?.data?.user && isMatchingUser(res.data.user, !targetEmail)) {
+              return res.data.user;
             }
           }
         }
       } catch (_) {}
     }
 
-    // Fast path 2: check public.users by email/mobile to find candidate auth ID directly
-    if (targetEmail) {
-      try {
-        const { data: uRow } = await db.from('users').select('id').ilike('email', targetEmail).maybeSingle();
-        if (uRow?.id && uRow.id !== opts.authId) {
-          const { data: byIdData, error: byIdErr } = await db.auth.admin.getUserById(uRow.id);
-          if (!byIdErr && byIdData?.user && isMatchingUser(byIdData.user, false)) {
-            return byIdData.user;
-          }
-        }
-      } catch (_) {}
-    }
-    if (targetMobile && targetMobile.length >= 7 && targetMobile !== '0000000000') {
-      try {
-        const { data: uRow } = await db.from('users').select('id').eq('mobile', targetMobile).maybeSingle();
-        if (uRow?.id && uRow.id !== opts.authId) {
-          const { data: byIdData, error: byIdErr } = await db.auth.admin.getUserById(uRow.id);
-          if (!byIdErr && byIdData?.user) {
-            return byIdData.user;
-          }
-        }
-      } catch (_) {}
-    }
+    const matchInList = (usersList: any[]): { emailMatch: any | null; mobileMatch: any | null } => {
+      let emailMatch: any = null;
+      let mobileMatch: any = null;
+      if (targetEmail) {
+        emailMatch = usersList.find((u: any) =>
+          cleanEmail(u.email) === targetEmail || cleanEmail(u.user_metadata?.original_email) === targetEmail
+        ) || null;
+      }
+      if (!emailMatch && hasValidMobile) {
+        mobileMatch = usersList.find((u: any) => {
+          const uPhone = cleanPhone(u.phone);
+          const uMetaMob = cleanPhone(u.user_metadata?.mobile);
+          const uEm = cleanEmail(u.email);
+          return (uPhone && uPhone === targetMobile) ||
+            (uMetaMob && uMetaMob === targetMobile) ||
+            (uEm === `${targetMobile}@photocrew.com`);
+        }) || null;
+      }
+      return { emailMatch, mobileMatch };
+    };
 
-    // Use small page size (10) and skip corrupt pages rather than aborting the whole scan
-    let page = 1;
-    const perPage = 10;
+    // Scan in 50-user pages (5x fewer roundtrips); if a page hits a corrupt row, fall back to 10-user sub-pages for that block only
+    let bigPage = 1;
+    const bigPerPage = 50;
     let mobileCandidate: any = null;
     let consecutiveErrors = 0;
 
-    while (page <= 80) {
+    while (bigPage <= 20) {
       try {
-        const { data: listData, error: listErr } = await db.auth.admin.listUsers({ page, perPage });
+        const { data: listData, error: listErr } = await db.auth.admin.listUsers({ page: bigPage, perPage: bigPerPage });
         if (listErr) {
-          console.warn(`[Server Auth listUsers error page ${page}]:`, listErr.message);
-          consecutiveErrors++;
-          if (consecutiveErrors >= 5) break;
-          page++;
+          console.warn(`[Server Auth listUsers bigPage ${bigPage} error, falling back to 10-row chunks]:`, listErr.message);
+          let chunkHits = 0;
+          const startSubPage = (bigPage - 1) * 5 + 1;
+          for (let sp = startSubPage; sp < startSubPage + 5; sp++) {
+            try {
+              const { data: subData, error: subErr } = await db.auth.admin.listUsers({ page: sp, perPage: 10 });
+              if (subErr) continue;
+              const subUsers = subData?.users || [];
+              if (subUsers.length === 0) break;
+              chunkHits += subUsers.length;
+              const { emailMatch, mobileMatch } = matchInList(subUsers);
+              if (emailMatch) return emailMatch;
+              if (!mobileCandidate && mobileMatch) {
+                mobileCandidate = mobileMatch;
+                if (!targetEmail) return mobileCandidate;
+              }
+              if (subUsers.length < 10) return mobileCandidate || null;
+            } catch (_) {}
+          }
+          if (chunkHits === 0) {
+            consecutiveErrors++;
+            if (consecutiveErrors >= 3) break;
+          } else {
+            consecutiveErrors = 0;
+          }
+          bigPage++;
           continue;
         }
         consecutiveErrors = 0;
         const usersList = listData?.users || [];
         if (usersList.length === 0) break;
 
-        if (targetEmail) {
-          const emailMatch = usersList.find((u: any) =>
-            cleanEmail(u.email) === targetEmail || cleanEmail(u.user_metadata?.original_email) === targetEmail
-          );
-          if (emailMatch) return emailMatch;
+        const { emailMatch, mobileMatch } = matchInList(usersList);
+        if (emailMatch) return emailMatch;
+        if (!mobileCandidate && mobileMatch) {
+          mobileCandidate = mobileMatch;
+          if (!targetEmail) return mobileCandidate;
         }
 
-        if (!mobileCandidate && targetMobile && targetMobile.length >= 7 && targetMobile !== '0000000000') {
-          mobileCandidate = usersList.find((u: any) => {
-            const uPhone = cleanPhone(u.phone);
-            const uMetaMob = cleanPhone(u.user_metadata?.mobile);
-            const uEm = cleanEmail(u.email);
-            return (uPhone && uPhone === targetMobile) ||
-              (uMetaMob && uMetaMob === targetMobile) ||
-              (uEm === `${targetMobile}@photocrew.com`);
-          }) || null;
-          if (!targetEmail && mobileCandidate) return mobileCandidate;
-        }
-
-        if (usersList.length < perPage) break;
-        page++;
+        if (usersList.length < bigPerPage) break;
+        bigPage++;
       } catch (e) {
-        console.warn(`[Server Auth listUsers exception page ${page}]:`, e);
+        console.warn(`[Server Auth listUsers exception bigPage ${bigPage}]:`, e);
         consecutiveErrors++;
-        if (consecutiveErrors >= 5) break;
-        page++;
+        if (consecutiveErrors >= 3) break;
+        bigPage++;
       }
     }
 
@@ -4877,9 +5038,11 @@ async function startServer() {
 
     app.use(async (req, res, next) => {
       try {
-        // Respond immediately to HEAD readiness probes even while Vite is warming up
-        if (!viteInstance && req.method === 'HEAD' && (req.path === '/' || req.path === '/index.html')) {
-          return res.status(200).end();
+        // Respond immediately to readiness probes (HEAD or control-plane/curl GET) while Vite is warming up
+        const ua = String(req.headers['user-agent'] || '');
+        const isReadinessProbe = req.method === 'HEAD' || /^(Go-http-client|curl)/i.test(ua);
+        if (!viteInstance && isReadinessProbe && (req.path === '/' || req.path === '/index.html')) {
+          return res.status(200).send('OK');
         }
         const vite = viteInstance || (await getViteServer());
         return vite.middlewares(req, res, next);

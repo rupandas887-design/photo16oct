@@ -16,7 +16,8 @@ import { Production, EditingStatus, Staff } from '../types';
 import { performBusinessOwnerReview } from '../utils/businessOwnerReview';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, Legend } from 'recharts';
 import { ProjectDetailModal } from './ProjectDetailModal';
-import { formatINR, extractEventsList, triggerAutoScrollAndFocus, convertTo12Hour, formatQtyItem, parseQtyAndText, parseDeliverablesWithQty, uploadProofToStorage, resolveStorageUrl, parseCustomerProof, ParsedCustomerProof, formatDateDDMMYY, checkGlobalStaffUniqueness, formatStaffErrorMessage, verifyStaffDatabaseUniqueness, scrollToFirstError } from '../utils';
+import { formatINR, extractEventsList, triggerAutoScrollAndFocus, convertTo12Hour, formatQtyItem, parseQtyAndText, parseDeliverablesWithQty, uploadProofToStorage, resolveStorageUrl, parseCustomerProof, ParsedCustomerProof, formatDateDDMMYY, checkGlobalStaffUniqueness, formatStaffErrorMessage, verifyStaffDatabaseUniqueness, scrollToFirstError, deserializeLeadEvents } from '../utils';
+import { withTimeout } from '../utils/asyncTimeout';
 import { AppLogo } from './AppLogo';
 import { AddNoteModal } from './AddNoteModal';
 import { SafeProofImage } from './ui/SafeProofImage';
@@ -1554,6 +1555,9 @@ ${coordinatorName}`;
   // Enhanced Staff and Role states for Editor Performance and Staff Directory
   const [isStaffModalOpen, setIsStaffModalOpen] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const isSavingRef = useRef(false);
+  const isSavingProgressRef = useRef(false);
+  const resendTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [editingStaffMember, setEditingStaffMember] = useState<Staff | null>(null);
   const [viewingStaffMember, setViewingStaffMember] = useState<Staff | null>(null);
   const [selectedMetricDetail, setSelectedMetricDetail] = useState<{ type: string; memberName: string; list: any[] } | null>(null);
@@ -4443,6 +4447,7 @@ _Please acknowledge receipt of this task assignment._`;
   const [addStaffError, setAddStaffError] = useState('');
   const [addStaffSuccess, setAddStaffSuccess] = useState('');
   const [isSubmittingStaff, setIsSubmittingStaff] = useState(false);
+  const isSubmittingStaffRef = useRef(false);
   const [showSmartFilter, setShowSmartFilter] = useState(false);
   const [editingStaffId, setEditingStaffId] = useState<string | null>(null);
   const [openSkillsStaffId, setOpenSkillsStaffId] = useState<string | null>(null);
@@ -4895,6 +4900,14 @@ _Please acknowledge receipt of this task assignment._`;
   }, []);
 
   useEffect(() => {
+    return () => {
+      if (resendTimerRef.current) {
+        clearTimeout(resendTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     if (workflowActionType === 'assign_editor' && activeWorkflowProd) {
       setSelectedWfEditor(null);
       setWfTargetDeliveryDate('');
@@ -4903,7 +4916,6 @@ _Please acknowledge receipt of this task assignment._`;
 
   useEffect(() => {
     if (assignedEditorsModalProd) {
-      document.body.style.overflow = 'hidden';
       // Increased delay to 300ms to allow for rendering
       triggerAutoScrollAndFocus('#production_assigned_team_modal', 300);
       
@@ -4914,10 +4926,6 @@ _Please acknowledge receipt of this task assignment._`;
           scrollElem.scrollTop = 0;
         }
       }, 350); // Slightly after the focus trigger
-      
-      return () => {
-        document.body.style.overflow = '';
-      };
     }
   }, [assignedEditorsModalProd]);
 
@@ -7807,9 +7815,9 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
 
         const handleSaveStaff = async (e: React.FormEvent) => {
           e.preventDefault();
+          if (isSubmittingStaffRef.current || isSubmittingStaff) return;
           setAddStaffError('');
           setAddStaffSuccess('');
-          setIsSubmittingStaff(true);
 
           const name = newStaffName.trim();
           const mobile = newStaffMobile.trim();
@@ -7819,40 +7827,36 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
 
           if (!name) {
             setAddStaffError('Staff Full Name is required.');
-            setIsSubmittingStaff(false);
             return;
           }
           if (!newStaffType) {
             setAddStaffError('Please select Staff Type.');
-            setIsSubmittingStaff(false);
             return;
           }
           if (!mobile) {
             setAddStaffError('Mobile Number is required.');
-            setIsSubmittingStaff(false);
             return;
           }
           if (!email) {
             setAddStaffError('Email is required.');
-            setIsSubmittingStaff(false);
             return;
           }
           if (!editingStaffId && (!password || password.trim() === '')) {
             setAddStaffError('Password is required.');
-            setIsSubmittingStaff(false);
             return;
           }
 
           // Comma-separated skills
           const skillsArray = newStaffSkills;
 
+          isSubmittingStaffRef.current = true;
+          setIsSubmittingStaff(true);
           try {
             if (editingStaffId) {
               const hasNewPwd = typeof password === 'string' && password.trim() !== '';
               const exactPwd = hasNewPwd ? password : '';
               if (hasNewPwd && exactPwd.length < 6) {
                 setAddStaffError('Password must be at least 6 characters.');
-                setIsSubmittingStaff(false);
                 return;
               }
 
@@ -7871,16 +7875,23 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                 setCurrentStaffPassword(exactPwd);
                 setShowCurrentPassword(true);
                 setCurrentPasswordError('');
-                const refreshedStatus = await fetchStaffPasswordStatus(
-                  { staff_id: editingStaffId, email, mobile },
-                  'production'
-                );
-                if (refreshedStatus?.password) {
-                  setCurrentStaffPassword(refreshedStatus.password);
-                }
+                withTimeout(
+                  fetchStaffPasswordStatus(
+                    { staff_id: editingStaffId, email, mobile },
+                    'production'
+                  ),
+                  10000,
+                  'Password status verification'
+                )
+                  .then((refreshedStatus) => {
+                    if (refreshedStatus?.password) {
+                      setCurrentStaffPassword(refreshedStatus.password);
+                    }
+                  })
+                  .catch(() => null);
               }
               if (refreshData) {
-                try { await refreshData(); } catch (e) {}
+                refreshData().catch(() => {});
               }
               setAddStaffSuccess(
                 hasNewPwd
@@ -7891,7 +7902,6 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                 setTimeout(() => {
                   setAddStaffSuccess('');
                 }, 4000);
-                setIsSubmittingStaff(false);
                 return;
               }
             } else {
@@ -7900,18 +7910,21 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
               const exactPwd = hasPwd ? password : '';
               if (!hasPwd || exactPwd.length < 6) {
                 setAddStaffError('Password must be at least 6 characters.');
-                setIsSubmittingStaff(false);
                 return;
               }
 
               // 2. Query and verify actual database uniqueness across production_staff, users, operations_staff
               const computedEmail = email || `${mobile}@photocrew.com`;
-              const uniquenessCheck = await verifyStaffDatabaseUniqueness(
-                supabaseClient,
-                mobile,
-                computedEmail,
-                null,
-                null
+              const uniquenessCheck = await withTimeout(
+                verifyStaffDatabaseUniqueness(
+                  supabaseClient,
+                  mobile,
+                  computedEmail,
+                  null,
+                  null
+                ),
+                12000,
+                'Staff uniqueness check'
               );
 
               if (!uniquenessCheck.isUnique) {
@@ -7924,7 +7937,6 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                 } else {
                   setAddStaffError(uniquenessCheck.error || "Registration validation failed.");
                 }
-                setIsSubmittingStaff(false);
                 return;
               }
 
@@ -7969,6 +7981,7 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
             const formattedMsg = formatStaffErrorMessage(err);
             setAddStaffError(formattedMsg);
           } finally {
+            isSubmittingStaffRef.current = false;
             setIsSubmittingStaff(false);
           }
         };
@@ -10602,11 +10615,13 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                   return (
                     <form onSubmit={async (e) => {
                       e.preventDefault();
+                      if (isSavingRef.current || isSaving) return;
                       if (!wfTargetDeliveryDate) {
                         setWfError('Please select a Target Delivery Date.');
                         return;
                       }
                       
+                      isSavingRef.current = true;
                       try {
                         setIsSaving(true);
                         const orderId = order?.order_id || activeWorkflowProd?.tracking_id || activeWorkflowProd?.production_id;
@@ -10622,7 +10637,11 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                             .select('*')
                             .or(`production_id.eq.${activeWorkflowProd.production_id},order_id.eq.${orderId}`);
                         }
-                        const { data: latestDbAssignments, error: fetchErr } = await fetchQuery;
+                        const { data: latestDbAssignments, error: fetchErr } = await withTimeout(
+                          fetchQuery,
+                          15000,
+                          'Fetch editor assignments'
+                        );
                         if (fetchErr) throw fetchErr;
 
                         const startedAssignments = (latestDbAssignments || []).filter(a => isEditorAssignmentStarted(a));
@@ -10647,10 +10666,14 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                         const unstartedAssignments = (latestDbAssignments || []).filter(a => !isEditorAssignmentStarted(a));
                         const unstartedIds = unstartedAssignments.map(a => a.assignment_id || a.id).filter(Boolean);
                         if (unstartedIds.length > 0) {
-                          const { error: deleteError } = await supabaseClient
-                            .from('editor_assignments')
-                            .delete()
-                            .in('assignment_id', unstartedIds);
+                          const { error: deleteError } = await withTimeout(
+                            supabaseClient
+                              .from('editor_assignments')
+                              .delete()
+                              .in('assignment_id', unstartedIds),
+                            15000,
+                            'Delete unstarted assignments'
+                          );
                             
                           if (deleteError) throw deleteError;
                         }
@@ -10695,9 +10718,13 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                         }
                         
                         if (newAssignments.length > 0) {
-                          const { error: insertError } = await supabaseClient
-                            .from('editor_assignments')
-                            .insert(newAssignments);
+                          const { error: insertError } = await withTimeout(
+                            supabaseClient
+                              .from('editor_assignments')
+                              .insert(newAssignments),
+                            15000,
+                            'Insert editor assignments'
+                          );
                           if (insertError) throw insertError;
                         }
                         
@@ -10757,17 +10784,18 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                           assigned_role: rolesJoined
                         });
                         
+                        setActiveWorkflowProd(null);
+                        setWorkflowActionType(null);
+                        
                         if (typeof refreshData === 'function') {
-                          await refreshData();
+                          refreshData().catch(() => {});
                         }
                         
                         alert("Editor assignments saved successfully!");
-                        
-                        setActiveWorkflowProd(null);
-                        setWorkflowActionType(null);
                       } catch (err: any) {
                         setWfError(err.message || 'Failed to assign editors');
                       } finally {
+                        isSavingRef.current = false;
                         setIsSaving(false);
                       }
                     }} className="space-y-5 font-sans text-left">
@@ -10934,6 +10962,7 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                   return (
                     <form onSubmit={async (e) => {
                       e.preventDefault();
+                      if (isSavingRef.current || isSaving) return;
 
                       // Strict validation: cannot submit if any assigned deliverable lacks a real persisted server upload
                       const pendingUploads = deliverableUploadStatuses.filter(d => !d.isUploaded);
@@ -10945,6 +10974,7 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                         return;
                       }
 
+                      isSavingRef.current = true;
                       try {
                         setIsSaving(true);
                         await updateProduction(activeWorkflowProd.production_id, {
@@ -10959,6 +10989,7 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                       } catch (err: any) {
                         alert("Failed to update status: " + (err.message || err));
                       } finally {
+                        isSavingRef.current = false;
                         setIsSaving(false);
                       }
                     }} className="space-y-5 font-sans text-left">
@@ -11417,6 +11448,8 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                     <form
                       onSubmit={async (e) => {
                         e.preventDefault();
+                        if (isSavingRef.current || isSaving) return;
+                        isSavingRef.current = true;
                         setIsSaving(true);
                         try {
                           const updates: any = {
@@ -11461,6 +11494,7 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                           console.error("Failed to update status:", err);
                           alert("Failed to update status: " + (err.message || err));
                         } finally {
+                          isSavingRef.current = false;
                           setIsSaving(false);
                         }
                       }}
@@ -13678,8 +13712,16 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                 </div>
                 <form onSubmit={async (e) => {
                   e.preventDefault();
+                  if (isSavingRef.current || isSaving) return;
+                  isSavingRef.current = true;
                   setIsSaving(true);
-                  setTimeout(() => { setIsSaving(false); setCustomerReviewResendProd(null); }, 500);
+                  if (resendTimerRef.current) clearTimeout(resendTimerRef.current);
+                  resendTimerRef.current = setTimeout(() => {
+                    isSavingRef.current = false;
+                    setIsSaving(false);
+                    setCustomerReviewResendProd(null);
+                    resendTimerRef.current = null;
+                  }, 500);
                 }} className="p-5 space-y-4">
                   <p className="text-xs text-zinc-400 font-mono">Send the review link to the customer via WhatsApp.</p>
                   {/* Buttons */}
@@ -13759,6 +13801,7 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                 <form
                   onSubmit={async (e) => {
                     e.preventDefault();
+                    if (isSavingRef.current || isSaving || isSavingProgress) return;
                     
                     if (caDeliveryMethod === 'server_link' && caServerLink.trim()) {
                       const lower = caServerLink.toLowerCase();
@@ -13768,6 +13811,7 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                       }
                     }
 
+                    isSavingRef.current = true;
                     try {
                       setIsSaving(true);
                       const cleanOrderId = order?.order_id || (clientAcceptanceProd as any).order_id || trackingId || clientAcceptanceProd.production_id;
@@ -13852,14 +13896,15 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                         final_image_production_id: clientAcceptanceProd.production_id
                       });
                       
-                      if (refreshData) {
-                        await refreshData();
-                      }
                       setClientAcceptanceProd(null);
                       setCaFinalImageLightboxOpen(false);
+                      if (refreshData) {
+                        refreshData().catch(() => {});
+                      }
                     } catch (err: any) {
                       alert(`Error finalizing Client Acceptance: ${err.message || err}`);
                     } finally {
+                      isSavingRef.current = false;
                       setIsSaving(false);
                     }
                   }}
@@ -14151,6 +14196,7 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                       type="button"
                       disabled={isSaving || isSavingProgress || caUploadingFinalImage}
                       onClick={async () => {
+                        if (isSavingRef.current || isSavingProgressRef.current || isSaving || isSavingProgress) return;
                         if (caDeliveryMethod === 'server_link' && caServerLink.trim()) {
                           const lower = caServerLink.toLowerCase();
                           if (lower.includes('drive.google.com') || lower.includes('docs.google.com')) {
@@ -14159,6 +14205,7 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                           }
                         }
 
+                        isSavingProgressRef.current = true;
                         try {
                           setIsSavingProgress(true);
                           const cleanOrderId = order?.order_id || (clientAcceptanceProd as any).order_id || trackingId || clientAcceptanceProd.production_id;
@@ -14241,6 +14288,7 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                         } catch (err: any) {
                           alert(`Failed to save progress: ${err.message}`);
                         } finally {
+                          isSavingProgressRef.current = false;
                           setIsSavingProgress(false);
                         }
                       }}

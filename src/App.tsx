@@ -1,38 +1,11 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, Suspense, lazy } from 'react';
 import { supabaseClient } from './supabaseClient';
 import { RoleProvider, useRole } from './components/RoleContext';
 import { RoleSwitcher } from './components/RoleSwitcher';
-import { Dashboard } from './components/Dashboard';
-import { SalesAnalytics } from './components/analytics/SalesAnalytics';
-import { OperationsAnalytics } from './components/analytics/OperationsAnalytics';
-import { ProductionAnalytics } from './components/analytics/ProductionAnalytics';
-import { BusinessOverviewAnalytics } from './components/analytics/BusinessOverviewAnalytics';
-import { SalesDashboardModule } from './components/SalesDashboardModule';
-import { OperationsModule } from './components/OperationsModule';
-import { StaffModule } from './components/StaffModule';
-import { ProductionStaffModule } from './components/ProductionStaffModule';
-import { OperationsStaffReport } from './components/OperationsStaffReport';
-import { ProductionStaffReport } from './components/ProductionStaffReport';
-import { ProductionModule } from './components/ProductionModule';
-import { ProductionExtensionContainer } from './components/ProductionDashboardUpdates';
-import { StaffManagementModule } from './components/StaffManagementModule';
-import { PaymentsModule } from './components/PaymentsModule';
-import { PendingPaymentsReport } from './components/analytics/PendingPaymentsReport';
-import { OrderSearch } from './components/OrderSearch';
 import { LoginScreen } from './components/LoginScreen';
 import { StudioLoader } from './components/StudioLoader';
-import { UserManagementModule } from './components/UserManagementModule';
-import { SalesStaffManagementModule } from './components/SalesStaffManagementModule';
-import { DatabaseHealthModule } from './components/DatabaseHealthModule';
-import { NotificationsModule } from './components/NotificationsModule';
-import { BusinessOwnerDashboard } from './components/BusinessOwnerDashboard';
-import { 
-  OwnerRevenueAnalytics, 
-  OwnerEventCalendar, 
-  OwnerSalesReport, 
-  OwnerStaffPerformanceReport
-} from './components/OwnerModule';
 import { AppLogo } from './components/AppLogo';
+import { ModuleErrorBoundary } from './components/ModuleErrorBoundary';
 import { initGlobalModalViewportHandler, initGlobalErrorViewportHandler, getAllMatchingOrderIds, calculateStaffActiveBookingsCount } from './utils';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
@@ -40,6 +13,47 @@ import {
   UserPlus, Truck, Layers, CheckSquare, Clock, Play, BarChart3, LogOut, Calendar, TrendingUp, DollarSign, FileText, Package,
   LayoutDashboard, ShieldCheck, ClipboardList
 } from 'lucide-react';
+
+function lazyWithRetry<T extends React.ComponentType<any>>(
+  importer: () => Promise<{ default: T }>,
+  retries = 3,
+  intervalMs = 400
+): React.LazyExoticComponent<T> {
+  return lazy(async () => {
+    let lastError: unknown;
+    for (let attempt = 0; attempt < retries; attempt++) {
+      try {
+        return await importer();
+      } catch (err) {
+        lastError = err;
+        await new Promise((resolve) => setTimeout(resolve, intervalMs * (attempt + 1)));
+      }
+    }
+    throw lastError;
+  });
+}
+
+const SalesAnalytics = lazyWithRetry(() => import('./components/analytics/SalesAnalytics').then(m => ({ default: m.SalesAnalytics })));
+const OperationsAnalytics = lazyWithRetry(() => import('./components/analytics/OperationsAnalytics').then(m => ({ default: m.OperationsAnalytics })));
+const ProductionAnalytics = lazyWithRetry(() => import('./components/analytics/ProductionAnalytics').then(m => ({ default: m.ProductionAnalytics })));
+const BusinessOverviewAnalytics = lazyWithRetry(() => import('./components/analytics/BusinessOverviewAnalytics').then(m => ({ default: m.BusinessOverviewAnalytics })));
+const PendingPaymentsReport = lazyWithRetry(() => import('./components/analytics/PendingPaymentsReport').then(m => ({ default: m.PendingPaymentsReport })));
+const SalesDashboardModule = lazyWithRetry(() => import('./components/SalesDashboardModule').then(m => ({ default: m.SalesDashboardModule })));
+const OperationsModule = lazyWithRetry(() => import('./components/OperationsModule').then(m => ({ default: m.OperationsModule })));
+const StaffModule = lazyWithRetry(() => import('./components/StaffModule').then(m => ({ default: m.StaffModule })));
+const ProductionStaffModule = lazyWithRetry(() => import('./components/ProductionStaffModule').then(m => ({ default: m.ProductionStaffModule })));
+const OperationsStaffReport = lazyWithRetry(() => import('./components/OperationsStaffReport').then(m => ({ default: m.OperationsStaffReport })));
+const ProductionStaffReport = lazyWithRetry(() => import('./components/ProductionStaffReport').then(m => ({ default: m.ProductionStaffReport })));
+const ProductionModule = lazyWithRetry(() => import('./components/ProductionModule').then(m => ({ default: m.ProductionModule })));
+const ProductionExtensionContainer = lazyWithRetry(() => import('./components/ProductionDashboardUpdates').then(m => ({ default: m.ProductionExtensionContainer })));
+const StaffManagementModule = lazyWithRetry(() => import('./components/StaffManagementModule').then(m => ({ default: m.StaffManagementModule })));
+const PaymentsModule = lazyWithRetry(() => import('./components/PaymentsModule').then(m => ({ default: m.PaymentsModule })));
+const OrderSearch = lazyWithRetry(() => import('./components/OrderSearch').then(m => ({ default: m.OrderSearch })));
+const UserManagementModule = lazyWithRetry(() => import('./components/UserManagementModule').then(m => ({ default: m.UserManagementModule })));
+const SalesStaffManagementModule = lazyWithRetry(() => import('./components/SalesStaffManagementModule').then(m => ({ default: m.SalesStaffManagementModule })));
+const DatabaseHealthModule = lazyWithRetry(() => import('./components/DatabaseHealthModule').then(m => ({ default: m.DatabaseHealthModule })));
+const NotificationsModule = lazyWithRetry(() => import('./components/NotificationsModule').then(m => ({ default: m.NotificationsModule })));
+const BusinessOwnerDashboard = lazyWithRetry(() => import('./components/BusinessOwnerDashboard').then(m => ({ default: m.BusinessOwnerDashboard })));
 
 const AccessDeniedView: React.FC<{ section: string }> = ({ section }) => {
   return (
@@ -1073,43 +1087,58 @@ const MainAppContent: React.FC = () => {
                 {!isTabAllowed(activeTab) ? (
                   <AccessDeniedView section={activeTab.split('_').join(' ').toUpperCase()} />
                 ) : (
-                  <>
-                    {['owner_overview', 'owner_calendar', 'owner_approval', 'owner_summary', 'owner_leads_report', 'owner_revenue', 'owner_sales_report', 'owner_staff_performance', 'password_reset'].includes(activeTab) && (
-                      <BusinessOwnerDashboard activeSection={activeTab} onSectionChange={(sec) => setActiveTab(sec as any)} />
-                    )}
-                    {activeTab === 'sales_analytics' && <SalesAnalytics />}
-                    {activeTab === 'pending_payments' && (currentRole === 'Business Owner' || currentRole === 'Sales Team') && <PendingPaymentsReport />}
-                    {activeTab === 'operations_analytics' && <OperationsAnalytics />}
-                    {activeTab === 'production_analytics' && <ProductionAnalytics />}
-                    {activeTab === 'business_overview_analytics' && <BusinessOverviewAnalytics />}
-                    {activeTab === 'revenue_analytics' && <BusinessOverviewAnalytics />}
-                    {activeTab === 'staff_performance_analytics' && <ProductionModule activeSubTab="staff_performance" />}
-                    {activeTab === 'dashboard' && currentRole === 'Business Owner' && <BusinessOwnerDashboard activeSection="overview" onSectionChange={(sec) => setActiveTab(sec as any)} />}
-                    {activeTab === 'sales' && (currentRole === 'Business Owner' || currentRole === 'Sales Team') && <SalesDashboardModule activeSubTab={activeSalesSubTab} setActiveSubTab={setActiveSalesSubTab} />}
-                    {activeTab === 'operations' && (currentRole === 'Business Owner' || currentRole === 'Operations Team') && (
-                      <OperationsModule activeSubTab={activeOpSubTab} setActiveSubTab={setActiveOpSubTab} />
-                    )}
-                    {activeTab === 'production' && (currentRole === 'Business Owner' || currentRole === 'Production Team') && (
-                      <>
-                        <ProductionModule activeSubTab={activeSubTab} setActiveSubTab={setActiveSubTab} />
-                        <ProductionExtensionContainer />
-                      </>
-                    )}
-                    {activeTab === 'staff_management' && (currentRole === 'Business Owner' || currentRole === 'Production Team') && <StaffManagementModule />}
-                    {activeTab === 'notifications' && <NotificationsModule />}
-                    {activeTab === 'payments' && (currentRole === 'Business Owner' || currentRole === 'Sales Team') && <PaymentsModule />}
-                    {activeTab === 'search' && currentRole === 'Business Owner' && <OrderSearch />}
-                    {activeTab === 'staff_dashboard' && (currentRole === 'Operation Staff' || (currentRole as string) === 'Operations Staff') && <StaffModule />}
-                    {activeTab === 'staff_dashboard' && currentRole === 'Production Staff' && <ProductionStaffModule />}
-                    {activeTab === 'staff_report' && (
-                      currentRole === 'Production Staff'
-                        ? <ProductionStaffReport onBack={() => setActiveTab('staff_dashboard')} />
-                        : <OperationsStaffReport onBack={() => setActiveTab('staff_dashboard')} />
-                    )}
-                    {activeTab === 'sales_staff_management' && currentRole === 'Business Owner' && <SalesStaffManagementModule />}
-                    {activeTab === 'users' && currentRole === 'Business Owner' && <UserManagementModule />}
-                    {activeTab === 'diagnostics' && currentRole === 'Business Owner' && <DatabaseHealthModule />}
-                  </>
+                  <ModuleErrorBoundary
+                    key={activeTab}
+                    moduleName={activeTab.split('_').join(' ').toUpperCase()}
+                    onReset={() => refreshData()}
+                  >
+                    <Suspense
+                      fallback={
+                        <div className="min-h-[320px] w-full flex flex-col items-center justify-center p-8 text-zinc-400 gap-3">
+                          <RefreshCw className="w-6 h-6 text-amber-500 animate-spin" />
+                          <span className="text-xs font-mono uppercase tracking-widest text-zinc-400">
+                            Loading Workspace...
+                          </span>
+                        </div>
+                      }
+                    >
+                      {['owner_overview', 'owner_calendar', 'owner_approval', 'owner_summary', 'owner_leads_report', 'owner_revenue', 'owner_sales_report', 'owner_staff_performance', 'password_reset'].includes(activeTab) && (
+                        <BusinessOwnerDashboard activeSection={activeTab} onSectionChange={(sec) => setActiveTab(sec as any)} />
+                      )}
+                      {activeTab === 'sales_analytics' && <SalesAnalytics />}
+                      {activeTab === 'pending_payments' && (currentRole === 'Business Owner' || currentRole === 'Sales Team') && <PendingPaymentsReport />}
+                      {activeTab === 'operations_analytics' && <OperationsAnalytics />}
+                      {activeTab === 'production_analytics' && <ProductionAnalytics />}
+                      {activeTab === 'business_overview_analytics' && <BusinessOverviewAnalytics />}
+                      {activeTab === 'revenue_analytics' && <BusinessOverviewAnalytics />}
+                      {activeTab === 'staff_performance_analytics' && <ProductionModule activeSubTab="staff_performance" />}
+                      {activeTab === 'dashboard' && currentRole === 'Business Owner' && <BusinessOwnerDashboard activeSection="overview" onSectionChange={(sec) => setActiveTab(sec as any)} />}
+                      {activeTab === 'sales' && (currentRole === 'Business Owner' || currentRole === 'Sales Team') && <SalesDashboardModule activeSubTab={activeSalesSubTab} setActiveSubTab={setActiveSalesSubTab} />}
+                      {activeTab === 'operations' && (currentRole === 'Business Owner' || currentRole === 'Operations Team') && (
+                        <OperationsModule activeSubTab={activeOpSubTab} setActiveSubTab={setActiveOpSubTab} />
+                      )}
+                      {activeTab === 'production' && (currentRole === 'Business Owner' || currentRole === 'Production Team') && (
+                        <>
+                          <ProductionModule activeSubTab={activeSubTab} setActiveSubTab={setActiveSubTab} />
+                          <ProductionExtensionContainer />
+                        </>
+                      )}
+                      {activeTab === 'staff_management' && (currentRole === 'Business Owner' || currentRole === 'Production Team') && <StaffManagementModule />}
+                      {activeTab === 'notifications' && <NotificationsModule />}
+                      {activeTab === 'payments' && (currentRole === 'Business Owner' || currentRole === 'Sales Team') && <PaymentsModule />}
+                      {activeTab === 'search' && currentRole === 'Business Owner' && <OrderSearch />}
+                      {activeTab === 'staff_dashboard' && (currentRole === 'Operation Staff' || (currentRole as string) === 'Operations Staff') && <StaffModule />}
+                      {activeTab === 'staff_dashboard' && currentRole === 'Production Staff' && <ProductionStaffModule />}
+                      {activeTab === 'staff_report' && (
+                        currentRole === 'Production Staff'
+                          ? <ProductionStaffReport onBack={() => setActiveTab('staff_dashboard')} />
+                          : <OperationsStaffReport onBack={() => setActiveTab('staff_dashboard')} />
+                      )}
+                      {activeTab === 'sales_staff_management' && currentRole === 'Business Owner' && <SalesStaffManagementModule />}
+                      {activeTab === 'users' && currentRole === 'Business Owner' && <UserManagementModule />}
+                      {activeTab === 'diagnostics' && currentRole === 'Business Owner' && <DatabaseHealthModule />}
+                    </Suspense>
+                  </ModuleErrorBoundary>
                 )}
               </motion.div>
             </AnimatePresence>

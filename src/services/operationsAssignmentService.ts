@@ -7,8 +7,10 @@ import {
   convertTimeToDbFormat,
   formatISTDate,
   formatISTTime12Hour,
-  processAndCompressImage
+  processAndCompressImage,
+  resolveStorageUrl
 } from '../utils';
+import { fetchWithTimeout, withTimeout } from '../utils/asyncTimeout';
 
 // ============================================================================
 // Types and Interfaces
@@ -746,12 +748,16 @@ export async function uploadProofImage(params: {
   if (supabaseClient) {
     try {
       const imgPath = `proofs/ops_${cleanAssignId}_${category}_${fname}`;
-      const { data, error } = await supabaseClient.storage
-        .from('img')
-        .upload(imgPath, blob, {
-          contentType,
-          upsert: true
-        });
+      const { data, error } = await withTimeout(
+        supabaseClient.storage
+          .from('img')
+          .upload(imgPath, blob, {
+            contentType,
+            upsert: true
+          }),
+        25000,
+        'Operations storage upload'
+      );
 
       if (!error && data) {
         const { data: publicData } = supabaseClient.storage
@@ -773,7 +779,7 @@ export async function uploadProofImage(params: {
   // 2. Server Proxy Upload fallback via /api/upload-proof (Admin with service role)
   if (base64DataUri) {
     try {
-      const resp = await fetch('/api/upload-proof', {
+      const resp = await fetchWithTimeout('/api/upload-proof', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -782,9 +788,14 @@ export async function uploadProofImage(params: {
           contentType,
           bucketName: 'img'
         })
-      });
-      const resData = await resp.json();
-      if (resData.success && resData.publicUrl) {
+      }, 25000);
+      let resData: any = null;
+      try {
+        resData = await resp.json();
+      } catch {
+        resData = null;
+      }
+      if (resp.ok && resData?.success && resData?.publicUrl) {
         console.log('[OperationsService] Uploaded successfully via server proxy:', resData.publicUrl);
         return resData.publicUrl;
       }
@@ -1218,15 +1229,15 @@ export function getEquipmentVerificationData(params: {
     ? sa.equipment
     : (typeof sa?.equipment === 'string' ? sa.equipment.split(',').map((s: string) => s.trim()).filter(Boolean) : []);
 
-  let recPhoto = sa?.equipment_received_photo || null;
-  let handPhoto = sa?.equipment_handover_photo || null;
-
   let proofsObj: any = {};
   if (sa?.proofs) {
     try {
       proofsObj = typeof sa.proofs === 'string' ? JSON.parse(sa.proofs) : sa.proofs;
     } catch (e) {}
   }
+
+  let recPhoto = resolveStorageUrl(sa?.equipment_received_photo) || resolveStorageUrl(proofsObj?.equipment_received_photo) || null;
+  let handPhoto = resolveStorageUrl(sa?.equipment_handover_photo) || resolveStorageUrl(proofsObj?.equipment_handover_photo) || null;
 
   let recTimestamp: string | null = null;
   let handTimestamp: string | null = null;
@@ -1256,16 +1267,33 @@ export function getEquipmentVerificationData(params: {
       try { parsed = typeof h.remarks === 'string' ? JSON.parse(h.remarks) : h.remarks; } catch (e) {}
     }
     const pType = (parsed.proof_type || h.proof_type || h.equipment_name || h.equipment_status || '').toLowerCase();
-    const hUrl = h.photo_url || parsed.photo_url || null;
+    const hUrl = resolveStorageUrl(h.photo_url || parsed.photo_url || null);
     const hTime = parsed.uploaded_at || h.returned_at || h.created_at || extractTimestampFromUrl(hUrl);
     const isRec = pType.includes('received') || pType.includes('asset collection') || pType.includes('asset_collection') || pType.includes('collection') || pType === 'equipment received';
     const isHand = pType.includes('handover') || pType.includes('asset return') || pType.includes('asset_return') || pType.includes('return') || pType === 'equipment handover';
     return { parsed, pType, hUrl, hTime, isRec, isHand, raw: h };
   });
 
+  // Always resolve missing photos from the most recent photo-bearing history row first
+  // (independently of timestamp resolution, and never letting a photo_url=null row shadow a real uploaded photo)
+  if (!recPhoto) {
+    const recWithPhoto = parsedHistory.filter(p => p.isRec && Boolean(p.hUrl));
+    recWithPhoto.sort((a, b) => new Date(b.hTime || 0).getTime() - new Date(a.hTime || 0).getTime());
+    if (recWithPhoto[0]?.hUrl) {
+      recPhoto = recWithPhoto[0].hUrl;
+    }
+  }
+  if (!handPhoto) {
+    const handWithPhoto = parsedHistory.filter(p => p.isHand && Boolean(p.hUrl));
+    handWithPhoto.sort((a, b) => new Date(b.hTime || 0).getTime() - new Date(a.hTime || 0).getTime());
+    if (handWithPhoto[0]?.hUrl) {
+      handPhoto = handWithPhoto[0].hUrl;
+    }
+  }
+
   // A. RESOLVE EQUIPMENT RECEIVED TIMESTAMP
   // 1) From proofs JSON if exact photo matches or no photo specified
-  if (proofsObj.equipment_received_time && (!proofsObj.equipment_received_photo || proofsObj.equipment_received_photo === recPhoto)) {
+  if (proofsObj.equipment_received_time && (!proofsObj.equipment_received_photo || resolveStorageUrl(proofsObj.equipment_received_photo) === recPhoto)) {
     recTimestamp = proofsObj.equipment_received_time;
   }
   // 2) From exact photo URL match in history
@@ -1279,9 +1307,8 @@ export function getEquipmentVerificationData(params: {
   if (!recTimestamp) {
     const recHistory = parsedHistory.filter(p => p.isRec && (p.hUrl || p.hTime));
     recHistory.sort((a, b) => new Date(b.hTime || 0).getTime() - new Date(a.hTime || 0).getTime());
-    if (recHistory[0]) {
-      if (!recPhoto && recHistory[0].hUrl) recPhoto = recHistory[0].hUrl;
-      if (recHistory[0].hTime) recTimestamp = recHistory[0].hTime;
+    if (recHistory[0]?.hTime) {
+      recTimestamp = recHistory[0].hTime;
     }
   }
   // 4) Extract from photo URL if it contains a timestamp
@@ -1295,7 +1322,7 @@ export function getEquipmentVerificationData(params: {
 
   // B. RESOLVE EQUIPMENT HANDOVER TIMESTAMP
   // 1) From proofs JSON if exact photo matches or no photo specified
-  if (proofsObj.equipment_handover_time && (!proofsObj.equipment_handover_photo || proofsObj.equipment_handover_photo === handPhoto)) {
+  if (proofsObj.equipment_handover_time && (!proofsObj.equipment_handover_photo || resolveStorageUrl(proofsObj.equipment_handover_photo) === handPhoto)) {
     handTimestamp = proofsObj.equipment_handover_time;
   }
   // 2) From exact photo URL match in history
@@ -1309,9 +1336,8 @@ export function getEquipmentVerificationData(params: {
   if (!handTimestamp) {
     const handHistory = parsedHistory.filter(p => p.isHand && (p.hUrl || p.hTime));
     handHistory.sort((a, b) => new Date(b.hTime || 0).getTime() - new Date(a.hTime || 0).getTime());
-    if (handHistory[0]) {
-      if (!handPhoto && handHistory[0].hUrl) handPhoto = handHistory[0].hUrl;
-      if (handHistory[0].hTime) handTimestamp = handHistory[0].hTime;
+    if (handHistory[0]?.hTime) {
+      handTimestamp = handHistory[0].hTime;
     }
   }
   // 4) Extract from photo URL if it contains a timestamp
@@ -1452,6 +1478,7 @@ export function getRawFootageData(params: {
   staffAssignments?: any[];
   rawFootageList?: any[];
   rawFootage?: any[];
+  leadEquipmentHistory?: any[];
 }): RawFootageData {
   const { assignmentId, orderId, eventId, staffName, staffAssignment, staffAssignments = [], rawFootageList = [], rawFootage = [] } = params;
   const rfList = rawFootageList.length > 0 ? rawFootageList : rawFootage;
@@ -1712,6 +1739,9 @@ export async function executeSaveStaffAssignments(params: ExecuteSaveAssignments
       event_end_photo: a.event_end_photo !== undefined ? a.event_end_photo : (matched?.event_end_photo || null),
       event_end_time: a.event_end_time !== undefined ? a.event_end_time : (matched?.event_end_time || null),
       raw_footage_link: a.raw_footage_link !== undefined ? a.raw_footage_link : (matched?.raw_footage_link || null),
+      ...(((a as any).proofs !== undefined || matched?.proofs !== undefined) ? {
+        proofs: (a as any).proofs !== undefined ? (a as any).proofs : matched?.proofs
+      } : {}),
       updated_at: timestamp,
       updated_by: safeUpdatedBy
     };

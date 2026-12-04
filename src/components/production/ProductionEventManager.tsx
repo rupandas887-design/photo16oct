@@ -4,6 +4,7 @@ import { formatDateDDMMYY, formatTime12Hour, parseEventDateTimeToTimestamp } fro
 import { useRole } from '../RoleContext';
 
 interface EventItem {
+  id?: string;
   event_name: string;
   event_date: string;
   event_start_time?: string;

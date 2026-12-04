@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, useMemo, useRef } from 'react';
-import { User, Lead, LeadPackage, Order, Operation, RawFootage, Production, Payment, ActivityLog, UserRole, CurrentStage, EditingStatus, Staff, Notification, Equipment, Package, StaffAssignment, LeadStaffAssignmentHistory, LeadEquipmentHistory, ProductionSpeciality, EditorAssignment, PaymentStatus, EquipmentHandover, UnlockOverride, DEPARTMENT_STAGES, ROLE_DEPARTMENT_MAP, Department, LeadEvent, CalendarMemo, ClientAcceptanceVerification } from '../types';
+import { createPortal } from 'react-dom';
+import { User, Lead, LeadPackage, Order, Operation, RawFootage, Production, Payment, ActivityLog, UserRole, CurrentStage, EditingStatus, Staff, Notification, Equipment, Package, StaffAssignment, LeadStaffAssignmentHistory, LeadEquipmentHistory, ProductionSpeciality, EditorAssignment, PaymentStatus, EquipmentHandover, UnlockOverride, DEPARTMENT_STAGES, ROLE_DEPARTMENT_MAP, Department, LeadEvent, CalendarMemo, ClientAcceptanceVerification, TaskAssignmentDetail } from '../types';
 import { INITIAL_USERS, INITIAL_LEADS, INITIAL_ORDERS, INITIAL_OPERATIONS, INITIAL_RAW_FOOTAGE, INITIAL_PRODUCTION, INITIAL_PAYMENTS, INITIAL_LOGS, INITIAL_EQUIPMENT } from '../data';
 import { INITIAL_PACKAGES } from '../data/initialPackages';
 export { INITIAL_PACKAGES };
@@ -8,6 +9,7 @@ import { supabaseClient, updateDiagnosticMetric } from '../supabaseClient';
 import { serializeLeadEvents, deserializeLeadEvents, cleanPhone, cleanEmail, parseDeliverablesWithQty, parseTeamMembers, checkGlobalMobileUnique, checkGlobalStaffUniqueness, normalizeMobileNumber, saveCustomCategoryToStorage, getStoredCustomCategories, getAllMatchingOrderIds, isPasswordHashOrToken, isValidPlaintextPassword } from '../utils';
 import { performBusinessOwnerReview } from '../utils/businessOwnerReview';
 import { executeSaveStaffAssignments } from '../services/operationsAssignmentService';
+import { fetchWithTimeout, withTimeout } from '../utils/asyncTimeout';
 
 export const generateUUID = (): string => {
   if (typeof crypto !== 'undefined' && crypto.randomUUID) {
@@ -221,7 +223,7 @@ interface RoleContextType {
     paymentType?: string
   ) => Promise<void>;
   resetAllData: () => Promise<void>;
-  refreshData: () => void;
+  refreshData: () => Promise<void>;
   pushInsert: (table: string, record: any) => Promise<{ success: boolean; error?: string; localFallback?: boolean }>;
   pushUpsert: (table: string, record: any) => Promise<{ success: boolean; error?: string }>;
   pushUpdate: (table: string, matchColumn: string, matchValue: any, updates: any) => Promise<{ success: boolean; error?: string; localFallback?: boolean }>;
@@ -266,6 +268,7 @@ interface RoleContextType {
       remarks?: string;
       equipmentUpdates?: { equipmentId: string; status: string }[];
       equipmentHistoryInserts?: any[];
+      preFetchedDbAssignments?: any[];
     }
   ) => Promise<void>;
 
@@ -275,9 +278,8 @@ interface RoleContextType {
   deactivateSpeciality: (id: string, active: boolean) => Promise<void>;
   deleteSpeciality: (id: string) => Promise<void>;
   
-  editorAssignments: EditorAssignment[];
   assignEditorToProject: (assignment: Omit<EditorAssignment, 'assignment_id' | 'status' | 'assigned_date'>) => Promise<void>;
-  updateEditorAssignmentStatus: (assignmentId: string, status: EditorAssignment['status'], extraUpdates?: Partial<Omit<EditorAssignment, 'assignment_id'>>) => Promise<void>;
+  updateEditorAssignmentStatus: (assignmentId: string, status: EditorAssignment['status'], extraUpdates?: Partial<Omit<EditorAssignment, 'assignment_id'>>, options?: { skipProductionSync?: boolean }) => Promise<{ success: boolean; error?: string; data?: any } | void>;
   updateEditorAssignment: (assignmentId: string, updates: Partial<Omit<EditorAssignment, 'assignment_id'>>) => Promise<void>;
   deleteEditorAssignment: (assignmentId: string) => Promise<void>;
   globalDateRange: { start: string; end: string };
@@ -656,7 +658,7 @@ export const fetchStaffPasswordStatus = async (
         : 'operations'
     );
     const headers = await getAuthRequestHeaders();
-    const res = await fetch('/api/auth/get-staff-password', {
+    const res = await fetchWithTimeout('/api/auth/get-staff-password', {
       method: 'POST',
       credentials: 'include',
       headers,
@@ -2767,11 +2769,11 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       }
       // Try sending to server-side proxy first to bypass client RLS issues
       try {
-        const response = await fetch('/api/db/insert', {
+        const response = await fetchWithTimeout('/api/db/insert', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ table, record: sanitized })
-        });
+        }, 18000);
         const parsed = await safeParseResponse(response);
         if (parsed.isJson && parsed.data && typeof parsed.data === 'object') {
           const resJson = parsed.data;
@@ -2814,7 +2816,11 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       }
 
       try {
-        const { data: fallbackInsData, error } = await supabaseClient.from(table).insert(sanitized).select();
+        const { data: fallbackInsData, error } = await withTimeout(
+          supabaseClient.from(table).insert(sanitized).select(),
+          18000,
+          `Insert into ${table}`
+        );
         if (error) {
           if (['activity_logs', 'notifications', 'analytics_snapshots'].includes(table)) {
             return { success: true };
@@ -2863,7 +2869,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     }
   };
 
-  const pushUpdate = async (table: string, matchColumn: string, matchValue: any, updates: any): Promise<{ success: boolean; error?: string; localFallback?: boolean }> => {
+  const pushUpdate = async (table: string, matchColumn: string, matchValue: any, updates: any): Promise<{ success: boolean; data?: any; error?: string; localFallback?: boolean }> => {
     if (!supabaseClient || NON_EXISTENT_LOG_TABLES.has(table)) return { success: true, localFallback: true };
     try {
       const sanitized = sanitizeTimeFieldsForDb(stripClientOnlyFields(table, updates), table);
@@ -2934,11 +2940,11 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       
       // Try sending to server-side proxy first to bypass client RLS issues
       try {
-        const response = await fetch('/api/db/update', {
+        const response = await fetchWithTimeout('/api/db/update', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ table, matchColumn, matchValue: finalMatchValue, updates: sanitized })
-        });
+        }, 18000);
         const parsed = await safeParseResponse(response);
         if (parsed.isJson && parsed.data && typeof parsed.data === 'object') {
           const resJson = parsed.data;
@@ -3068,7 +3074,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
             }
 
             broadcastSyncPing();
-            return { success: true };
+            return { success: true, data: resJson.data };
           } else {
             console.warn(`[pushUpdate Proxy WARN] server returned success=false for ${table}`, resJson?.error);
             return { success: false, error: resJson?.error || "Server validation failed" };
@@ -3081,7 +3087,11 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       }
 
       try {
-        let { error, data } = await supabaseClient.from(table).update(sanitized).eq(matchColumn, finalMatchValue).select();
+        let { error, data } = await withTimeout(
+          supabaseClient.from(table).update(sanitized).eq(matchColumn, finalMatchValue).select(),
+          18000,
+          `Update ${table}`
+        );
         
         // Automatic unified fallback for missing column errors, database check constraints or value exceptions
         if (error && (
@@ -3097,7 +3107,11 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
           if (colName && colName in sanitized) {
             console.warn(`[pushUpdate FALLBACK] Stripping non-existent column "${colName}" from ${table} update and retrying...`);
             delete sanitized[colName];
-            const retryRes = await supabaseClient.from(table).update(sanitized).eq(matchColumn, finalMatchValue).select();
+            const retryRes = await withTimeout(
+              supabaseClient.from(table).update(sanitized).eq(matchColumn, finalMatchValue).select(),
+              15000,
+              `Retry update ${table}`
+            );
             error = retryRes.error;
             data = retryRes.data;
           }
@@ -3127,7 +3141,11 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
               fallbackNeeded = true;
            }
            if (fallbackNeeded) {
-              const fallback = await supabaseClient.from(table).update(sanitized).eq(matchColumn, matchValue).select();
+              const fallback = await withTimeout(
+                supabaseClient.from(table).update(sanitized).eq(matchColumn, matchValue).select(),
+                15000,
+                `Fallback update ${table}`
+              );
               error = fallback.error;
               data = fallback.data;
            }
@@ -3171,7 +3189,11 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
               };
               
               try {
-                const insertRes = await supabaseClient.from('lead_status_history').insert(newHist);
+                const insertRes = await withTimeout(
+                  supabaseClient.from('lead_status_history').insert(newHist),
+                  12000,
+                  'Insert lead status history'
+                );
                 if (insertRes.error) {
                   console.warn("Failed to insert lead status history in pushUpdate:", insertRes.error?.message || insertRes.error);
                 } else {
@@ -3273,11 +3295,11 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
 
       // Try sending to server-side proxy first to bypass client RLS issues
       try {
-        const response = await fetch('/api/db/delete', {
+        const response = await fetchWithTimeout('/api/db/delete', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ table, matchColumn, matchValue: finalMatchValue })
-        });
+        }, 15000);
         const parsed = await safeParseResponse(response);
         if (parsed.ok && parsed.isJson) {
           const resJson = parsed.data;
@@ -3297,7 +3319,11 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       }
 
       try {
-        const { data: fallbackDelData, error } = await supabaseClient.from(table).delete().eq(matchColumn, finalMatchValue).select();
+        const { data: fallbackDelData, error } = await withTimeout(
+          supabaseClient.from(table).delete().eq(matchColumn, finalMatchValue).select(),
+          15000,
+          `Delete from ${table}`
+        );
         if (error) {
           if (['activity_logs', 'notifications', 'analytics_snapshots'].includes(table)) {
             return { success: true };
@@ -3328,11 +3354,11 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       
       // Try proxy first
       try {
-        const response = await fetch('/api/db/upsert', {
+        const response = await fetchWithTimeout('/api/db/upsert', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ table, record: sanitized })
-        });
+        }, 18000);
         const parsed = await safeParseResponse(response);
         if (parsed.isJson && parsed.data && typeof parsed.data === 'object') {
           const resJson = parsed.data;
@@ -3350,7 +3376,11 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       }
 
       try {
-        const { error } = await supabaseClient.from(table).upsert(sanitized);
+        const { error } = await withTimeout(
+          supabaseClient.from(table).upsert(sanitized),
+          18000,
+          `Upsert ${table}`
+        );
         if (error) {
           console.warn(`Supabase Upsert error in ${table}:`, error?.message || String(error));
           updateDiagnosticMetric('insert', 'fail', error?.message || String(error));
@@ -3413,6 +3443,12 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
 
     // Throttle non-forced background fetches to prevent flooding and triggering rate limits
     const now = Date.now();
+    // Recover automatically if a previous in-flight fetch exceeded its bounded window
+    if (activeFetchPromiseRef.current && now - lastFetchTimeRef.current > 26000) {
+      isFetchingRef.current = false;
+      activeFetchPromiseRef.current = null;
+    }
+
     if (!showLoader && isFetchingRef.current) {
       return activeFetchPromiseRef.current || Promise.resolve();
     }
@@ -3436,14 +3472,14 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
 
           let results: any[];
           let usedServerSelectAll = false;
-          const caPromise = fetch('/api/client-acceptance/list')
+          const caPromise = fetchWithTimeout('/api/client-acceptance/list', {}, 12000)
             .then(safeParseResponse)
             .catch(() => null);
           try {
-            const proxyRes = await fetch('/api/db/select-all', {
+            const proxyRes = await fetchWithTimeout('/api/db/select-all', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' }
-            });
+            }, 22000);
             const parsed = await safeParseResponse(proxyRes);
             if (parsed.ok && parsed.isJson && parsed.data && parsed.data.success) {
               usedServerSelectAll = true;
@@ -3458,7 +3494,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
             }
           } catch (e) {
             console.warn('[RoleContext] select-all proxy failed, falling back to individual fetches:', e);
-            results = await Promise.all([
+            const fallbackQueries = [
               supabaseClient.from('users').select('*'),
               supabaseClient.from('leads').select('*').order('lead_id', { ascending: false }),
               supabaseClient.from('orders').select('*').order('created_at', { ascending: false }),
@@ -3484,7 +3520,19 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
               supabaseClient.from('production_staff').select('*'),
               supabaseClient.from('calendar_memos').select('*').order('created_at', { ascending: false }),
               supabaseClient.from('payment_history').select('*')
-            ]);
+            ];
+            results = await withTimeout(
+              Promise.all(
+                fallbackQueries.map((q, idx) =>
+                  withTimeout(Promise.resolve(q), 15000, `Fetch table #${idx}`).catch((qErr: any) => ({
+                    data: [],
+                    error: { message: qErr?.message || String(qErr) }
+                  }))
+                )
+              ),
+              20000,
+              'Fallback database sync'
+            );
           }
 
         const tables = [
@@ -4044,7 +4092,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       }
     } catch (err: any) {
       console.error('Data fetch error:', err);
-      window.alert(`Database Fetch Error: ${err.message}`);
+      updateDiagnosticMetric('read', 'fail', err?.message || String(err));
     } finally {
       isFetchingRef.current = false;
       fetchPendingRef.current = false;
@@ -4570,7 +4618,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     // Handle window focus and document visibility to fetch fresh data when user returns to app
     const handleFocusOrVisible = () => {
       const now = Date.now();
-      if (now - lastFetchTimeRef.current < 10000) {
+      if (now - lastFetchTimeRef.current < 20000) {
         return;
       }
       console.log("[SYNC] App focused/visible, pulling fresh database records...");
@@ -5758,41 +5806,46 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     }
 
     const persistedNewEvents: LeadEvent[] = [];
+    const postLeadTasks: Promise<void>[] = [];
+
     if (leadDetails.events && leadDetails.events.length > 0) {
-      for (const ev of leadDetails.events) {
-        const newEventRecord = {
-          lead_id: leadId,
-          event_type: ev.event_type || '',
-          event_name: ev.event_name || '',
-          event_shoot_type: ev.event_shoot_type || (ev as any).event_event_shoot_type || '',
-          event_date: ev.event_date || '',
-          event_end_date: ev.event_end_date || (ev as any).Event_End_Date || null,
-          event_start_time: ev.event_start_time || null,
-          event_end_time: ev.event_end_time || null,
-          event_location: ev.event_location || '',
-          google_maps_link: ev.google_maps_link || null,
-          guest_pax: ev.guest_pax !== '' && ev.guest_pax != null && !isNaN(Number(ev.guest_pax)) ? Number(ev.guest_pax) : null,
-          staff_pax: ev.staff_pax !== '' && ev.staff_pax != null && !isNaN(Number(ev.staff_pax)) ? Number(ev.staff_pax) : null,
-          assigned_staff_names: ev.assigned_staff_names || '',
-          assigned_staff_mobiles: ev.assigned_staff_mobiles || '',
-          reporting_date: ev.reporting_date || (ev as any).Reporting_date || null,
-          reporting_time: ev.reporting_time || null
-        };
-        const evRes = await pushInsert('lead_events', newEventRecord);
+      const eventRecords = leadDetails.events.map((ev) => ({
+        lead_id: leadId,
+        event_type: ev.event_type || '',
+        event_name: ev.event_name || '',
+        event_shoot_type: ev.event_shoot_type || (ev as any).event_event_shoot_type || '',
+        event_date: ev.event_date || '',
+        event_end_date: ev.event_end_date || (ev as any).Event_End_Date || null,
+        event_start_time: ev.event_start_time || null,
+        event_end_time: ev.event_end_time || null,
+        event_location: ev.event_location || '',
+        google_maps_link: ev.google_maps_link || null,
+        guest_pax: ev.guest_pax !== '' && ev.guest_pax != null && !isNaN(Number(ev.guest_pax)) ? Number(ev.guest_pax) : null,
+        staff_pax: ev.staff_pax !== '' && ev.staff_pax != null && !isNaN(Number(ev.staff_pax)) ? Number(ev.staff_pax) : null,
+        assigned_staff_names: ev.assigned_staff_names || '',
+        assigned_staff_mobiles: ev.assigned_staff_mobiles || '',
+        reporting_date: ev.reporting_date || (ev as any).Reporting_date || null,
+        reporting_time: ev.reporting_time || null
+      }));
+
+      postLeadTasks.push((async () => {
+        const evRes = await pushInsert('lead_events', eventRecords.length === 1 ? eventRecords[0] : eventRecords);
         if (!evRes?.success) {
           throw new Error(`Failed to save event to lead_events table: ${evRes?.error || "Unknown error"}`);
         }
-        const insertedRow = Array.isArray(evRes.data) ? evRes.data[0] : evRes.data;
-        if (insertedRow && insertedRow.id) {
-          persistedNewEvents.push({
-            ...insertedRow,
-            event_start_date: insertedRow.event_date || ''
-          });
+        const insertedRows = Array.isArray(evRes.data) ? evRes.data : (evRes.data ? [evRes.data] : []);
+        for (const insertedRow of insertedRows) {
+          if (insertedRow && insertedRow.id) {
+            persistedNewEvents.push({
+              ...insertedRow,
+              event_start_date: insertedRow.event_date || ''
+            });
+          }
         }
-      }
-      if (persistedNewEvents.length > 0) {
-        (newLead as any).events = persistedNewEvents;
-      }
+        if (persistedNewEvents.length > 0) {
+          (newLead as any).events = persistedNewEvents;
+        }
+      })());
     }
 
     if (packages && packages.length > 0) {
@@ -5802,9 +5855,13 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
         lead_id: leadId,
         created_at: new Date().toISOString()
       }));
-      for (const p of formattedPackages) {
-        await pushInsert('lead_packages', p);
-      }
+      postLeadTasks.push((async () => {
+        await Promise.all(formattedPackages.map((p) => pushInsert('lead_packages', p)));
+      })());
+    }
+
+    if (postLeadTasks.length > 0) {
+      await Promise.all(postLeadTasks);
     }
 
     //  // Disabled to prevent full reload
@@ -5841,13 +5898,15 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     if (packagesSelected && packagesSelected.length > 0) {
       const newPkgIds = new Set(packagesSelected.map(p => p.package_id));
 
+      const pkgOps: Promise<any>[] = [];
+
       for (const ex of existing) {
         if (!newPkgIds.has(ex.package_id)) {
-          await pushDelete('lead_packages', 'lead_package_id', ex.lead_package_id);
+          pkgOps.push(pushDelete('lead_packages', 'lead_package_id', ex.lead_package_id));
         }
       }
 
-      for (const [index, pkg] of packagesSelected.entries()) {
+      for (const [, pkg] of packagesSelected.entries()) {
         const existingPkg = existing.find(ex => ex.package_id === pkg.package_id);
         
         const edInclusions = pkg.editable_inclusions || (existingPkg ? existingPkg.editable_inclusions : undefined);
@@ -5912,27 +5971,22 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
           ...(deliverablesJson ? { deliverables_descriptionn: deliverablesJson } : {})
         };
 
-        console.log(`[RoleContext saveLeadPackages] Package payload for 'lead_packages':`, {
-          leadId,
-          packageId: pkg.package_id,
-          Team_Members_Included: updatedPkgData.Team_Members_Included,
-          deliverables_descriptionn: updatedPkgData.deliverables_descriptionn,
-          isTeamArray: Array.isArray(updatedPkgData.Team_Members_Included),
-          isDelArray: Array.isArray(updatedPkgData.deliverables_descriptionn)
-        });
-
         if (existingPkg) {
-          await pushUpdate('lead_packages', 'lead_package_id', existingPkg.lead_package_id, {
+          pkgOps.push(pushUpdate('lead_packages', 'lead_package_id', existingPkg.lead_package_id, {
             ...updatedPkgData
-          });
+          }));
         } else {
-          await pushInsert('lead_packages', {
+          pkgOps.push(pushInsert('lead_packages', {
             ...updatedPkgData,
             lead_package_id: `LP-${leadId}-${pkg.package_id}`,
             lead_id: leadId,
             created_at: new Date().toISOString()
-          } as LeadPackage);
+          } as LeadPackage));
         }
+      }
+
+      if (pkgOps.length > 0) {
+        await Promise.all(pkgOps);
       }
     } else {
       await pushDelete('lead_packages', 'lead_id', leadId);
@@ -6086,16 +6140,19 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     const resolvedRemarks = `${targetLead.remarks || ''}\n[Booking Confirmed Update ${new Date().toISOString().split('T')[0]}]: ${notes || 'No extra notes'}. Payment Mode: ${paymentMode || 'N/A'}`;
     const timestamp = new Date().toISOString();
 
+    // Stage 1: Run initial read lookups in parallel instead of 3 separate sequential roundtrips
     let freshDbLead: any = null;
+    let dbOrderRow: any = null;
+    let dbOrderIdsList: any[] | null = null;
     if (supabaseClient) {
-      try {
-        const { data } = await supabaseClient
-          .from('leads')
-          .select('*')
-          .eq('lead_id', leadId)
-          .maybeSingle();
-        if (data) freshDbLead = data;
-      } catch (_) {}
+      const [leadRes, orderRes, orderIdsRes] = await Promise.all([
+        withTimeout(supabaseClient.from('leads').select('*').eq('lead_id', leadId).maybeSingle(), 12000, 'Fetch lead for confirmOrder').catch(() => ({ data: null })),
+        withTimeout(supabaseClient.from('orders').select('*').eq('lead_id', leadId).maybeSingle(), 12000, 'Fetch order for confirmOrder').catch(() => ({ data: null })),
+        withTimeout(supabaseClient.from('orders').select('order_id'), 12000, 'Fetch order IDs for confirmOrder').catch(() => ({ data: null }))
+      ]);
+      if (leadRes?.data) freshDbLead = leadRes.data;
+      if (orderRes?.data) dbOrderRow = orderRes.data;
+      if (orderIdsRes?.data) dbOrderIdsList = orderIdsRes.data;
     }
 
     const effectiveLead = freshDbLead ? { ...targetLead, ...freshDbLead } : targetLead;
@@ -6114,51 +6171,15 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       ? Math.max(0, resolvedPackageBasePrice - leadDiscount + leadAdditional)
       : Number(quotationAmount || 0);
 
-    const resLead = await pushUpdate('leads', 'lead_id', leadId, { 
-      status: 'Order Confirmed', 
-      current_status: 'Order Confirmed', 
-      booking_status: 'Confirmed',
-      quotation_locked: true,
-      booking_date: new Date().toISOString().split('T')[0],
-      booking_time: new Date().toLocaleTimeString(),
-      package_name: packageName,
-      Final_Package_Amount: resolvedFinalQuotationAmount,
-      final_package_amount: resolvedFinalQuotationAmount,
-      Final_Quotation_Amount: resolvedFinalQuotationAmount,
-      Quotation_Discount: leadDiscount,
-      quotation_discount: leadDiscount,
-      Additional_Services_Cost: leadAdditional,
-      additional_services_cost: leadAdditional,
-      advance_collected: advanceReceived,
-      payment_mode: paymentMode || 'N/A',
-      transaction_id: cleanTxnId || undefined,
-      contract_notes: notes || 'No extra notes',
-      event_date: eventDate || effectiveLead.event_date,
-      event_time: eventTime || effectiveLead.event_time,
-      reporting_time: reportingTime || effectiveLead.reporting_time,
-      remarks: resolvedRemarks,
-      updated_by: currentUserName, 
-      updated_at: timestamp,
-      package_price: resolvedPackageBasePrice,
-      budget: resolvedPackageBasePrice
-    });
-
-    if (!resLead?.success) {
-      throw new Error(resLead?.error || "Failed to update lead during order confirmation.");
-    }
-
-    // Step 3: Check Supabase directly for existing order
+    // Resolve masterOrderId before writing so leads update and orders write can execute in parallel
     let masterOrderId = '';
     let nextOrderNum = 1;
     let existingOrder = augmentedOrders.find(o => o.lead_id === leadId);
     let orderExistsInDb = false;
 
-    if (supabaseClient) {
-      const { data: dbOrder, error } = await supabaseClient.from('orders').select('*').eq('lead_id', leadId).maybeSingle();
-      if (dbOrder) {
-        masterOrderId = dbOrder.order_id;
-        orderExistsInDb = true;
-      }
+    if (dbOrderRow) {
+      masterOrderId = dbOrderRow.order_id;
+      orderExistsInDb = true;
     }
 
     if (!masterOrderId) {
@@ -6170,17 +6191,8 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
         const existingOrderIds = new Set<string>();
         orders.forEach(o => { if (o.order_id) existingOrderIds.add(o.order_id); });
         augmentedOrders.forEach(o => { if (o.order_id) existingOrderIds.add(o.order_id); });
-
-        if (supabaseClient) {
-          try {
-            // Fetch order IDs to prevent collisions
-            const { data: dbOrders } = await supabaseClient.from('orders').select('order_id');
-            if (dbOrders) {
-              dbOrders.forEach((o: any) => { if (o.order_id) existingOrderIds.add(o.order_id); });
-            }
-          } catch (e) {
-            console.warn("Error fetching order_ids from DB for unique ID generation:", e);
-          }
+        if (dbOrderIdsList) {
+          dbOrderIdsList.forEach((o: any) => { if (o.order_id) existingOrderIds.add(o.order_id); });
         }
 
         let maxOrderNum = 0;
@@ -6210,287 +6222,321 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     if (!masterOrderId) {
       throw new Error(`"order_id" could not be generated or found for Order Confirmation.`);
     }
-    
-    if (orderExistsInDb) {
-      const rOrd = await pushUpdate('orders', 'order_id', masterOrderId, {
-        customer_name: effectiveLead.customer_name,
-        mobile: effectiveLead.mobile,
-        event_type: effectiveLead.event_type,
-        custom_event_name: effectiveLead.custom_event_name || '',
-        custom_event_type: effectiveLead.custom_event_type || '',
-        event_date: eventDate || effectiveLead.event_date || undefined,
-        event_time: eventTime || effectiveLead.event_time || undefined,
-        reporting_time: reportingTime || effectiveLead.reporting_time || undefined,
-        event_location: effectiveLead.event_location,
-        package_name: packageName,
-        quotation_amount: resolvedFinalQuotationAmount,
-        advance_received: 0,
-        balance_amount: resolvedFinalQuotationAmount,
-        order_status: 'Confirmed',
-        current_stage: 'Order Confirmed',
-        sales_person: currentUserName,
-        updated_by: currentUserName,
-        updated_at: timestamp,
-        client_residence_address: effectiveLead.client_residence_address || '',
-        city: effectiveLead.city || '',
-        state: effectiveLead.state || '',
-        pincode: effectiveLead.pincode || '',
-        desired_event_shoot_type: effectiveLead.desired_event_shoot_type || '',
-        package_price: resolvedPackageBasePrice,
-        deliverables_description: effectiveLead.deliverables_description || '',
-        notes_special_customizations: effectiveLead.notes_special_customizations || '',
-        quotation_discount: leadDiscount,
-        additional_services_cost: leadAdditional,
-      });
-      if (!rOrd?.success) throw new Error("Failed to update existing order: " + rOrd?.error);
-      setOrders(prev => prev.map(o => o.order_id === masterOrderId ? {
-        ...o,
-        customer_name: effectiveLead.customer_name,
-        mobile: effectiveLead.mobile,
-        event_type: effectiveLead.event_type,
-        event_date: eventDate || effectiveLead.event_date || o.event_date,
-        event_time: eventTime || effectiveLead.event_time || o.event_time,
-        reporting_time: reportingTime || effectiveLead.reporting_time || o.reporting_time,
-        event_location: effectiveLead.event_location,
-        package_name: packageName,
-        package_price: resolvedPackageBasePrice,
-        quotation_discount: leadDiscount,
-        additional_services_cost: leadAdditional,
-        quotation_amount: resolvedFinalQuotationAmount,
-        balance_amount: resolvedFinalQuotationAmount,
-        order_status: 'Confirmed',
-        current_stage: 'Order Confirmed',
-        updated_at: timestamp
-      } : o));
-    } else {
-      const newOrder: Order = {
-        order_id: masterOrderId,
-        lead_id: leadId,
-        customer_name: effectiveLead.customer_name,
-        mobile: effectiveLead.mobile,
-        event_type: effectiveLead.event_type,
-        custom_event_name: effectiveLead.custom_event_name || '',
-        custom_event_type: effectiveLead.custom_event_type || '',
-        shoot_type: effectiveLead.shoot_type || '',
-        event_date: eventDate || effectiveLead.event_date || undefined,
-        event_time: eventTime || effectiveLead.event_time || undefined,
-        reporting_time: reportingTime || effectiveLead.reporting_time || undefined,
-        event_location: effectiveLead.event_location,
-        package_name: packageName,
-        quotation_amount: resolvedFinalQuotationAmount,
-        advance_received: 0,
-        balance_amount: resolvedFinalQuotationAmount,
-        order_status: 'Confirmed',
-        current_stage: 'Order Confirmed',
-        sales_person: currentUserName,
-        created_at: timestamp,
-        updated_by: currentUserName,
-        updated_at: timestamp,
-        whatsapp_number: effectiveLead.whatsapp_number || undefined,
-        address: effectiveLead.address || '',
-        city: effectiveLead.city || '',
-        state: effectiveLead.state || '',
-        pincode: effectiveLead.pincode || '',
-        client_residence_address: effectiveLead.client_residence_address || '',
-        desired_event_shoot_type: effectiveLead.desired_event_shoot_type || '',
-        package_price: resolvedPackageBasePrice,
-        deliverables_description: effectiveLead.deliverables_description || '',
-        notes_special_customizations: effectiveLead.notes_special_customizations || '',
-        quotation_discount: leadDiscount,
-        additional_services_cost: leadAdditional,
-      };
-      let rOrd = await pushInsert('orders', newOrder);
-      let orderRetry = 0;
-      while (!rOrd?.success && rOrd?.error && (rOrd.error.includes('duplicate key') || rOrd.error.includes('already exists') || rOrd.error.includes('unique')) && orderRetry < 5) {
-        orderRetry++;
-        nextOrderNum++;
-        masterOrderId = `OR${String(nextOrderNum).padStart(3, '0')}`;
-        newOrder.order_id = masterOrderId;
-        console.log(`[confirmOrder] Retry attempt ${orderRetry} with new masterOrderId: ${masterOrderId}`);
-        rOrd = await pushInsert('orders', newOrder);
-      }
-      if (!rOrd?.success) throw new Error("Failed to insert Order: " + rOrd?.error);
-      setOrders(prev => {
-        const filtered = prev.filter(o => o.order_id !== masterOrderId);
-        return [newOrder, ...filtered];
-      });
-    }
 
-    // Payments
-    let paymentExistsInDb = false;
-    let existingPaymentId = payments.find(p => p.order_id === masterOrderId)?.payment_id;
+    // Stage 2: Persist lead update + order insert/update (and existing payment/operation check if order already existed) in parallel
+    const leadUpdatePromise = pushUpdate('leads', 'lead_id', leadId, { 
+      status: 'Order Confirmed', 
+      current_status: 'Order Confirmed', 
+      booking_status: 'Confirmed',
+      quotation_locked: true,
+      booking_date: new Date().toISOString().split('T')[0],
+      booking_time: new Date().toLocaleTimeString(),
+      package_name: packageName,
+      Final_Package_Amount: resolvedFinalQuotationAmount,
+      final_package_amount: resolvedFinalQuotationAmount,
+      Final_Quotation_Amount: resolvedFinalQuotationAmount,
+      Quotation_Discount: leadDiscount,
+      quotation_discount: leadDiscount,
+      Additional_Services_Cost: leadAdditional,
+      additional_services_cost: leadAdditional,
+      advance_collected: advanceReceived,
+      payment_mode: paymentMode || 'N/A',
+      transaction_id: cleanTxnId || undefined,
+      contract_notes: notes || 'No extra notes',
+      event_date: eventDate || effectiveLead.event_date,
+      event_time: eventTime || effectiveLead.event_time,
+      reporting_time: reportingTime || effectiveLead.reporting_time,
+      remarks: resolvedRemarks,
+      updated_by: currentUserName, 
+      updated_at: timestamp,
+      package_price: resolvedPackageBasePrice,
+      budget: resolvedPackageBasePrice
+    });
 
-    if (supabaseClient) {
-      const { data: dbPayment } = await supabaseClient.from('payments').select('payment_id').eq('order_id', masterOrderId).maybeSingle();
-      if (dbPayment) {
-        existingPaymentId = dbPayment.payment_id;
-        paymentExistsInDb = true;
-      }
-    }
-
-    if (!paymentExistsInDb) {
-      const paymentId = existingPaymentId || `PAY-${Date.now().toString(36).toUpperCase()}-${Math.floor(Math.random() * 10000)}`;
-      const hasAdvance = advanceReceived > 0;
-      const initialPaymentStatus: PaymentStatus = hasAdvance ? 'Waiting for Approval' : 'Pending';
-      const newPayment: Payment = {
-        payment_id: paymentId,
-        order_id: masterOrderId,
-        quotation_amount: resolvedFinalQuotationAmount,
-        advance_received: 0,
-        balance_due: resolvedFinalQuotationAmount,
-        final_payment_received: 0,
-        payment_date: new Date().toISOString().split('T')[0],
-        payment_proof_url: undefined,
-        payment_status: initialPaymentStatus,
-        transaction_id: cleanTxnId || undefined,
-        Payment_type: 'Advance Payment',
-        payment_type: 'Advance Payment',
-      };
-      const rPay = await pushInsert('payments', newPayment);
-      if (!rPay?.success) throw new Error("Failed to insert Payment: " + rPay?.error);
-
-      setPayments(prev => {
-        const exists = prev.some(p => p.payment_id === paymentId);
-        if (exists) {
-          return prev.map(p => p.payment_id === paymentId ? { ...p, ...newPayment } : p);
-        }
-        return [...prev, newPayment];
-      });
-    } else if (existingPaymentId) {
-      const hasAdvance = advanceReceived > 0;
-      const initialPaymentStatus: PaymentStatus = hasAdvance ? 'Waiting for Approval' : 'Pending';
-      const updatedPaymentPayload = {
-        quotation_amount: resolvedFinalQuotationAmount,
-        advance_received: 0,
-        balance_due: resolvedFinalQuotationAmount,
-        payment_date: new Date().toISOString().split('T')[0],
-        payment_status: initialPaymentStatus,
-        transaction_id: cleanTxnId || undefined,
-        Payment_type: 'Advance Payment',
-        payment_type: 'Advance Payment'
-      };
-      const rPay = await pushUpdate('payments', 'payment_id', existingPaymentId, updatedPaymentPayload);
-      if (!rPay?.success) throw new Error("Failed to update Payment: " + rPay?.error);
-
-      setPayments(prev => prev.map(p => p.payment_id === existingPaymentId ? { ...p, ...updatedPaymentPayload } : p));
-    }
-
-    // Persist advance payment in payment history with Waiting for Approval
-    if (advanceReceived > 0) {
-      const newHistId = generateUUID();
-      const newHistoryItem = {
-        id: newHistId,
-        order_id: masterOrderId,
-        amount: advanceReceived,
-        payment_date: new Date().toISOString(),
-        transaction_id: cleanTxnId || null,
-        payment_mode: paymentMode || 'UPI',
-        payment_type: 'Advance Payment',
-        updated_by: currentUserName || 'Sales',
-        notes: (notes && notes.trim() ? notes.trim() + ' - ' : '') + 'Initial advance payment on order confirmation - Waiting for Approval',
-        approval_status: 'Waiting for Approval'
-      };
-
-      const resHist = await pushInsert('payment_history', newHistoryItem);
-      if (!resHist?.success && supabaseClient) {
-        await supabaseClient.from('payment_history').upsert(newHistoryItem, { onConflict: 'id' });
-      }
-
-      // Verify in Supabase
-      if (supabaseClient) {
-        const { data: verifiedHist, error: vErr } = await supabaseClient
-          .from('payment_history')
-          .select('*')
-          .eq('id', newHistId)
-          .maybeSingle();
-        if (!verifiedHist || vErr) {
-          await supabaseClient.from('payment_history').upsert(newHistoryItem, { onConflict: 'id' });
-        }
-        const { data: freshHistory } = await supabaseClient
-          .from('payment_history')
-          .select('*')
-          .order('payment_date', { ascending: false });
-        if (freshHistory && Array.isArray(freshHistory)) {
-          setPaymentHistory(freshHistory);
-        } else {
-          setPaymentHistory(prev => [newHistoryItem, ...prev]);
-        }
+    const orderWritePromise = (async () => {
+      if (orderExistsInDb) {
+        const rOrd = await pushUpdate('orders', 'order_id', masterOrderId, {
+          customer_name: effectiveLead.customer_name,
+          mobile: effectiveLead.mobile,
+          event_type: effectiveLead.event_type,
+          custom_event_name: effectiveLead.custom_event_name || '',
+          custom_event_type: effectiveLead.custom_event_type || '',
+          event_date: eventDate || effectiveLead.event_date || undefined,
+          event_time: eventTime || effectiveLead.event_time || undefined,
+          reporting_time: reportingTime || effectiveLead.reporting_time || undefined,
+          event_location: effectiveLead.event_location,
+          package_name: packageName,
+          quotation_amount: resolvedFinalQuotationAmount,
+          advance_received: 0,
+          balance_amount: resolvedFinalQuotationAmount,
+          order_status: 'Confirmed',
+          current_stage: 'Order Confirmed',
+          sales_person: currentUserName,
+          updated_by: currentUserName,
+          updated_at: timestamp,
+          client_residence_address: effectiveLead.client_residence_address || '',
+          city: effectiveLead.city || '',
+          state: effectiveLead.state || '',
+          pincode: effectiveLead.pincode || '',
+          desired_event_shoot_type: effectiveLead.desired_event_shoot_type || '',
+          package_price: resolvedPackageBasePrice,
+          deliverables_description: effectiveLead.deliverables_description || '',
+          notes_special_customizations: effectiveLead.notes_special_customizations || '',
+          quotation_discount: leadDiscount,
+          additional_services_cost: leadAdditional,
+        });
+        if (!rOrd?.success) throw new Error("Failed to update existing order: " + rOrd?.error);
+        setOrders(prev => prev.map(o => o.order_id === masterOrderId ? {
+          ...o,
+          customer_name: effectiveLead.customer_name,
+          mobile: effectiveLead.mobile,
+          event_type: effectiveLead.event_type,
+          event_date: eventDate || effectiveLead.event_date || o.event_date,
+          event_time: eventTime || effectiveLead.event_time || o.event_time,
+          reporting_time: reportingTime || effectiveLead.reporting_time || o.reporting_time,
+          event_location: effectiveLead.event_location,
+          package_name: packageName,
+          package_price: resolvedPackageBasePrice,
+          quotation_discount: leadDiscount,
+          additional_services_cost: leadAdditional,
+          quotation_amount: resolvedFinalQuotationAmount,
+          balance_amount: resolvedFinalQuotationAmount,
+          order_status: 'Confirmed',
+          current_stage: 'Order Confirmed',
+          updated_at: timestamp
+        } : o));
       } else {
-        setPaymentHistory(prev => [newHistoryItem, ...prev]);
+        const newOrder: Order = {
+          order_id: masterOrderId,
+          lead_id: leadId,
+          customer_name: effectiveLead.customer_name,
+          mobile: effectiveLead.mobile,
+          event_type: effectiveLead.event_type,
+          custom_event_name: effectiveLead.custom_event_name || '',
+          custom_event_type: effectiveLead.custom_event_type || '',
+          shoot_type: effectiveLead.shoot_type || '',
+          event_date: eventDate || effectiveLead.event_date || undefined,
+          event_time: eventTime || effectiveLead.event_time || undefined,
+          reporting_time: reportingTime || effectiveLead.reporting_time || undefined,
+          event_location: effectiveLead.event_location,
+          package_name: packageName,
+          quotation_amount: resolvedFinalQuotationAmount,
+          advance_received: 0,
+          balance_amount: resolvedFinalQuotationAmount,
+          order_status: 'Confirmed',
+          current_stage: 'Order Confirmed',
+          sales_person: currentUserName,
+          created_at: timestamp,
+          updated_by: currentUserName,
+          updated_at: timestamp,
+          whatsapp_number: effectiveLead.whatsapp_number || undefined,
+          address: effectiveLead.address || '',
+          city: effectiveLead.city || '',
+          state: effectiveLead.state || '',
+          pincode: effectiveLead.pincode || '',
+          client_residence_address: effectiveLead.client_residence_address || '',
+          desired_event_shoot_type: effectiveLead.desired_event_shoot_type || '',
+          package_price: resolvedPackageBasePrice,
+          deliverables_description: effectiveLead.deliverables_description || '',
+          notes_special_customizations: effectiveLead.notes_special_customizations || '',
+          quotation_discount: leadDiscount,
+          additional_services_cost: leadAdditional,
+        };
+        let rOrd = await pushInsert('orders', newOrder);
+        let orderRetry = 0;
+        while (!rOrd?.success && rOrd?.error && (rOrd.error.includes('duplicate key') || rOrd.error.includes('already exists') || rOrd.error.includes('unique')) && orderRetry < 5) {
+          orderRetry++;
+          nextOrderNum++;
+          masterOrderId = `OR${String(nextOrderNum).padStart(3, '0')}`;
+          newOrder.order_id = masterOrderId;
+          console.log(`[confirmOrder] Retry attempt ${orderRetry} with new masterOrderId: ${masterOrderId}`);
+          rOrd = await pushInsert('orders', newOrder);
+        }
+        if (!rOrd?.success) throw new Error("Failed to insert Order: " + rOrd?.error);
+        setOrders(prev => {
+          const filtered = prev.filter(o => o.order_id !== masterOrderId);
+          return [newOrder, ...filtered];
+        });
       }
+    })();
 
-      try {
-        const saved = localStorage.getItem('pending_payment_approvals');
-        const parsed = saved ? JSON.parse(saved) : [];
-        const filtered = (Array.isArray(parsed) ? parsed : []).filter((p: any) => p.id !== newHistId);
-        filtered.unshift(newHistoryItem);
-        localStorage.setItem('pending_payment_approvals', JSON.stringify(filtered));
-      } catch (_) {}
+    const existingPayCheckPromise = (orderExistsInDb && supabaseClient)
+      ? withTimeout(supabaseClient.from('payments').select('payment_id').eq('order_id', masterOrderId).maybeSingle(), 10000, 'Fetch existing payment').catch(() => ({ data: null }))
+      : Promise.resolve({ data: null });
+
+    const existingOpCheckPromise = (orderExistsInDb && supabaseClient)
+      ? withTimeout(supabaseClient.from('operations').select('operation_id').eq('order_id', masterOrderId).maybeSingle(), 10000, 'Fetch existing operation').catch(() => ({ data: null }))
+      : Promise.resolve({ data: null });
+
+    const [resLead, , dbPaymentRes, dbOpRes] = await Promise.all([
+      leadUpdatePromise,
+      orderWritePromise,
+      existingPayCheckPromise,
+      existingOpCheckPromise
+    ]);
+
+    if (!resLead?.success) {
+      throw new Error(resLead?.error || "Failed to update lead during order confirmation.");
     }
 
-    // Operations
-    let opExistsInDb = false;
-    let existingOpId = operations.find(o => o.order_id === masterOrderId)?.operation_id;
+    // Stage 3: Execute payments, payment_history, operations, and lead_status_history in parallel
+    let paymentExistsInDb = Boolean(dbPaymentRes?.data);
+    let existingPaymentId = dbPaymentRes?.data?.payment_id || payments.find(p => p.order_id === masterOrderId)?.payment_id;
+    let opExistsInDb = Boolean(dbOpRes?.data);
+    let existingOpId = dbOpRes?.data?.operation_id || operations.find(o => o.order_id === masterOrderId)?.operation_id;
 
-    if (supabaseClient) {
-      const { data: dbOp } = await supabaseClient.from('operations').select('operation_id').eq('order_id', masterOrderId).maybeSingle();
-      if (dbOp) {
-        existingOpId = dbOp.operation_id;
-        opExistsInDb = true;
+    const stage3Tasks: Promise<void>[] = [];
+
+    // 3a. Payments table write
+    stage3Tasks.push((async () => {
+      const hasAdvance = advanceReceived > 0;
+      const initialPaymentStatus: PaymentStatus = hasAdvance ? 'Waiting for Approval' : 'Pending';
+      if (!paymentExistsInDb) {
+        const paymentId = existingPaymentId || `PAY-${Date.now().toString(36).toUpperCase()}-${Math.floor(Math.random() * 10000)}`;
+        const newPayment: Payment = {
+          payment_id: paymentId,
+          order_id: masterOrderId,
+          quotation_amount: resolvedFinalQuotationAmount,
+          advance_received: 0,
+          balance_due: resolvedFinalQuotationAmount,
+          final_payment_received: 0,
+          payment_date: new Date().toISOString().split('T')[0],
+          payment_proof_url: undefined,
+          payment_status: initialPaymentStatus,
+          transaction_id: cleanTxnId || undefined,
+          Payment_type: 'Advance Payment',
+          payment_type: 'Advance Payment',
+        };
+        const rPay = await pushInsert('payments', newPayment);
+        if (!rPay?.success) throw new Error("Failed to insert Payment: " + rPay?.error);
+
+        setPayments(prev => {
+          const exists = prev.some(p => p.payment_id === paymentId);
+          if (exists) {
+            return prev.map(p => p.payment_id === paymentId ? { ...p, ...newPayment } : p);
+          }
+          return [...prev, newPayment];
+        });
+      } else if (existingPaymentId) {
+        const updatedPaymentPayload = {
+          quotation_amount: resolvedFinalQuotationAmount,
+          advance_received: 0,
+          balance_due: resolvedFinalQuotationAmount,
+          payment_date: new Date().toISOString().split('T')[0],
+          payment_status: initialPaymentStatus,
+          transaction_id: cleanTxnId || undefined,
+          Payment_type: 'Advance Payment',
+          payment_type: 'Advance Payment'
+        };
+        const rPay = await pushUpdate('payments', 'payment_id', existingPaymentId, updatedPaymentPayload);
+        if (!rPay?.success) throw new Error("Failed to update Payment: " + rPay?.error);
+
+        setPayments(prev => prev.map(p => p.payment_id === existingPaymentId ? { ...p, ...updatedPaymentPayload } : p));
       }
+    })());
+
+    // 3b. Persist advance payment in payment_history with Waiting for Approval (no redundant full-table re-download)
+    if (advanceReceived > 0) {
+      stage3Tasks.push((async () => {
+        const newHistId = generateUUID();
+        const newHistoryItem = {
+          id: newHistId,
+          order_id: masterOrderId,
+          amount: advanceReceived,
+          payment_date: new Date().toISOString(),
+          transaction_id: cleanTxnId || null,
+          payment_mode: paymentMode || 'UPI',
+          payment_type: 'Advance Payment',
+          updated_by: currentUserName || 'Sales',
+          notes: (notes && notes.trim() ? notes.trim() + ' - ' : '') + 'Initial advance payment on order confirmation - Waiting for Approval',
+          approval_status: 'Waiting for Approval'
+        };
+
+        const resHist = await pushInsert('payment_history', newHistoryItem);
+        let persistedItem = Array.isArray(resHist?.data) ? (resHist.data[0] || newHistoryItem) : (resHist?.data || newHistoryItem);
+
+        if (!resHist?.success && supabaseClient) {
+          const { data: upserted } = await withTimeout(
+            supabaseClient.from('payment_history').upsert(newHistoryItem, { onConflict: 'id' }).select(),
+            12000,
+            'Upsert advance payment history'
+          );
+          if (upserted && upserted[0]) persistedItem = upserted[0];
+        }
+
+        setPaymentHistory(prev => {
+          const filtered = prev.filter(h => h.id !== newHistId && h.payment_history_id !== newHistId);
+          return [persistedItem, ...filtered];
+        });
+
+        try {
+          const saved = localStorage.getItem('pending_payment_approvals');
+          const parsed = saved ? JSON.parse(saved) : [];
+          const filtered = (Array.isArray(parsed) ? parsed : []).filter((p: any) => p.id !== newHistId);
+          filtered.unshift(persistedItem);
+          localStorage.setItem('pending_payment_approvals', JSON.stringify(filtered));
+        } catch (_) {}
+      })());
     }
 
-    if (!opExistsInDb) {
-      const newOp: Operation = {
-        operation_id: existingOpId || `OP-${Date.now().toString(36).toUpperCase()}-${Math.floor(Math.random() * 10000)}`,
-        order_id: masterOrderId,
-        photographer_assigned: 'Unassigned',
-        videographer_assigned: 'Unassigned',
-        drone_operator_assigned: 'Unassigned',
-        assistant_assigned: 'Unassigned',
-        equipment_kit: '',
-        reporting_time: reportingTime || '08:00',
-        event_status: 'Operations Assigned',
-        remarks: notes || '',
-        updated_by: currentUserName,
-      };
-      const rOp = await pushInsert('operations', newOp);
-      if (!rOp?.success) throw new Error("Failed to insert Operations: " + rOp?.error);
-    } else if (existingOpId) {
-      const rOp = await pushUpdate('operations', 'operation_id', existingOpId, {
-        reporting_time: reportingTime || '08:00',
-        remarks: notes || '',
-        updated_by: currentUserName,
-      });
-      if (!rOp?.success) throw new Error("Failed to update Operations: " + rOp?.error);
-    }
+    // 3c. Operations write
+    stage3Tasks.push((async () => {
+      if (!opExistsInDb) {
+        const newOp: Operation = {
+          operation_id: existingOpId || `OP-${Date.now().toString(36).toUpperCase()}-${Math.floor(Math.random() * 10000)}`,
+          order_id: masterOrderId,
+          photographer_assigned: 'Unassigned',
+          videographer_assigned: 'Unassigned',
+          drone_operator_assigned: 'Unassigned',
+          assistant_assigned: 'Unassigned',
+          equipment_kit: '',
+          reporting_time: reportingTime || '08:00',
+          event_status: 'Operations Assigned',
+          remarks: notes || '',
+          updated_by: currentUserName,
+        };
+        const rOp = await pushInsert('operations', newOp);
+        if (!rOp?.success) throw new Error("Failed to insert Operations: " + rOp?.error);
+      } else if (existingOpId) {
+        const rOp = await pushUpdate('operations', 'operation_id', existingOpId, {
+          reporting_time: reportingTime || '08:00',
+          remarks: notes || '',
+          updated_by: currentUserName,
+        });
+        if (!rOp?.success) throw new Error("Failed to update Operations: " + rOp?.error);
+      }
+    })());
 
-    // Insert into lead_status_history
+    // 3d. Insert into lead_status_history
     const oldStatus = targetLead.current_status || targetLead.status || 'New Lead';
     if ('Order Confirmed' !== oldStatus) {
-      const roleParts = (currentUserName && currentUserName.includes('|')) 
-        ? currentUserName.split('|') 
-        : [currentUserName || 'System', currentRole || 'System'];
-      const changedBy = roleParts[0];
-      const changedByRole = roleParts[1] || currentRole || 'System';
+      stage3Tasks.push((async () => {
+        const roleParts = (currentUserName && currentUserName.includes('|')) 
+          ? currentUserName.split('|') 
+          : [currentUserName || 'System', currentRole || 'System'];
+        const changedBy = roleParts[0];
+        const changedByRole = roleParts[1] || currentRole || 'System';
 
-      const newHist = {
-        lead_id: leadId,
-        order_id: masterOrderId,
-        old_status: oldStatus,
-        new_status: 'Order Confirmed',
-        changed_by: changedBy,
-        changed_by_role: changedByRole,
-        remarks: notes || 'Order Confirmed & transitioned to Operations',
-        created_at: timestamp
-      };
+        const newHist = {
+          lead_id: leadId,
+          order_id: masterOrderId,
+          old_status: oldStatus,
+          new_status: 'Order Confirmed',
+          changed_by: changedBy,
+          changed_by_role: changedByRole,
+          remarks: notes || 'Order Confirmed & transitioned to Operations',
+          created_at: timestamp
+        };
 
-      const resHist = await pushInsert('lead_status_history', newHist);
-      if (!resHist?.success) {
-        throw new Error(`"lead_status_history" insert failed. Error: ${resHist?.error || "Unknown error"}`);
-      }
-      setStatusHistory(prev => [...prev, newHist]);
+        const resHist = await pushInsert('lead_status_history', newHist);
+        if (!resHist?.success) {
+          throw new Error(`"lead_status_history" insert failed. Error: ${resHist?.error || "Unknown error"}`);
+        }
+        setStatusHistory(prev => [...prev, newHist]);
+      })());
     }
+
+    await Promise.all(stage3Tasks);
 
     addNotification({
       user_id: 'All',
@@ -6968,31 +7014,30 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     const previousStage = targetOrder ? targetOrder.current_stage : 'Event Scheduled';
     const timestamp = new Date().toISOString();
 
-    // Update Operations status to completed
-    const r1 = await pushUpdate('operations', 'order_id', orderId, { event_status: 'Completed' });
-    if (!r1?.success) throw new Error("Failed to update operations status");
-
-    // Update order & lead stage to 'Event Completed'
-    const r2 = await pushUpdate('orders', 'order_id', orderId, { 
-      current_stage: 'Event Completed',
-      updated_by: currentUserName,
-      updated_at: timestamp
-    });
-    if (!r2?.success) throw new Error("Failed to update order status");
-
-    if (targetOrder) {
-      const r3 = await pushUpdate('leads', 'lead_id', targetOrder.lead_id, { 
-        status: 'Event Completed',
-        current_status: 'Event Completed',
+    // Execute all independent status and record updates in parallel
+    const [r1, r2, r3, rRf, rProd] = await Promise.all([
+      pushUpdate('operations', 'order_id', orderId, { event_status: 'Completed' }),
+      pushUpdate('orders', 'order_id', orderId, { 
+        current_stage: 'Event Completed',
         updated_by: currentUserName,
         updated_at: timestamp
-      });
-      if (!r3?.success) throw new Error("Failed to update lead status");
-    }
+      }),
+      targetOrder
+        ? pushUpdate('leads', 'lead_id', targetOrder.lead_id, { 
+            status: 'Event Completed',
+            current_status: 'Event Completed',
+            updated_by: currentUserName,
+            updated_at: timestamp
+          })
+        : Promise.resolve({ success: true } as any),
+      pushUpsert('raw_footage', newRawFootage),
+      pushUpsert('production', newProd)
+    ]);
 
-    const rRf = await pushUpsert('raw_footage', newRawFootage);
+    if (!r1?.success) throw new Error("Failed to update operations status");
+    if (!r2?.success) throw new Error("Failed to update order status");
+    if (targetOrder && !r3?.success) throw new Error("Failed to update lead status");
     if (!rRf?.success) throw new Error("Failed to insert/update raw footage: " + rRf?.error);
-    const rProd = await pushUpsert('production', newProd);
     if (!rProd?.success) throw new Error("Failed to insert/update production data: " + rProd?.error);
 
     setRawFootage(prev => {
@@ -7486,31 +7531,32 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     const previousStage = augmentedOrders.find((o) => o.order_id === orderId)?.current_stage || 'Event Completed';
     const timestamp = new Date().toISOString();
 
-    const r1 = await pushUpdate('raw_footage', 'tracking_id', trackingId, { status: 'Received' });
+    const targetOrder = augmentedOrders.find((o) => o.order_id === orderId);
+    const [r1, r2, r3] = await Promise.all([
+      pushUpdate('raw_footage', 'tracking_id', trackingId, { status: 'Received' }),
+      pushUpdate('orders', 'order_id', orderId, { 
+        current_stage: 'Raw Footage Received',
+        updated_by: currentUserName,
+        updated_at: timestamp
+      }),
+      targetOrder
+        ? pushUpdate('leads', 'lead_id', targetOrder.lead_id, { 
+            status: 'Raw Footage Received',
+            current_status: 'Raw Footage Received',
+            updated_by: currentUserName,
+            updated_at: timestamp
+          })
+        : Promise.resolve({ success: true } as any)
+    ]);
+
     if (!r1?.success) {
       throw new Error("Failed to update raw footage status in database.");
     }
-
-    const r2 = await pushUpdate('orders', 'order_id', orderId, { 
-      current_stage: 'Raw Footage Received',
-      updated_by: currentUserName,
-      updated_at: timestamp
-    });
     if (!r2?.success) {
       throw new Error("Failed to update order status in database.");
     }
-
-    const targetOrder = augmentedOrders.find((o) => o.order_id === orderId);
-    if (targetOrder) {
-      const r3 = await pushUpdate('leads', 'lead_id', targetOrder.lead_id, { 
-        status: 'Raw Footage Received',
-        current_status: 'Raw Footage Received',
-        updated_by: currentUserName,
-        updated_at: timestamp
-      });
-      if (!r3?.success) {
-        throw new Error("Failed to update lead status in database.");
-      }
+    if (targetOrder && !r3?.success) {
+      throw new Error("Failed to update lead status in database.");
     }
 
     //  // Disabled to prevent full reload
@@ -7571,64 +7617,12 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       upload_notes: uploadNotes || '',
     };
 
-    const rRf = await pushUpsert('raw_footage', finalRf);
-    if (!rRf?.success) {
-      console.error("[confirmRawFootageReceived] Failed to save raw footage record:", rRf?.error);
-      throw new Error(`Failed to save raw footage record: ${rRf?.error || 'Database save failed'}`);
-    }
-    const actualTrackingId = (rRf as any)?.data?.[0]?.tracking_id || existingRf?.tracking_id || trackingId;
-
-    // 3. Immediately update orders table in Supabase to 'Verified Footage'
     const orderUpdates = { 
       current_stage: targetStage,
       order_status: 'Confirmed',
       updated_by: currentUserName || 'Operations Team',
       updated_at: timestamp
     };
-    const rOrd = await pushUpdate('orders', 'order_id', effOrderId, orderUpdates);
-    
-    // Ensure order exists in Supabase DB even if it was originally synthesized from leads
-    const orderAlreadyInDb = orders.some(o => o.order_id === effOrderId);
-    if (!rOrd?.success || !orderAlreadyInDb) {
-      const fullOrderRecord = {
-        order_id: effOrderId,
-        lead_id: effLeadId || null,
-        customer_name: targetOrder?.customer_name || matchedLead?.customer_name || 'Client',
-        mobile: targetOrder?.mobile || matchedLead?.mobile || '',
-        event_type: targetOrder?.event_type || matchedLead?.event_type || 'Main Event',
-        event_date: targetOrder?.event_date || matchedLead?.event_date || timestamp.split('T')[0],
-        current_stage: targetStage,
-        order_status: 'Confirmed',
-        quotation_amount: targetOrder?.quotation_amount || matchedLead?.budget || 0,
-        sales_person: targetOrder?.sales_person || matchedLead?.sales_person || 'Sales Team',
-        created_at: targetOrder?.created_at || timestamp,
-        updated_by: currentUserName || 'Operations Team',
-        updated_at: timestamp
-      };
-      const rUpsertOrder = await pushUpsert('orders', fullOrderRecord);
-      if (!rUpsertOrder?.success) {
-        console.warn("[confirmRawFootageReceived] Order upsert warning:", rUpsertOrder?.error);
-      }
-    }
-    if (effLeadId) {
-      await pushUpdate('orders', 'lead_id', effLeadId, orderUpdates).catch(() => {});
-    }
-
-    // 4. Immediately update leads table in Supabase to 'Verified Footage'
-    if (effLeadId) {
-      const rLead = await pushUpdate('leads', 'lead_id', effLeadId, { 
-        status: targetStage,
-        current_status: targetStage,
-        updated_by: currentUserName || 'Operations Team',
-        updated_at: timestamp
-      });
-      if (!rLead?.success) {
-        console.error("[confirmRawFootageReceived] Failed to update leads table:", rLead?.error);
-        throw new Error(`Failed to update lead status to Verified Footage: ${rLead?.error || 'Database update failed'}`);
-      }
-    }
-
-    // 5. Update operations record in Supabase with event_status: 'Verified Footage' and final drive link
     const opUpdates = { 
       event_status: targetStage,
       Upload_Notes_Remarks: uploadNotes || '',
@@ -7640,53 +7634,35 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       updated_by: currentUserName || 'Operations Team',
       updated_at: timestamp
     };
-    const rOp = await pushUpdate('operations', 'order_id', effOrderId, opUpdates);
-    if (!rOp?.success) {
-      console.warn("[confirmRawFootageReceived] Operations update warning:", rOp?.error);
-      await pushUpsert('operations', {
-        operation_id: `OP-${effOrderId}`,
-        order_id: effOrderId,
-        photographer_assigned: 'Unassigned',
-        videographer_assigned: 'Unassigned',
-        drone_operator_assigned: 'Unassigned',
-        assistant_assigned: 'Unassigned',
-        equipment_kit: '',
-        reporting_time: '08:00',
-        ...opUpdates
-      }).catch(e => console.warn("Failed to upsert operations record:", e));
-    }
 
-    // 6. Update staff assignments in DB to Completed & Verified Footage
-    await pushUpdate('staff_assignments', 'order_id', effOrderId, {
-      task_status: targetStage,
-      assignment_status: 'Completed',
-      raw_footage_link: resolvedLink,
-      updated_by: currentUserName || 'Operations Team',
-      updated_at: timestamp
-    }).catch(e => console.warn("Failed to update staff assignments by order_id:", e));
-
-    if (effLeadId) {
-      await pushUpdate('staff_assignments', 'lead_id', effLeadId, {
-        task_status: targetStage,
-        assignment_status: 'Completed',
+    const newHist = {
+      lead_id: effLeadId || effOrderId,
+      order_id: effOrderId,
+      old_status: previousStage,
+      new_status: targetStage,
+      changed_by: currentUserName || 'Operations Team',
+      changed_by_role: 'Operations Team',
+      remarks: `Verified footage with consolidated link: ${resolvedLink}`,
+      created_at: timestamp
+    };
+    const newEquipmentHist = {
+      lead_id: effLeadId || effOrderId,
+      order_id: effOrderId,
+      equipment_name: 'Raw Footage Verification',
+      equipment_status: 'Verified Footage',
+      returned_by: currentUserName || 'Operations Team',
+      returned_at: timestamp,
+      remarks: JSON.stringify({
         raw_footage_link: resolvedLink,
-        updated_by: currentUserName || 'Operations Team',
-        updated_at: timestamp
-      }).catch(e => console.warn("Failed to update staff assignments by lead_id:", e));
-    }
+        current_status: 'Verified Footage',
+        proof_type: 'Verified Footage',
+        uploaded_by: currentUserName || 'Operations Team'
+      }),
+      created_at: timestamp
+    };
 
-    // 7. Update lead_events proof_type to 'Verified Footage' if events exist
-    if (effLeadId) {
-      try {
-        await pushUpdate('lead_events', 'lead_id', effLeadId, {
-          proof_type: targetStage,
-          updated_at: timestamp
-        });
-      } catch (_) {}
-    }
-
-    // 8. Handle Payment Capture if provided
-    if (paymentCollectionStatus && targetOrder) {
+    const paymentTask = (async () => {
+      if (!paymentCollectionStatus || !targetOrder) return;
       const existingPayment = augmentedPayments.find(p => p.order_id === effOrderId);
       const totalAmount = targetOrder.quotation_amount || 0;
       const advanceAmount = targetOrder.advance_received || 0;
@@ -7722,54 +7698,70 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
 
       if (existingPayment) {
         const rPay = await pushUpdate('payments', 'payment_id', payId, updatedPayment);
-        if (!rPay?.success) {
-          console.warn("Failed to update payment details: " + rPay?.error);
-        }
+        if (!rPay?.success) console.warn("Failed to update payment details: " + rPay?.error);
       } else {
         const rPay = await pushInsert('payments', updatedPayment);
-        if (!rPay?.success) {
-          console.warn("Failed to insert payment details: " + rPay?.error);
-        }
+        if (!rPay?.success) console.warn("Failed to insert payment details: " + rPay?.error);
       }
+    })();
+
+    // Stage 1: Execute all independent raw_footage, order, lead, operations, staff_assignments, lead_events, payment, and history writes in parallel
+    const [rRf, rOrd, rLead, rOp] = await Promise.all([
+      pushUpsert('raw_footage', finalRf),
+      pushUpdate('orders', 'order_id', effOrderId, orderUpdates),
+      effLeadId
+        ? pushUpdate('leads', 'lead_id', effLeadId, { 
+            status: targetStage,
+            current_status: targetStage,
+            updated_by: currentUserName || 'Operations Team',
+            updated_at: timestamp
+          })
+        : Promise.resolve({ success: true } as any),
+      pushUpdate('operations', 'order_id', effOrderId, opUpdates),
+      effLeadId ? pushUpdate('orders', 'lead_id', effLeadId, orderUpdates).catch(() => {}) : Promise.resolve(),
+      pushUpdate('staff_assignments', 'order_id', effOrderId, {
+        task_status: targetStage,
+        assignment_status: 'Completed',
+        raw_footage_link: resolvedLink,
+        updated_by: currentUserName || 'Operations Team',
+        updated_at: timestamp
+      }).catch(e => console.warn("Failed to update staff assignments by order_id:", e)),
+      effLeadId
+        ? pushUpdate('staff_assignments', 'lead_id', effLeadId, {
+            task_status: targetStage,
+            assignment_status: 'Completed',
+            raw_footage_link: resolvedLink,
+            updated_by: currentUserName || 'Operations Team',
+            updated_at: timestamp
+          }).catch(e => console.warn("Failed to update staff assignments by lead_id:", e))
+        : Promise.resolve(),
+      effLeadId
+        ? pushUpdate('lead_events', 'lead_id', effLeadId, { proof_type: targetStage, updated_at: timestamp }).catch(() => {})
+        : Promise.resolve(),
+      paymentTask,
+      pushInsert('lead_status_history', newHist).catch(() => {}),
+      pushInsert('lead_equipment_history', newEquipmentHist).catch(() => {})
+    ]);
+
+    if (!rRf?.success) {
+      console.error("[confirmRawFootageReceived] Failed to save raw footage record:", rRf?.error);
+      throw new Error(`Failed to save raw footage record: ${rRf?.error || 'Database save failed'}`);
+    }
+    if (effLeadId && !rLead?.success) {
+      console.error("[confirmRawFootageReceived] Failed to update leads table:", rLead?.error);
+      throw new Error(`Failed to update lead status to Verified Footage: ${rLead?.error || 'Database update failed'}`);
     }
 
-    // 9. Record status history & equipment history
-    const newHist = {
-      lead_id: effLeadId || effOrderId,
-      order_id: effOrderId,
-      old_status: previousStage,
-      new_status: targetStage,
-      changed_by: currentUserName || 'Operations Team',
-      changed_by_role: 'Operations Team',
-      remarks: `Verified footage with consolidated link: ${resolvedLink}`,
-      created_at: timestamp
-    };
+    const actualTrackingId = (rRf as any)?.data?.[0]?.tracking_id || existingRf?.tracking_id || trackingId;
+
     setStatusHistory(prev => {
       const updated = [...prev, newHist];
       try { localStorage.setItem('erp_status_history', JSON.stringify(updated)); } catch (_) {}
       return updated;
     });
-    try { await pushInsert('lead_status_history', newHist); } catch (_) {}
-
-    const newEquipmentHist = {
-      lead_id: effLeadId || effOrderId,
-      order_id: effOrderId,
-      equipment_name: 'Raw Footage Verification',
-      equipment_status: 'Verified Footage',
-      returned_by: currentUserName || 'Operations Team',
-      returned_at: timestamp,
-      remarks: JSON.stringify({
-        raw_footage_link: resolvedLink,
-        current_status: 'Verified Footage',
-        proof_type: 'Verified Footage',
-        uploaded_by: currentUserName || 'Operations Team'
-      }),
-      created_at: timestamp
-    };
-    try { await pushInsert('lead_equipment_history', newEquipmentHist); } catch (_) {}
     setLeadEquipmentHistory(prev => [newEquipmentHist, ...prev]);
 
-    // 10. Ensure production entry exists or update it
+    // Stage 2: Run conditional upserts (orders/operations if missing) + production upsert in parallel
     let existingProd = augmentedProduction.find(p => 
       p.tracking_id === actualTrackingId || 
       p.tracking_id === effOrderId || 
@@ -7802,26 +7794,63 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       created_at: existingProd?.created_at || timestamp
     };
 
-    try {
-      const rProd = await pushUpsert('production', newProd);
-      if (!rProd?.success) {
-        console.warn("[confirmRawFootageReceived] Production upsert warning:", rProd?.error);
-      } else {
-        setProduction(prev => {
-          const filtered = prev.filter(p => 
-            p.production_id !== newProd.production_id && 
-            p.production_id !== pId &&
-            p.tracking_id !== actualTrackingId &&
-            p.order_id !== effOrderId &&
-            p.tracking_id !== effOrderId &&
-            !(effLeadId && (p.lead_id === effLeadId || p.tracking_id === effLeadId))
-          );
-          return [newProd, ...filtered];
-        });
-      }
-    } catch (prodErr) {
-      console.warn("[confirmRawFootageReceived] Production upsert error:", prodErr);
+    const stage2Tasks: Promise<any>[] = [];
+    const orderAlreadyInDb = orders.some(o => o.order_id === effOrderId);
+    if (!rOrd?.success || !orderAlreadyInDb) {
+      const fullOrderRecord = {
+        order_id: effOrderId,
+        lead_id: effLeadId || null,
+        customer_name: targetOrder?.customer_name || matchedLead?.customer_name || 'Client',
+        mobile: targetOrder?.mobile || matchedLead?.mobile || '',
+        event_type: targetOrder?.event_type || matchedLead?.event_type || 'Main Event',
+        event_date: targetOrder?.event_date || matchedLead?.event_date || timestamp.split('T')[0],
+        current_stage: targetStage,
+        order_status: 'Confirmed',
+        quotation_amount: targetOrder?.quotation_amount || matchedLead?.budget || 0,
+        sales_person: targetOrder?.sales_person || matchedLead?.sales_person || 'Sales Team',
+        created_at: targetOrder?.created_at || timestamp,
+        updated_by: currentUserName || 'Operations Team',
+        updated_at: timestamp
+      };
+      stage2Tasks.push(pushUpsert('orders', fullOrderRecord).catch(e => console.warn("[confirmRawFootageReceived] Order upsert warning:", e)));
     }
+    if (!rOp?.success) {
+      stage2Tasks.push(pushUpsert('operations', {
+        operation_id: `OP-${effOrderId}`,
+        order_id: effOrderId,
+        photographer_assigned: 'Unassigned',
+        videographer_assigned: 'Unassigned',
+        drone_operator_assigned: 'Unassigned',
+        assistant_assigned: 'Unassigned',
+        equipment_kit: '',
+        reporting_time: '08:00',
+        ...opUpdates
+      }).catch(e => console.warn("Failed to upsert operations record:", e)));
+    }
+    stage2Tasks.push((async () => {
+      try {
+        const rProd = await pushUpsert('production', newProd);
+        if (!rProd?.success) {
+          console.warn("[confirmRawFootageReceived] Production upsert warning:", rProd?.error);
+        } else {
+          setProduction(prev => {
+            const filtered = prev.filter(p => 
+              p.production_id !== newProd.production_id && 
+              p.production_id !== pId &&
+              p.tracking_id !== actualTrackingId &&
+              p.order_id !== effOrderId &&
+              p.tracking_id !== effOrderId &&
+              !(effLeadId && (p.lead_id === effLeadId || p.tracking_id === effLeadId))
+            );
+            return [newProd, ...filtered];
+          });
+        }
+      } catch (prodErr) {
+        console.warn("[confirmRawFootageReceived] Production upsert error:", prodErr);
+      }
+    })());
+
+    await Promise.all(stage2Tasks);
 
     // 11. Directly update local state for immediate reactivity (no page refresh required)
     setOrders(prev => {
@@ -8099,33 +8128,47 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       });
     }
 
-    // Update production status
-    if (targetProd) {
-      const finalRemarks = `${targetProd.remarks || ''}\n${remarks || 'Delivered to client.'}`;
-      const updates = {
-        editing_status: 'Delivered',
-        customer_review_status: 'Approved',
-        delivery_date: timestamp.split('T')[0],
-        remarks: finalRemarks
-      };
-       
-        const rProd = await pushUpdate('production', 'production_id', targetProd.production_id, updates);
-      if (!rProd?.success) {
-        throw new Error("Failed to update production: " + rProd?.error);
-      } else {
-        setProduction(prev => prev.map(p => p.production_id === targetProd.production_id ? { ...p, ...updates } as any : p));
-      }
-    }
+    // Update production, order, and lead stage in parallel
+    const prodUpdates = targetProd ? {
+      editing_status: 'Delivered',
+      customer_review_status: 'Approved',
+      delivery_date: timestamp.split('T')[0],
+      remarks: `${targetProd.remarks || ''}\n${remarks || 'Delivered to client.'}`
+    } : null;
+    const tgtOrder = augmentedOrders.find((o) => o.order_id === orderId);
 
-    // Update order & lead stage
-    const rOrd = await pushUpdate('orders', 'order_id', orderId, { 
-      current_stage: targetStage, 
-      order_status: 'Delivered',
-      updated_by: currentUserName,
-      updated_at: timestamp
-    });
+    const [rProd, rOrd, rLead] = await Promise.all([
+      targetProd && prodUpdates
+        ? pushUpdate('production', 'production_id', targetProd.production_id, prodUpdates)
+        : Promise.resolve({ success: true } as any),
+      pushUpdate('orders', 'order_id', orderId, { 
+        current_stage: targetStage, 
+        order_status: 'Delivered',
+        updated_by: currentUserName,
+        updated_at: timestamp
+      }),
+      tgtOrder
+        ? pushUpdate('leads', 'lead_id', tgtOrder.lead_id, { 
+            status: targetStage,
+            current_status: targetStage,
+            updated_by: currentUserName,
+            updated_at: timestamp
+          })
+        : Promise.resolve({ success: true } as any)
+    ]);
+
+    if (targetProd && !rProd?.success) {
+      throw new Error("Failed to update production: " + rProd?.error);
+    }
     if (!rOrd?.success) {
       throw new Error("Failed to update order status: " + rOrd?.error);
+    }
+    if (tgtOrder && !rLead?.success) {
+      throw new Error("Failed to update lead status: " + rLead?.error);
+    }
+
+    if (targetProd && prodUpdates) {
+      setProduction(prev => prev.map(p => p.production_id === targetProd.production_id ? { ...p, ...prodUpdates } as any : p));
     }
 
     setOrders(prev => prev.map(o => {
@@ -8141,18 +8184,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       return o;
     }));
 
-    const tgtOrder = augmentedOrders.find((o) => o.order_id === orderId);
     if (tgtOrder) {
-      const rLead = await pushUpdate('leads', 'lead_id', tgtOrder.lead_id, { 
-        status: targetStage,
-        current_status: targetStage,
-        updated_by: currentUserName,
-        updated_at: timestamp
-      });
-      if (!rLead?.success) {
-        throw new Error("Failed to update lead status: " + rLead?.error);
-      }
-
       setLeads(prev => prev.map(l => {
         if (l.lead_id === tgtOrder.lead_id) {
           return {
@@ -8216,73 +8248,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       ? (paymentDate.includes('T') ? paymentDate : `${paymentDate}T${new Date().toTimeString().split(' ')[0]}`) 
       : new Date().toISOString();
 
-    // 1. Ensure payments table has an entry with 'Waiting for Approval'
-    if (targetPayment) {
-      const rPay = await pushUpdate('payments', 'payment_id', targetPayment.payment_id, {
-        payment_status: 'Waiting for Approval',
-        transaction_id: resolvedTxnId,
-        payment_type: finalPaymentType,
-        Payment_type: finalPaymentType
-      });
-      if (!rPay?.success) {
-        console.warn("[recordPayment] Warning updating payment in database:", rPay?.error);
-      }
-
-      if (supabaseClient) {
-        try {
-          await supabaseClient
-            .from('payments')
-            .update({
-              payment_status: 'Waiting for Approval',
-              transaction_id: resolvedTxnId,
-              payment_type: finalPaymentType,
-              Payment_type: finalPaymentType,
-              updated_at: new Date().toISOString()
-            })
-            .eq('payment_id', targetPayment.payment_id);
-        } catch (_) {}
-      }
-
-      setPayments(prev => {
-        const exists = prev.some(p => p.payment_id === targetPayment.payment_id);
-        const updatedPayment = {
-          ...targetPayment,
-          payment_status: 'Waiting for Approval' as PaymentStatus,
-          transaction_id: resolvedTxnId,
-          Payment_type: finalPaymentType,
-          payment_type: finalPaymentType
-        };
-        if (exists) {
-          return prev.map(p => p.payment_id === targetPayment.payment_id ? { ...p, ...updatedPayment } : p);
-        }
-        return [...prev, updatedPayment];
-      });
-    } else {
-      const newPayId = `PAY-${Date.now().toString(36).toUpperCase()}-${Math.floor(Math.random() * 10000)}`;
-      const newPaymentRecord: Payment = {
-        payment_id: newPayId,
-        order_id: resolvedOrderId,
-        quotation_amount: linkedOrder?.quotation_amount || actualAmountReceived,
-        advance_received: 0,
-        balance_due: Math.max(0, (linkedOrder?.quotation_amount || actualAmountReceived) - actualAmountReceived),
-        final_payment_received: 0,
-        payment_date: resolvedPaymentDate.split('T')[0],
-        payment_status: 'Waiting for Approval',
-        transaction_id: resolvedTxnId,
-        payment_type: finalPaymentType,
-        Payment_type: finalPaymentType
-      };
-      await pushInsert('payments', newPaymentRecord);
-      if (supabaseClient) {
-        try {
-          await supabaseClient.from('payments').upsert(newPaymentRecord, { onConflict: 'payment_id' });
-        } catch (_) {}
-      }
-      setPayments(prev => [...prev, newPaymentRecord]);
-    }
-
-    // 2. Build individual payment history transaction record
-    // Check if the same payment already has an approval record (avoiding duplicates)
+    // 1. Build payment_history record so payments + payment_history writes can run in parallel
     const existingHist = cleanTxnId ? (paymentHistory || []).find(h => 
       allResolvedIds.has(String(h.order_id || '').trim()) && 
       h.transaction_id && String(h.transaction_id).trim() === cleanTxnId
@@ -8305,71 +8271,128 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       approval_status: 'Waiting for Approval'
     };
 
-    // 3. Save to database with self-healing proxy and direct verification
-    let savedSuccessfully = false;
-    if (existingHist) {
-      const updRes = await pushUpdate('payment_history', 'id', histIdToUse, historyItemPayload);
-      if (updRes?.success) savedSuccessfully = true;
-    } else {
-      const historySaveRes = await pushInsert('payment_history', historyItemPayload);
-      if (historySaveRes?.success) savedSuccessfully = true;
-    }
+    const newPayId = !targetPayment ? `PAY-${Date.now().toString(36).toUpperCase()}-${Math.floor(Math.random() * 10000)}` : '';
+    const newPaymentRecord: Payment | null = !targetPayment ? {
+      payment_id: newPayId,
+      order_id: resolvedOrderId,
+      quotation_amount: linkedOrder?.quotation_amount || actualAmountReceived,
+      advance_received: 0,
+      balance_due: Math.max(0, (linkedOrder?.quotation_amount || actualAmountReceived) - actualAmountReceived),
+      final_payment_received: 0,
+      payment_date: resolvedPaymentDate.split('T')[0],
+      payment_status: 'Waiting for Approval',
+      transaction_id: resolvedTxnId,
+      payment_type: finalPaymentType,
+      Payment_type: finalPaymentType
+    } : null;
 
-    if (supabaseClient) {
-      const { data: verifiedHist, error: verifyErr } = await supabaseClient
-        .from('payment_history')
-        .select('*')
-        .eq('id', histIdToUse)
-        .maybeSingle();
+    // 2. Persist payments and payment_history in parallel without duplicate writes or full-table re-fetches
+    const paymentWriteTask = (async () => {
+      if (targetPayment) {
+        const rPay = await pushUpdate('payments', 'payment_id', targetPayment.payment_id, {
+          payment_status: 'Waiting for Approval',
+          transaction_id: resolvedTxnId,
+          payment_type: finalPaymentType,
+          Payment_type: finalPaymentType
+        });
+        if (!rPay?.success && supabaseClient) {
+          console.warn("[recordPayment] Proxy update warning, falling back to direct Supabase:", rPay?.error);
+          try {
+            await withTimeout(
+              supabaseClient
+                .from('payments')
+                .update({
+                  payment_status: 'Waiting for Approval',
+                  transaction_id: resolvedTxnId,
+                  payment_type: finalPaymentType,
+                  Payment_type: finalPaymentType,
+                  updated_at: new Date().toISOString()
+                })
+                .eq('payment_id', targetPayment.payment_id),
+              12000,
+              'Fallback payments update'
+            );
+          } catch (_) {}
+        }
+      } else if (newPaymentRecord) {
+        const rPay = await pushInsert('payments', newPaymentRecord);
+        if (!rPay?.success && supabaseClient) {
+          try {
+            await withTimeout(
+              supabaseClient.from('payments').upsert(newPaymentRecord, { onConflict: 'payment_id' }),
+              12000,
+              'Fallback payments upsert'
+            );
+          } catch (_) {}
+        }
+      }
+    })();
 
-      if (verifiedHist && !verifyErr) {
-        savedSuccessfully = true;
-      } else {
-        // Direct upsert to ensure database persistence
-        const { data: directData, error: directErr } = await supabaseClient
-          .from('payment_history')
-          .upsert(historyItemPayload, { onConflict: 'id' })
-          .select();
+    const historyWriteTask = (async (): Promise<{ saved: boolean; row: any }> => {
+      const saveRes = existingHist
+        ? await pushUpdate('payment_history', 'id', histIdToUse, historyItemPayload)
+        : await pushInsert('payment_history', historyItemPayload);
+
+      if (saveRes?.success) {
+        const returnedRow = Array.isArray((saveRes as any).data)
+          ? ((saveRes as any).data[0] || historyItemPayload)
+          : ((saveRes as any).data || historyItemPayload);
+        return { saved: true, row: returnedRow };
+      }
+
+      if (supabaseClient) {
+        const { data: directData, error: directErr } = await withTimeout(
+          supabaseClient
+            .from('payment_history')
+            .upsert(historyItemPayload, { onConflict: 'id' })
+            .select(),
+          12000,
+          'Direct payment_history upsert'
+        );
         if (directErr) {
           throw new Error("Database save failed: " + directErr.message);
         }
         if (directData && directData.length > 0) {
-          savedSuccessfully = true;
+          return { saved: true, row: directData[0] };
         }
       }
-    }
+      return { saved: false, row: historyItemPayload };
+    })();
 
-    if (!savedSuccessfully) {
+    const [, histResult] = await Promise.all([paymentWriteTask, historyWriteTask]);
+
+    if (!histResult.saved) {
       throw new Error("Failed to save and verify payment in database. Please try again.");
     }
 
-    // 4. Update local state and re-fetch authoritative records from database
-    if (supabaseClient) {
-      const { data: freshHistory } = await supabaseClient
-        .from('payment_history')
-        .select('*')
-        .order('payment_date', { ascending: false });
-      if (freshHistory && Array.isArray(freshHistory)) {
-        setPaymentHistory(freshHistory);
-      } else {
-        setPaymentHistory(prev => {
-          const filtered = prev.filter(h => h.id !== histIdToUse && h.payment_history_id !== histIdToUse);
-          return [historyItemPayload, ...filtered];
-        });
-      }
-
-      const { data: freshPayments } = await supabaseClient
-        .from('payments')
-        .select('*');
-      if (freshPayments && Array.isArray(freshPayments)) {
-        setPayments(freshPayments);
-      }
-    } else {
-      setPaymentHistory(prev => {
-        const filtered = prev.filter(h => h.id !== histIdToUse && h.payment_history_id !== histIdToUse);
-        return [historyItemPayload, ...filtered];
+    // 3. Update local React state immediately using persisted records
+    if (targetPayment) {
+      setPayments(prev => {
+        const exists = prev.some(p => p.payment_id === targetPayment!.payment_id);
+        const updatedPayment = {
+          ...targetPayment!,
+          payment_status: 'Waiting for Approval' as PaymentStatus,
+          transaction_id: resolvedTxnId,
+          Payment_type: finalPaymentType,
+          payment_type: finalPaymentType
+        };
+        if (exists) {
+          return prev.map(p => p.payment_id === targetPayment!.payment_id ? { ...p, ...updatedPayment } : p);
+        }
+        return [...prev, updatedPayment];
+      });
+    } else if (newPaymentRecord) {
+      setPayments(prev => {
+        const filtered = prev.filter(p => p.payment_id !== newPaymentRecord.payment_id);
+        return [...filtered, newPaymentRecord];
       });
     }
+
+    const persistedHistRow = { ...historyItemPayload, ...(histResult.row || {}) };
+    setPaymentHistory(prev => {
+      const filtered = prev.filter(h => h.id !== histIdToUse && h.payment_history_id !== histIdToUse);
+      return [persistedHistRow, ...filtered];
+    });
 
     // 5. Update local storage for immediate multi-tab sync
     try {
@@ -8446,31 +8469,15 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
         notes: cleanNotes
       };
 
-      // 1. Direct Supabase update with select confirmation if client available
-      let dbConfirmed = false;
-      if (supabaseClient && isUuid) {
-        const { data: updatedRows, error: sbErr } = await supabaseClient
-          .from('payment_history')
-          .update(updatePayload)
-          .eq('id', historyId)
-          .select();
-        if (!sbErr && updatedRows && updatedRows.length > 0) {
-          dbConfirmed = true;
-          targetHistory = { ...targetHistory, ...updatedRows[0] };
-          // Background sheet backup without blocking approval
-          pushUpdate('payment_history', 'id', historyId, updatePayload).catch(e => console.warn('[pushUpdate background warning]:', e));
-        } else if (sbErr) {
-          console.warn("[Direct Supabase Approval Update Warning]:", sbErr.message);
-        }
+      // 1. Single authoritative server-proxy update (with bounded timeout, RLS bypass, and automatic fallback)
+      const res = await pushUpdate('payment_history', 'id', historyId, updatePayload);
+      if (!res?.success) {
+        console.error("Failed to update approval in DB:", res?.error);
+        throw new Error(`Failed to approve payment: ${res?.error || 'Database update failed'}`);
       }
-
-      // 2. Server API pushUpdate fallback if not directly confirmed
-      if (!dbConfirmed) {
-        const res = await pushUpdate('payment_history', 'id', historyId, updatePayload);
-        if (!res?.success && res?.error) {
-          console.error("Failed to update approval in DB:", res.error);
-          throw new Error(`Failed to approve payment: ${res.error}`);
-        }
+      const updatedRow = Array.isArray(res.data) ? res.data[0] : res.data;
+      if (updatedRow && typeof updatedRow === 'object') {
+        targetHistory = { ...targetHistory, ...updatedRow };
       }
 
       // 3. Update React payment history state immediately
@@ -8639,30 +8646,15 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
         notes: cleanNotes
       };
 
-      // 1. Direct Supabase update if client available
-      let dbConfirmed = false;
-      if (supabaseClient && isUuid) {
-        const { data: updatedRows, error: sbErr } = await supabaseClient
-          .from('payment_history')
-          .update(updatePayload)
-          .eq('id', historyId)
-          .select();
-        if (!sbErr && updatedRows && updatedRows.length > 0) {
-          dbConfirmed = true;
-          targetHistory = { ...targetHistory, ...updatedRows[0] };
-          pushUpdate('payment_history', 'id', historyId, updatePayload).catch(e => console.warn('[pushUpdate background warning]:', e));
-        } else if (sbErr) {
-          console.warn("[Direct Supabase Rejection Update Warning]:", sbErr.message);
-        }
+      // 1. Single authoritative server-proxy update (eliminates duplicate direct+proxy write)
+      const res = await pushUpdate('payment_history', 'id', historyId, updatePayload);
+      if (!res?.success) {
+        console.error("Failed to update rejection in DB:", res?.error);
+        throw new Error(`Failed to reject payment: ${res?.error || 'Database update failed'}`);
       }
-
-      // 2. Server API pushUpdate fallback
-      if (!dbConfirmed) {
-        const res = await pushUpdate('payment_history', 'id', historyId, updatePayload);
-        if (!res?.success && res?.error) {
-          console.error("Failed to update rejection in DB:", res.error);
-          throw new Error(`Failed to reject payment: ${res.error}`);
-        }
+      const updatedRow = Array.isArray(res.data) ? res.data[0] : res.data;
+      if (updatedRow && typeof updatedRow === 'object') {
+        targetHistory = { ...targetHistory, ...updatedRow };
       }
 
       // 3. Update React payment history state immediately
@@ -8791,7 +8783,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       if (cleanPwd.length < 6) {
         throw new Error('Password must be at least 6 characters long.');
       }
-      const authRes = await fetch('/api/auth/create-user', {
+      const authRes = await fetchWithTimeout('/api/auth/create-user', {
         method: 'POST',
         credentials: 'include',
         headers: await getAuthRequestHeaders(),
@@ -8897,7 +8889,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     }
 
     // 1. Sync with auth server strictly before proceeding
-    const authRes = await fetch('/api/auth/update-user', {
+    const authRes = await fetchWithTimeout('/api/auth/update-user', {
       method: 'POST',
       credentials: 'include',
       headers: await getAuthRequestHeaders(),
@@ -9031,7 +9023,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
 
     // 3. Also update via server auth admin endpoint
     try {
-      await fetch('/api/auth/update-user', {
+      await fetchWithTimeout('/api/auth/update-user', {
         method: 'POST',
         credentials: 'include',
         headers: await getAuthRequestHeaders(),
@@ -9104,7 +9096,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     }
 
     // Authoritative Supabase Auth update (syncs production_staff.Password for production staff)
-    const authRes = await fetch('/api/auth/update-user', {
+    const authRes = await fetchWithTimeout('/api/auth/update-user', {
       method: 'POST',
       credentials: 'include',
       headers: await getAuthRequestHeaders(),
@@ -9199,7 +9191,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     if (rawPwd) {
       const emailVal = (member.email || '').trim().toLowerCase() || `${member.mobile ? cleanPhone(member.mobile) : 'staff'}@photocrew.com`;
       try {
-        const authRes = await fetch('/api/auth/create-user', {
+        const authRes = await fetchWithTimeout('/api/auth/create-user', {
           method: 'POST',
           credentials: 'include',
           headers: await getAuthRequestHeaders(),
@@ -9278,7 +9270,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     let updatedAuthUserId = resolvedAuthId;
     if (cleanPwd || safeUpdates.status !== undefined || safeUpdates.name !== undefined) {
       if (cleanPwd || resolvedAuthId || targetEmail) {
-        const authRes = await fetch('/api/auth/update-user', {
+        const authRes = await fetchWithTimeout('/api/auth/update-user', {
           method: 'POST',
           credentials: 'include',
           headers: await getAuthRequestHeaders(),
@@ -9405,7 +9397,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       } catch (_) {}
 
       try {
-        await fetch('/api/auth/delete-user', {
+        await fetchWithTimeout('/api/auth/delete-user', {
           method: 'POST',
           credentials: 'include',
           headers: await getAuthRequestHeaders(),
@@ -9480,7 +9472,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     if (pwd) {
       const emailVal = (member.email || '').trim().toLowerCase() || `${member.mobile ? cleanPhone(member.mobile) : 'staff'}@photocrew.com`;
       try {
-        const authRes = await fetch('/api/auth/create-user', {
+        const authRes = await fetchWithTimeout('/api/auth/create-user', {
           method: 'POST',
           credentials: 'include',
           headers: await getAuthRequestHeaders(),
@@ -9563,7 +9555,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
 
     if (pwd || safeUpdates.status !== undefined || safeUpdates.name !== undefined) {
       if (pwd || updatedAuthId || targetEmail || targetMobile) {
-        const authRes = await fetch('/api/auth/update-user', {
+        const authRes = await fetchWithTimeout('/api/auth/update-user', {
           method: 'POST',
           credentials: 'include',
           headers: await getAuthRequestHeaders(),
@@ -9715,7 +9707,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
 
       // Delete from server auth endpoint
       try {
-        await fetch('/api/auth/delete-user', {
+        await fetchWithTimeout('/api/auth/delete-user', {
           method: 'POST',
           credentials: 'include',
           headers: await getAuthRequestHeaders(),
@@ -10295,7 +10287,8 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
   const updateEditorAssignmentStatus = async (
     assignmentId: string,
     status: EditorAssignment['status'],
-    extraUpdates?: Partial<Omit<EditorAssignment, 'assignment_id'>>
+    extraUpdates?: Partial<Omit<EditorAssignment, 'assignment_id'>>,
+    options?: { skipProductionSync?: boolean }
   ) => {
     let targetAssignment: EditorAssignment | undefined;
     let updatedList: EditorAssignment[] = [];
@@ -10317,18 +10310,29 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
 
     const pushRes = await pushUpdate('editor_assignments', 'assignment_id', assignmentId, { status, ...(extraUpdates || {}) });
     
-    // Re-fetch exact record to guarantee database verified state
-    try {
-      if (supabaseClient) {
-        const { data } = await supabaseClient.from('editor_assignments').select('*').eq('assignment_id', assignmentId).single();
+    // Reuse authoritative row returned by pushUpdate (.select()); only fall back to SELECT if no row was returned
+    const returnedRow = Array.isArray(pushRes?.data) ? pushRes.data[0] : pushRes?.data;
+    if (returnedRow && typeof returnedRow === 'object') {
+      setEditorAssignments(prev => prev.map(a => a.assignment_id === assignmentId ? { ...a, ...returnedRow } : a));
+    } else if (supabaseClient) {
+      try {
+        const { data } = await withTimeout(
+          supabaseClient.from('editor_assignments').select('*').eq('assignment_id', assignmentId).single(),
+          8000,
+          'Editor assignment re-fetch'
+        );
         if (data) {
           setEditorAssignments(prev => prev.map(a => a.assignment_id === assignmentId ? { ...a, ...data } : a));
         }
-      }
-    } catch (_) {}
+      } catch (_) {}
+    }
 
     logActivity(`Updated Editor Task ${assignmentId} status to: ${status}`, 'Production', assignmentId);
     
+    if (options?.skipProductionSync) {
+      return pushRes;
+    }
+
     // Immediately calculate and synchronize production status without detached timeout race conditions
     const assignment = updatedList.find(a => a.assignment_id === assignmentId) || targetAssignment;
     if (assignment) {
@@ -10438,11 +10442,11 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     };
 
     try {
-      const res = await fetch('/api/client-acceptance/upsert', {
+      const res = await fetchWithTimeout('/api/client-acceptance/upsert', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(preparedVerification)
-      });
+      }, 15000);
       const parsed = await safeParseResponse(res);
       const saved: ClientAcceptanceVerification = (parsed.ok && parsed.isJson && parsed.data?.success && parsed.data?.data)
         ? parsed.data.data
@@ -11002,44 +11006,61 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       finalUpdates.status = anyStatus as CurrentStage;
       finalUpdates.current_status = anyStatus;
     }
-    const res = await pushUpdate('leads', 'lead_id', leadId, { ...finalUpdates, updated_at: timestamp });
+    const newStatus = finalUpdates.current_status;
+    let statusHistoryPayload: any = null;
+    if (newStatus && newStatus !== oldStatus) {
+      const linkedOrder = orders.find(o => o.lead_id === leadId);
+      const orderId = linkedOrder?.order_id || null;
+      if (newStatus === 'Order Confirmed' && !orderId) {
+        throw new Error(`"order_id" is required for "Order Confirmed" status, but it was not found or is missing.`);
+      }
+      const roleParts = (currentUserName && currentUserName.includes('|')) 
+        ? currentUserName.split('|') 
+        : [currentUserName || 'System', currentRole || 'System'];
+      statusHistoryPayload = {
+        lead_id: leadId,
+        order_id: orderId,
+        old_status: oldStatus,
+        new_status: newStatus,
+        changed_by: roleParts[0],
+        changed_by_role: roleParts[1] || currentRole || 'System',
+        remarks: finalUpdates.remarks || 'Status updated from CRM',
+        created_at: timestamp
+      };
+    }
+
+    // Stage 1: Update leads row in parallel with fetching existing lead_events IDs (when events changed)
+    const [res, existingEventsRes] = await Promise.all([
+      pushUpdate('leads', 'lead_id', leadId, { ...finalUpdates, updated_at: timestamp }),
+      (updatedEvents && supabaseClient)
+        ? withTimeout(supabaseClient.from('lead_events').select('id').eq('lead_id', leadId), 12000, 'Fetch existing lead_events')
+        : Promise.resolve({ data: [], error: null })
+    ]);
     if (!res?.success) {
       throw new Error(res?.error || "Failed to update lead in database.");
     }
 
     let persistedEvents: LeadEvent[] | undefined = undefined;
-    if (updatedEvents) {
-      const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-      // 1. Load existing events from DB
-      let existingEvents: any[] = [];
-      if (supabaseClient) {
-        const { data: dbEvents, error: fetchErr } = await supabaseClient.from('lead_events').select('id').eq('lead_id', leadId);
-        if (fetchErr) {
-          throw new Error(`Failed to fetch existing lead events: ${fetchErr.message}`);
-        }
-        existingEvents = dbEvents || [];
-      }
+    const stage2Tasks: Promise<void>[] = [];
 
-      const existingIds = existingEvents.map(e => String(e.id));
+    if (updatedEvents) {
+      if (existingEventsRes?.error) {
+        throw new Error(`Failed to fetch existing lead events: ${existingEventsRes.error.message}`);
+      }
+      const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+      const existingIds = (existingEventsRes?.data || []).map((e: any) => String(e.id));
       const incomingIds = updatedEvents
         .map(e => String(e.id || ''))
         .filter(id => id && uuidPattern.test(id));
 
-      // 2. Delete removed events
       const idsToDelete = existingIds.filter(id => !incomingIds.includes(id));
-      for (const idToDelete of idsToDelete) {
-        const delRes = await pushDelete('lead_events', 'id', idToDelete);
-        if (!delRes?.success) {
-          throw new Error(`Failed to delete removed event (${idToDelete}): ${delRes?.error || 'Unknown error'}`);
-        }
-      }
 
-      // 3. Upsert (Insert new, Update existing) sequentially to guarantee accuracy and real UUID return
-      const savedRows: LeadEvent[] = [];
-      for (const ev of updatedEvents) {
+      const eventsToInsert: { idx: number; ev: LeadEvent; payload: any }[] = [];
+      const eventsToUpdate: { idx: number; ev: LeadEvent; id: string; payload: any }[] = [];
+
+      updatedEvents.forEach((ev, idx) => {
         const evIdStr = ev.id ? String(ev.id) : '';
         const hasValidExistingUuid = Boolean(evIdStr && uuidPattern.test(evIdStr) && existingIds.includes(evIdStr));
-
         const eventPayload: any = {
           lead_id: leadId,
           event_type: ev.event_type || '',
@@ -11058,33 +11079,84 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
           reporting_date: ev.reporting_date || (ev as any).Reporting_date || null,
           reporting_time: ev.reporting_time || null
         };
-
-        if (!hasValidExistingUuid) {
-          const insRes = await pushInsert('lead_events', eventPayload);
-          if (!insRes?.success) {
-            throw new Error(`Failed to save event to lead_events: ${insRes?.error || 'Unknown error'}`);
-          }
-          const insertedRow = Array.isArray(insRes.data) ? insRes.data[0] : insRes.data;
-          savedRows.push({
-            ...ev,
-            ...(insertedRow || {}),
-            id: insertedRow?.id || ev.id,
-            event_start_date: insertedRow?.event_date || ev.event_date || ''
-          });
+        if (hasValidExistingUuid) {
+          eventsToUpdate.push({ idx, ev, id: evIdStr, payload: eventPayload });
         } else {
-          const updRes = await pushUpdate('lead_events', 'id', evIdStr, eventPayload);
-          if (!updRes?.success) {
-            throw new Error(`Failed to update event in lead_events: ${updRes?.error || 'Unknown error'}`);
-          }
-          savedRows.push({
-            ...ev,
-            ...eventPayload,
-            id: evIdStr,
-            event_start_date: eventPayload.event_date || ''
-          });
+          eventsToInsert.push({ idx, ev, payload: eventPayload });
         }
-      }
-      persistedEvents = savedRows;
+      });
+
+      const savedRowsByIdx: LeadEvent[] = new Array(updatedEvents.length);
+
+      stage2Tasks.push((async () => {
+        const evPromises: Promise<void>[] = [];
+
+        // Parallel deletes for removed events
+        for (const idToDelete of idsToDelete) {
+          evPromises.push((async () => {
+            const delRes = await pushDelete('lead_events', 'id', idToDelete);
+            if (!delRes?.success) {
+              throw new Error(`Failed to delete removed event (${idToDelete}): ${delRes?.error || 'Unknown error'}`);
+            }
+          })());
+        }
+
+        // Single batch insert for all new events
+        if (eventsToInsert.length > 0) {
+          evPromises.push((async () => {
+            const payloads = eventsToInsert.map(item => item.payload);
+            const insRes = await pushInsert('lead_events', payloads.length === 1 ? payloads[0] : payloads);
+            if (!insRes?.success) {
+              throw new Error(`Failed to save event to lead_events: ${insRes?.error || 'Unknown error'}`);
+            }
+            const insertedArr = Array.isArray(insRes.data) ? insRes.data : (insRes.data ? [insRes.data] : []);
+            eventsToInsert.forEach((item, i) => {
+              const insertedRow = insertedArr[i] || {};
+              savedRowsByIdx[item.idx] = {
+                ...item.ev,
+                ...insertedRow,
+                id: insertedRow?.id || item.ev.id,
+                event_start_date: insertedRow?.event_date || item.ev.event_date || ''
+              };
+            });
+          })());
+        }
+
+        // Parallel updates for existing events
+        for (const item of eventsToUpdate) {
+          evPromises.push((async () => {
+            const updRes = await pushUpdate('lead_events', 'id', item.id, item.payload);
+            if (!updRes?.success) {
+              throw new Error(`Failed to update event in lead_events: ${updRes?.error || 'Unknown error'}`);
+            }
+            savedRowsByIdx[item.idx] = {
+              ...item.ev,
+              ...item.payload,
+              id: item.id,
+              event_start_date: item.payload.event_date || ''
+            };
+          })());
+        }
+
+        if (evPromises.length > 0) {
+          await Promise.all(evPromises);
+        }
+        persistedEvents = savedRowsByIdx.filter(Boolean);
+      })());
+    }
+
+    if (statusHistoryPayload) {
+      stage2Tasks.push((async () => {
+        const resHist = await pushInsert('lead_status_history', statusHistoryPayload);
+        if (!resHist?.success) {
+          throw new Error(`"lead_status_history" insert failed. Error: ${resHist?.error || "Unknown error"}`);
+        }
+        setStatusHistory(prev => [...prev, statusHistoryPayload]);
+      })());
+    }
+
+    if (stage2Tasks.length > 0) {
+      await Promise.all(stage2Tasks);
     }
     
     setLeads((prev) =>
@@ -11138,39 +11210,6 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
           return o;
         })
       );
-    }
-
-    const newStatus = finalUpdates.current_status;
-    if (newStatus && newStatus !== oldStatus) {
-      const linkedOrder = orders.find(o => o.lead_id === leadId);
-      const orderId = linkedOrder?.order_id || null;
-
-      if (newStatus === 'Order Confirmed' && !orderId) {
-        throw new Error(`"order_id" is required for "Order Confirmed" status, but it was not found or is missing.`);
-      }
-      
-      const roleParts = (currentUserName && currentUserName.includes('|')) 
-        ? currentUserName.split('|') 
-        : [currentUserName || 'System', currentRole || 'System'];
-      const changedBy = roleParts[0];
-      const changedByRole = roleParts[1] || currentRole || 'System';
-      
-      const newHist = {
-        lead_id: leadId,
-        order_id: orderId,
-        old_status: oldStatus,
-        new_status: newStatus,
-        changed_by: changedBy,
-        changed_by_role: changedByRole,
-        remarks: finalUpdates.remarks || 'Status updated from CRM',
-        created_at: timestamp
-      };
-
-      const resHist = await pushInsert('lead_status_history', newHist);
-      if (!resHist?.success) {
-        throw new Error(`"lead_status_history" insert failed. Error: ${resHist?.error || "Unknown error"}`);
-      }
-      setStatusHistory(prev => [...prev, newHist]);
     }
 
     
@@ -12006,8 +12045,8 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       {children}
       
       {/* Premium responsive Custom Dialog popup replacing native browser alerts */}
-      {globalModalAlert && (
-        <div className="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-black/80 backdrop-blur-[4px] animate-in fade-in duration-200">
+      {globalModalAlert && typeof document !== 'undefined' && createPortal(
+        <div className="fixed inset-0 z-[99999999] flex items-center justify-center p-4 bg-black/80 backdrop-blur-[4px] animate-in fade-in duration-200">
           <div className="bg-zinc-950 border border-zinc-850 rounded-3xl p-6 w-full max-w-sm w-full shadow-2xl relative overflow-hidden animate-in zoom-in-95 duration-200">
             {/* Top gold calibrator ribbon decorator */}
             <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-amber-500 via-orange-500 to-amber-600 animate-pulse" />
@@ -12062,7 +12101,8 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
               </div>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
     </RoleContext.Provider>
   );

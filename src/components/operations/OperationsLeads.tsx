@@ -5,7 +5,7 @@ import { useRole } from '../RoleContext';
 import { 
   Loader2, X, Users, Briefcase, Camera, Video, Compass, Clock, Clipboard, FileCheck, CheckCircle, Eye, Search, Calendar, MapPin, ExternalLink, ArrowUpDown, Layers, ChevronDown, AlertCircle
 } from 'lucide-react';
-import { Order, CurrentStage, Staff, Equipment, TaskAssignmentDetail } from '../../types';
+import { Order, Lead, CurrentStage, Staff, Equipment, TaskAssignmentDetail } from '../../types';
 import { AddNoteModal } from '../AddNoteModal';
 import { StatusText } from '../ui/StatusText';
 import { SafeProofImage } from '../ui/SafeProofImage';
@@ -15,6 +15,7 @@ import { EquipmentSelectorDropdown, getCachedOrFetchEquipment } from './Equipmen
 import { ListSortFilter, SortOrder, compareRecordsByDate, parseDateTimeToTimestamp, compareAlphanumeric } from '../ui/ListSortFilter';
 import { DateFilterInput } from '../ui/DateFilterInput';
 import { broadcastDropdownOpen } from '../ui/useDropdownCoordinator';
+import { withTimeout } from '../../utils/asyncTimeout';
 
 import { CameraLensStatsCard, CameraLensTheme } from '../CameraLensStatsCard';
 import { 
@@ -37,7 +38,8 @@ import {
   isRoleMatch,
   parseEventDateTimeToTimestamp,
   EventTeamMemberConfig,
-  deserializeLeadEvents
+  deserializeLeadEvents,
+  resolveStorageUrl
 } from '../../utils';
 import { supabaseClient } from '../../supabaseClient';
 import { getCalculatedOrderStage, getStageRank } from '../../utils/orderStageCalculator';
@@ -829,7 +831,6 @@ export const OperationsLeads: React.FC = () => {
     taskDetails?: TaskAssignmentDetail;
     eqReceived?: any; 
     eqHandover?: any;
-    taskDetails?: TaskAssignmentDetail; 
   } | null>(null);
   const [selectedEventImages, setSelectedEventImages] = useState<{ 
     staffName: string; 
@@ -841,6 +842,7 @@ export const OperationsLeads: React.FC = () => {
     assetCollection: any; 
     evStart: any; 
     evEnd: any; 
+    eqHandover?: any;
   } | null>(null);
   const [imagePreviewModal, setImagePreviewModal] = useState<{ url: string, date: string, time: string, staffName: string, stage: string } | null>(null);
   const [viewingLocationsModal, setViewingLocationsModal] = useState<{ orderId: string; customerName?: string; events: any[] } | null>(null);
@@ -861,15 +863,7 @@ export const OperationsLeads: React.FC = () => {
     });
   };
 
-  useEffect(() => {
-    if (viewingLocationsModal || viewingDatesModal || viewingEventCategoriesModal) {
-      const originalOverflow = document.body.style.overflow;
-      document.body.style.overflow = 'hidden';
-      return () => {
-        document.body.style.overflow = originalOverflow;
-      };
-    }
-  }, [viewingLocationsModal, viewingDatesModal, viewingEventCategoriesModal]);
+  // Background scroll lock is managed centrally by modalViewportHandler
   const [activeMenuItems, setActiveMenuItems] = useState<{ label: string; onClick: () => void }[]>([]);
   const [menuCoords, setMenuCoords] = useState<{ left: number, top: number, width: number, maxHeight: number, openUpward: boolean }>({ left: 0, top: 0, width: 220, maxHeight: 280, openUpward: false });
 
@@ -1077,19 +1071,14 @@ export const OperationsLeads: React.FC = () => {
     setFetchedEquipment(data || []);
   };
   const [isSaving, setIsSaving] = useState(false);
+  const isSavingRef = useRef(false);
   const whatsappModalRef = useRef<HTMLDivElement>(null);
   const whatsappScrollRef = useRef<HTMLDivElement>(null);
   const [noteModalOpen, setNoteModalOpen] = useState(false);
   const [noteModalLeadId, setNoteModalLeadId] = useState("");
   const [noteModalOrderId, setNoteModalOrderId] = useState("");
   const [noteModalCustomerName, setNoteModalCustomerName] = useState("");
-  const [eventAllocations, setEventAllocations] = useState<Record<string, {
-    reporting_date: string;
-    reporting_time: string;
-    event_start_time: string;
-    event_end_time: string;
-    staff: { staff_role: string, staff_id: string, staff_name: string }[];
-  }>>({});
+  const [eventAllocations, setEventAllocations] = useState<Record<string, any>>({});
   const [collapsedAssignEvents, setCollapsedAssignEvents] = useState<Record<string, boolean>>({});
   const [collapsedCustomerDetails, setCollapsedCustomerDetails] = useState<boolean>(false);
   const [assignValidationError, setAssignValidationError] = useState<string | null>(null);
@@ -1288,8 +1277,21 @@ export const OperationsLeads: React.FC = () => {
           taskDetails = data;
         }
       }
-      if (!taskDetails && member.assignment_id && staffAssignments) {
-        taskDetails = staffAssignments.find(sa => sa.assignment_id === member.assignment_id);
+      const localSA = (member.assignment_id && staffAssignments)
+        ? staffAssignments.find(sa => sa.assignment_id === member.assignment_id)
+        : undefined;
+      if (taskDetails && localSA) {
+        taskDetails = {
+          ...localSA,
+          ...taskDetails,
+          equipment_received_photo: taskDetails.equipment_received_photo || localSA.equipment_received_photo || null,
+          equipment_handover_photo: taskDetails.equipment_handover_photo || localSA.equipment_handover_photo || null,
+          event_start_photo: taskDetails.event_start_photo || localSA.event_start_photo || null,
+          event_end_photo: taskDetails.event_end_photo || localSA.event_end_photo || null,
+          proofs: taskDetails.proofs || localSA.proofs || null
+        };
+      } else if (!taskDetails && localSA) {
+        taskDetails = localSA;
       }
       setSelectedEquipmentStatus({ 
         staffName: member.staff_name, 
@@ -1388,24 +1390,6 @@ export const OperationsLeads: React.FC = () => {
 
   useEffect(() => {
     if (assigningOrderId || viewingStaffOrderId) {
-      const prevBodyOverflow = document.body.style.overflow;
-      const prevHtmlOverflow = document.documentElement.style.overflow;
-      const prevTouchAction = document.body.style.touchAction;
-
-      document.body.style.overflow = 'hidden';
-      document.documentElement.style.overflow = 'hidden';
-      document.body.style.touchAction = 'none';
-
-      const handleTouchMove = (e: TouchEvent) => {
-        const target = e.target as HTMLElement | null;
-        if (target && target.closest('.overflow-y-auto, .overflow-x-auto')) {
-          return;
-        }
-        if (e.cancelable) {
-          e.preventDefault();
-        }
-      };
-
       const handleKeyDown = (e: KeyboardEvent) => {
         if (e.key === 'Escape') {
           if (assigningOrderId) setAssigningOrderId(null);
@@ -1417,14 +1401,9 @@ export const OperationsLeads: React.FC = () => {
       };
 
       window.addEventListener('keydown', handleKeyDown);
-      document.addEventListener('touchmove', handleTouchMove, { passive: false });
 
       return () => {
-        document.body.style.overflow = prevBodyOverflow;
-        document.documentElement.style.overflow = prevHtmlOverflow;
-        document.body.style.touchAction = prevTouchAction;
         window.removeEventListener('keydown', handleKeyDown);
-        document.removeEventListener('touchmove', handleTouchMove);
       };
     }
   }, [assigningOrderId, viewingStaffOrderId]);
@@ -1603,6 +1582,7 @@ export const OperationsLeads: React.FC = () => {
     staff_status: string;
     google_maps_link?: string;
     assigned_equipment?: string[];
+    effectiveAssignedEq?: string[];
     event_time?: string;
   }
 
@@ -2324,7 +2304,7 @@ export const OperationsLeads: React.FC = () => {
               staff_name: matchedSa.staff_name,
               staff_role: slot.roleName,
               assigned_task: slot.roleName,
-              staff_type: matchedSa.staff_type || st?.staff_type || 'In-House',
+              staff_type: (matchedSa.staff_type || st?.staff_type || 'In-House') as 'In-House' | 'Freelancer',
               mobile: matchedSa.mobile || st?.mobile || '',
               event_name: ev.event_name || ev.event_type || ord.event_type || 'Event',
               event_id: evId,
@@ -2381,7 +2361,7 @@ export const OperationsLeads: React.FC = () => {
             staff_name: name,
             staff_role: roleClean,
             assigned_task: roleClean,
-            staff_type: st?.staff_type || 'In-House',
+            staff_type: (st?.staff_type || 'In-House') as 'In-House' | 'Freelancer',
             mobile: mobileNum,
             event_name: ev.event_name || ev.event_type || ord.event_type || 'Event',
             event_id: evId,
@@ -2430,7 +2410,7 @@ export const OperationsLeads: React.FC = () => {
             staff_name: name,
             staff_role: assignedTask,
             assigned_task: assignedTask,
-            staff_type: sa.staff_type || st?.staff_type || 'In-House',
+            staff_type: (sa.staff_type || st?.staff_type || 'In-House') as 'In-House' | 'Freelancer',
             mobile: sa.mobile || st?.mobile || '',
             event_name: sa.event_name || matchedEv?.event_name || ord.event_type || 'Main Event',
             event_id: sa.event_id || matchedEv?.id || (totalEvents === 1 ? 'ev_0' : ''),
@@ -2814,6 +2794,10 @@ export const OperationsLeads: React.FC = () => {
               event_type: lead.custom_event_name || lead.event_type || 'Event Shoot',
               event_date: lead.event_date || lead.Reporting_date || '',
               event_time: lead.event_start_time || '',
+              event_location: lead.event_location || '',
+              package_name: lead.package_name || '',
+              order_status: (lead.status as any) || 'Order Confirmed',
+              sales_person: lead.sales_person || '',
               current_stage: (lead.status as any) || 'Order Confirmed',
               quotation_amount: lead.quotation_amount || 0,
               advance_received: lead.advance_received || 0,
@@ -2911,8 +2895,9 @@ export const OperationsLeads: React.FC = () => {
 
   const handleAssignSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!assigningOrderId || isSaving) return;
+    if (!assigningOrderId || isSavingRef.current || isSaving) return;
     
+    isSavingRef.current = true;
     setIsSaving(true);
 
     try {
@@ -3170,10 +3155,14 @@ export const OperationsLeads: React.FC = () => {
       let currentAssignmentsInDb = (staffAssignments || []).filter(sa => sa.order_id === assigningOrderId);
       if (supabaseClient) {
         try {
-          const { data: dbData } = await supabaseClient
-            .from('staff_assignments')
-            .select('*')
-            .eq('order_id', assigningOrderId);
+          const { data: dbData } = await withTimeout(
+            supabaseClient
+              .from('staff_assignments')
+              .select('*')
+              .eq('order_id', assigningOrderId),
+            10000,
+            'Fetch staff assignments'
+          );
           if (dbData && Array.isArray(dbData)) {
             currentAssignmentsInDb = dbData;
           }
@@ -3356,6 +3345,7 @@ export const OperationsLeads: React.FC = () => {
         alert("Unable to save assignment. Error: " + (e.message || "Please try again."));
       }
     } finally {
+      isSavingRef.current = false;
       setIsSaving(false);
     }
   };
@@ -3405,7 +3395,8 @@ export const OperationsLeads: React.FC = () => {
   };
 
   const handleConfirmCompletion = async () => {
-    if (isSaving || !closingOrderId) return;
+    if (isSavingRef.current || isSaving || !closingOrderId) return;
+    isSavingRef.current = true;
     setIsSaving(true);
     try {
       await markEventCompleted(closingOrderId, serverPath);
@@ -3415,6 +3406,7 @@ export const OperationsLeads: React.FC = () => {
     } catch (err: any) {
       alert("Failed to mark event completed: " + (err?.message || err));
     } finally {
+      isSavingRef.current = false;
       setIsSaving(false);
     }
   };
@@ -5634,21 +5626,32 @@ export const OperationsLeads: React.FC = () => {
                 <tbody className="divide-y divide-zinc-800/60">
                   {(() => {
                     const matchingSA = staffAssignments?.find(sa => sa.assignment_id === selectedEquipmentStatus.assignmentId);
+                    const mergedSA = selectedEquipmentStatus.taskDetails && matchingSA
+                      ? {
+                          ...matchingSA,
+                          ...selectedEquipmentStatus.taskDetails,
+                          equipment_received_photo: selectedEquipmentStatus.taskDetails.equipment_received_photo || matchingSA.equipment_received_photo || null,
+                          equipment_handover_photo: selectedEquipmentStatus.taskDetails.equipment_handover_photo || matchingSA.equipment_handover_photo || null,
+                          proofs: (selectedEquipmentStatus.taskDetails as any).proofs || matchingSA.proofs || null
+                        }
+                      : (selectedEquipmentStatus.taskDetails || matchingSA);
                     const eqData = getEquipmentVerificationData({
                       assignmentId: selectedEquipmentStatus.assignmentId,
-                      staffAssignment: selectedEquipmentStatus.taskDetails || matchingSA,
+                      staffAssignment: mergedSA,
                       staffAssignments,
                       leadEquipmentHistory,
                       staffName: selectedEquipmentStatus.staffName,
                       orderId: selectedEquipmentStatus.orderId,
                       eventId: selectedEquipmentStatus.eventId
                     });
-                    const recUrl = eqData?.equipmentReceivedPhoto || (eqData as any)?.received?.url || null;
-                    const recDate = eqData?.equipmentReceivedDate || (eqData as any)?.received?.date || '-';
-                    const recTime = eqData?.equipmentReceivedTime || (eqData as any)?.received?.time || '-';
-                    const handUrl = eqData?.equipmentHandoverPhoto || (eqData as any)?.handover?.url || null;
-                    const handDate = eqData?.equipmentHandoverDate || (eqData as any)?.handover?.date || '-';
-                    const handTime = eqData?.equipmentHandoverTime || (eqData as any)?.handover?.time || '-';
+                    const fallbackRecMeta = selectedEquipmentStatus.eqReceived ? getRecordMeta(selectedEquipmentStatus.eqReceived) : null;
+                    const fallbackHandMeta = selectedEquipmentStatus.eqHandover ? getRecordMeta(selectedEquipmentStatus.eqHandover) : null;
+                    const recUrl = resolveStorageUrl(eqData?.equipmentReceivedPhoto || (eqData as any)?.received?.url || fallbackRecMeta?.url || null);
+                    const recDate = eqData?.equipmentReceivedDate || (eqData as any)?.received?.date || fallbackRecMeta?.date || '-';
+                    const recTime = eqData?.equipmentReceivedTime || (eqData as any)?.received?.time || fallbackRecMeta?.time || '-';
+                    const handUrl = resolveStorageUrl(eqData?.equipmentHandoverPhoto || (eqData as any)?.handover?.url || fallbackHandMeta?.url || null);
+                    const handDate = eqData?.equipmentHandoverDate || (eqData as any)?.handover?.date || fallbackHandMeta?.date || '-';
+                    const handTime = eqData?.equipmentHandoverTime || (eqData as any)?.handover?.time || fallbackHandMeta?.time || '-';
 
                     return (
                       <>
@@ -5822,7 +5825,7 @@ export const OperationsLeads: React.FC = () => {
 
         // Helper to extract photo & info from history items
         const parseProof = (item: any) => {
-          let photoUrl = '';
+          let photoUrl = (item as any)?.photo_url || '';
           let rawLink = '';
           let proofType = item?.equipment_status || '';
           if (item?.remarks) {
@@ -5833,27 +5836,45 @@ export const OperationsLeads: React.FC = () => {
               proofType = parsed.proof_type || proofType;
             } catch (e) {}
           }
-          return { photoUrl, rawLink, proofType, status: item?.equipment_status, returnedBy: item?.returned_by, returnedAt: item?.returned_at };
+          return { photoUrl: resolveStorageUrl(photoUrl) || '', rawLink, proofType, status: item?.equipment_status, returnedBy: item?.returned_by, returnedAt: item?.returned_at };
         };
 
-        // Find proofs
-        const assetCollectionRecord = orderHistory.find(h => h.equipment_name === 'Asset Collection Photo Proof' || h.equipment_name === 'Asset Collection');
+        const findBestHistoryRecord = (predicate: (h: any) => boolean) => {
+          const matches = orderHistory.filter(predicate);
+          if (matches.length === 0) return undefined;
+          const sorted = [...matches].sort((a, b) => {
+            const ta = new Date(a.returned_at || a.created_at || 0).getTime();
+            const tb = new Date(b.returned_at || b.created_at || 0).getTime();
+            return tb - ta;
+          });
+          return sorted.find(m => !!parseProof(m).photoUrl) || sorted[0];
+        };
+
+        // Find proofs (prefer newest row with a valid photoUrl)
+        const assetCollectionRecord = findBestHistoryRecord(h => h.equipment_name === 'Asset Collection Photo Proof' || h.equipment_name === 'Asset Collection');
         const assetCollectionProof = parseProof(assetCollectionRecord);
 
-        const eventStartRecord = orderHistory.find(h => h.equipment_name === 'Event Start Photo Proof' || h.equipment_name === 'Event Start');
+        const eventStartRecord = findBestHistoryRecord(h => h.equipment_name === 'Event Start Photo Proof' || h.equipment_name === 'Event Start');
         const eventStartProof = parseProof(eventStartRecord);
 
-        const eventCompletionRecord = orderHistory.find(h => h.equipment_name === 'Event Completion Photo Proof' || h.equipment_name === 'Event Completion' || h.equipment_name === 'Event Complete');
+        const eventCompletionRecord = findBestHistoryRecord(h => h.equipment_name === 'Event Completion Photo Proof' || h.equipment_name === 'Event Completion' || h.equipment_name === 'Event Complete' || h.equipment_name === 'Event End Photo Proof');
         const eventCompletionProof = parseProof(eventCompletionRecord);
 
-        const equipmentHandoverRecord = orderHistory.find(h => h.equipment_name === 'Equipment Handover Photo Proof' || h.equipment_name === 'Asset Return Photo Proof' || h.equipment_status === 'Equipment Handover Completed');
+        const equipmentHandoverRecord = findBestHistoryRecord(h => h.equipment_name === 'Equipment Handover Photo Proof' || h.equipment_name === 'Asset Return Photo Proof' || h.equipment_status === 'Equipment Handover Completed' || (h.proof_type || '').toLowerCase() === 'equipment handover');
         const equipmentHandoverProof = parseProof(equipmentHandoverRecord);
+        if (!equipmentHandoverProof.photoUrl && staffAssignments) {
+          const saHandPhoto = staffAssignments.find(sa => sa.order_id === receivingFootageOrderId && (sa.equipment_handover_photo || (sa as any)?.proofs?.equipment_handover_photo));
+          const fallbackUrl = resolveStorageUrl(saHandPhoto?.equipment_handover_photo || (saHandPhoto as any)?.proofs?.equipment_handover_photo || null);
+          if (fallbackUrl) {
+            equipmentHandoverProof.photoUrl = fallbackUrl;
+          }
+        }
 
         const rawFootageLink = currentOp?.raw_footage_drive_link || footageForm.footage_link || assetCollectionProof.rawLink || eventStartProof.rawLink || eventCompletionProof.rawLink || equipmentHandoverProof.rawLink;
 
         // Construct assigned crew list
         const staffDetails = currentOrder ? getAssignedStaffDetailsForOrder(currentOrder) : [];
-        let assignedCrewList: Array<{ staff_name: string; staff_role: string; raw_footage_link?: string; event_name?: string }> = [];
+        let assignedCrewList: Array<{ assignment_id?: string; staff_name: string; staff_role: string; raw_footage_link?: string; event_name?: string }> = [];
 
         if (staffDetails.length > 0) {
           assignedCrewList = staffDetails.map(member => {
@@ -6091,13 +6112,14 @@ export const OperationsLeads: React.FC = () => {
               ) : (
                 <form onSubmit={async (e) => {
                   e.preventDefault();
-                  if (isSaving) return;
+                  if (isSavingRef.current || isSaving) return;
 
                   if (!consolidatedDriveLink || !consolidatedDriveLink.trim()) {
                     alert("Please provide the Consolidated Drive Link before verifying.");
                     return;
                   }
 
+                  isSavingRef.current = true;
                   try {
                     setIsSaving(true);
                     const timestamp = new Date().toISOString();
@@ -6122,6 +6144,7 @@ export const OperationsLeads: React.FC = () => {
                     console.error("Failed to verify raw footage:", err);
                     alert("Failed to verify raw footage: " + (err.message || "Please try again."));
                   } finally {
+                    isSavingRef.current = false;
                     setIsSaving(false);
                   }
                 }} className="space-y-4 pt-3 border-t border-zinc-800">
@@ -6709,8 +6732,14 @@ export const OperationsLeads: React.FC = () => {
 
                                 let equipmentStatusText = hasEqAssigned ? 'Assigned' : 'No Equipment Assigned';
                                 if (hasEqAssigned) {
-                                  const receivedPhotoUrl = saRecord?.equipment_received_photo;
-                                  const handoverPhotoUrl = saRecord?.equipment_handover_photo;
+                                  let saProofsParsed: any = {};
+                                  if (saRecord?.proofs) {
+                                    try {
+                                      saProofsParsed = typeof saRecord.proofs === 'string' ? JSON.parse(saRecord.proofs) : saRecord.proofs;
+                                    } catch (_) {}
+                                  }
+                                  const receivedPhotoUrl = resolveStorageUrl(saRecord?.equipment_received_photo || saProofsParsed?.equipment_received_photo || null);
+                                  const handoverPhotoUrl = resolveStorageUrl(saRecord?.equipment_handover_photo || saProofsParsed?.equipment_handover_photo || null);
 
                                   const hasHandoverPhoto = (eqHandover && getRecordMeta(eqHandover).url) || handoverPhotoUrl;
                                   const isHandoverDone = (eqHandover && (
@@ -7138,17 +7167,21 @@ export const OperationsLeads: React.FC = () => {
             <div className="flex-1 bg-zinc-950 overflow-hidden relative min-h-[300px] flex items-center justify-center">
               {imagePreviewModal.url ? (
                 <img 
-                  src={imagePreviewModal.url} 
+                  key={imagePreviewModal.url}
+                  src={resolveStorageUrl(imagePreviewModal.url) || imagePreviewModal.url} 
                   alt={imagePreviewModal.stage} 
                   className="max-w-full max-h-full object-contain"
                   onError={(e) => {
                     const target = e.target as HTMLImageElement;
                     target.style.display = 'none';
                     target.parentElement?.classList.add('flex', 'items-center', 'justify-center');
-                    const errDiv = document.createElement('div');
-                    errDiv.className = 'text-center p-8';
-                    errDiv.innerHTML = '<span class="text-3xl mb-2 block">⚠️</span><p class="text-zinc-400 font-mono text-sm">Image not found. Please verify the uploaded image URL.</p>';
-                    target.parentElement?.appendChild(errDiv);
+                    if (!target.parentElement?.querySelector('[data-img-error-fallback]')) {
+                      const errDiv = document.createElement('div');
+                      errDiv.setAttribute('data-img-error-fallback', 'true');
+                      errDiv.className = 'text-center p-8';
+                      errDiv.innerHTML = '<span class="text-3xl mb-2 block">⚠️</span><p class="text-zinc-400 font-mono text-sm">Image not found. Please verify the uploaded image URL.</p>';
+                      target.parentElement?.appendChild(errDiv);
+                    }
                   }}
                 />
               ) : (

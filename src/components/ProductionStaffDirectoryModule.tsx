@@ -9,7 +9,9 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import jsPDF from 'jspdf';
+import * as XLSX from 'xlsx';
 import { formatDateDDMMYY, checkGlobalStaffUniqueness, formatStaffErrorMessage, verifyStaffDatabaseUniqueness, scrollToFirstError } from '../utils';
+import { withTimeout } from '../utils/asyncTimeout';
 
 export const ProductionStaffDirectoryModule: React.FC = () => {
   const { 
@@ -59,6 +61,7 @@ export const ProductionStaffDirectoryModule: React.FC = () => {
   const [staffTypeError, setStaffTypeError] = useState(false);
   const [formError, setFormError] = useState('');
   const [isSaving, setIsSaving] = useState(false);
+  const isSavingRef = useRef(false);
   const [toastMessage, setToastMessage] = useState<{type: 'success' | 'error', text: string} | null>(null);
 
   // Automatically bring error messages into view when validation fails
@@ -140,6 +143,7 @@ export const ProductionStaffDirectoryModule: React.FC = () => {
   // Handle submit addition or edit
   const handleFormSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSavingRef.current || isSaving) return;
     
     // Strict Validation
     if (!formName.trim()) { setFormError('Full Name is required.'); return; }
@@ -172,40 +176,44 @@ export const ProductionStaffDirectoryModule: React.FC = () => {
       Skill: [formSpeciality]
     };
 
-    // Duplicate Check Validation only when adding new staff (mobile & email are permanently locked when editing)
-    if (!editingStaff) {
-      const finalEmail = formEmail.trim() || `${formMobile.trim()}@photocrew.com`;
-      const uniquenessCheck = await verifyStaffDatabaseUniqueness(
-        supabaseClient,
-        formMobile.trim(),
-        finalEmail,
-        null,
-        null,
-        null,
-        null
-      );
-
-      if (!uniquenessCheck.isUnique) {
-        let errMsg = uniquenessCheck.error;
-        if (uniquenessCheck.isMobileDuplicate && uniquenessCheck.isEmailDuplicate) {
-          errMsg = "This mobile number is already registered. This email address is already registered.";
-        } else if (uniquenessCheck.isMobileDuplicate) {
-          errMsg = "This mobile number is already registered.";
-        } else if (uniquenessCheck.isEmailDuplicate) {
-          errMsg = "This email address is already registered.";
-        } else {
-          errMsg = errMsg || "Registration validation failed.";
-        }
-        setFormError(errMsg);
-        showToast('error', errMsg);
-        return;
-      }
-    }
-
     setFormError('');
-
+    isSavingRef.current = true;
     setIsSaving(true);
     try {
+      // Duplicate Check Validation only when adding new staff (mobile & email are permanently locked when editing)
+      if (!editingStaff) {
+        const finalEmail = formEmail.trim() || `${formMobile.trim()}@photocrew.com`;
+        const uniquenessCheck = await withTimeout(
+          verifyStaffDatabaseUniqueness(
+            supabaseClient,
+            formMobile.trim(),
+            finalEmail,
+            null,
+            null,
+            null,
+            null
+          ),
+          12000,
+          'Staff uniqueness check'
+        );
+
+        if (!uniquenessCheck.isUnique) {
+          let errMsg = uniquenessCheck.error;
+          if (uniquenessCheck.isMobileDuplicate && uniquenessCheck.isEmailDuplicate) {
+            errMsg = "This mobile number is already registered. This email address is already registered.";
+          } else if (uniquenessCheck.isMobileDuplicate) {
+            errMsg = "This mobile number is already registered.";
+          } else if (uniquenessCheck.isEmailDuplicate) {
+            errMsg = "This email address is already registered.";
+          } else {
+            errMsg = errMsg || "Registration validation failed.";
+          }
+          setFormError(errMsg);
+          showToast('error', errMsg);
+          return;
+        }
+      }
+
       if (editingStaff) {
         // Edit Mode
         const hasNewPwd = typeof formPassword === 'string' && formPassword.trim() !== '';
@@ -213,7 +221,6 @@ export const ProductionStaffDirectoryModule: React.FC = () => {
         if (hasNewPwd && newPasswordValue.length < 6) {
           setFormError("Password must be at least 6 characters.");
           showToast('error', "Password must be at least 6 characters.");
-          setIsSaving(false);
           return;
         }
 
@@ -273,6 +280,7 @@ export const ProductionStaffDirectoryModule: React.FC = () => {
       setFormError(errMsg);
       showToast('error', errMsg);
     } finally {
+      isSavingRef.current = false;
       setIsSaving(false);
     }
   };

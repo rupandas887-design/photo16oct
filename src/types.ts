@@ -2,7 +2,7 @@
  * Photo Crew ERP Type Declarations
  */
 
-export type UserRole = 'Business Owner' | 'Sales Team' | 'Operations Team' | 'Production Team' | 'Operation Staff' | 'Production Staff';
+export type UserRole = 'Business Owner' | 'Sales Team' | 'Operations Team' | 'Production Team' | 'Operation Staff' | 'Production Staff' | 'Super Admin' | 'Operations Staff' | (string & {});
 
 
 export const ACTIVE_STAGE_GROUPS = [
@@ -98,12 +98,14 @@ export const DEPARTMENT_STAGES: Record<Department, CurrentStage[]> = {
   Dispatch: ['Delivered', 'Payment Pending', 'Business Owner Review', 'Order Closed', 'Closed']
 };
 
-export const ROLE_DEPARTMENT_MAP: Record<UserRole, Department[]> = {
+export const ROLE_DEPARTMENT_MAP: Record<string, Department[]> = {
   'Business Owner': ['Sales', 'Operations', 'Production', 'Editor', 'Dispatch'],
+  'Super Admin': ['Sales', 'Operations', 'Production', 'Editor', 'Dispatch'],
   'Sales Team': ['Sales'],
   'Operations Team': ['Operations'],
   'Production Team': ['Production', 'Editor', 'Dispatch'],
   'Operation Staff': ['Operations'],
+  'Operations Staff': ['Operations'],
   'Production Staff': ['Production', 'Editor']
 };
 
@@ -160,11 +162,13 @@ export type CurrentStage =
   | 'Completed'
   | 'Business Owner Review'
   | 'Order Closed'
-  | 'Closed';
+  | 'Order Close'
+  | 'Closed'
+  | (string & {});
 
-export type EditingStatus = 'Footage Handover Verified' | 'Raw Footage Received' | 'Assigned Editor' | 'Editor Assigned' | 'Editing Started' | 'Editing In Progress' | 'Internal QC Review' | 'Customer Review' | 'Client Review Sent' | 'Revision Required' | 'Revision In Progress' | 'Editing Completed' | 'Editing Complete' | 'Client Acceptance' | 'Client Accepted' | 'Final Approval' | 'Project Delivered' | 'Client Review' | 'Project Completed' | 'Completed' | 'Business Owner Review' | 'Order Closed' | 'Closed';
+export type EditingStatus = 'Footage Handover Verified' | 'Raw Footage Received' | 'Assigned Editor' | 'Editor Assigned' | 'Editing Started' | 'Editing In Progress' | 'Internal QC Review' | 'Customer Review' | 'Client Review Sent' | 'Revision Required' | 'Revision In Progress' | 'Editing Completed' | 'Editing Complete' | 'Client Acceptance' | 'Client Accepted' | 'Final Approval' | 'Project Delivered' | 'Client Review' | 'Project Completed' | 'Completed' | 'Business Owner Review' | 'Order Closed' | 'Order Close' | 'Closed' | 'Delivered' | 'Approved' | 'Verified Footage' | (string & {});
 
-export type PaymentStatus = 'Pending' | 'Partially Paid' | 'Fully Paid' | 'Waiting for Approval';
+export type PaymentStatus = 'Pending' | 'Partially Paid' | 'Fully Paid' | 'Waiting for Approval' | (string & {});
 
 export interface User {
   id: string;
@@ -179,28 +183,45 @@ export interface User {
   password?: string;
   username?: string;
   employee_id?: string;
+  [key: string]: any;
 }
 
 export interface LeadEvent {
   id: string;
+  event_id?: string;
+  lead_id?: string;
   event_type?: string;
   event_name: string;
+  custom_event_name?: string;
   event_date: string;
   event_start_date: string;
   event_end_date: string;
   Event_End_Date?: string;
   event_location: string;
   event_shoot_type: string;
-  guest_pax: number;
-  staff_pax: number;
+  event_event_shoot_type?: string;
+  shoot_type?: string;
+  guest_pax: number | string;
+  staff_pax: number | string;
   event_start_time?: string;
   event_time?: string;
   event_end_time?: string;
   google_maps_link?: string;
   assigned_staff_names?: string;
   assigned_staff_mobiles?: string;
+  assigned_equipment?: string | string[];
   reporting_date?: string;
+  Reporting_date?: string;
   reporting_time?: string;
+  proof_type?: string;
+  team_members?: any;
+  Team_Members?: any;
+  deliverables?: any;
+  notes?: string;
+  remarks?: string;
+  created_at?: string;
+  updated_at?: string;
+  [key: string]: any;
 }
 
 export interface Lead {
@@ -246,7 +267,7 @@ export interface Lead {
   delivery_target_date?: string;
   current_status?: string;
   current_stage?: 'Sales' | 'Operations' | 'Production' | 'Completed'
-  | 'Project Completed';
+  | 'Project Completed' | CurrentStage | string;
   whatsapp_number?: string;
   address?: string;
   city?: string;
@@ -292,6 +313,16 @@ export interface Lead {
   payment_mode?: string;
   transaction_id?: string;
   contract_notes?: string;
+  package_name?: string;
+  notes?: string;
+  phone?: string;
+  event_start_time?: string;
+  event_end_time?: string;
+  event_shoot_type?: string;
+  Team_members?: string;
+  Next_Follow_up_Date?: string;
+  next_follow_up_time?: string;
+  [key: string]: any;
 }
 
 export interface LeadPackage {
@@ -336,7 +367,7 @@ export interface Order {
   advance_received: number;
   balance_amount: number;
   order_status: 'Confirmed' | 'Completed'
-  | 'Project Completed' | 'Delivered' | 'Paid' | 'Closed';
+  | 'Project Completed' | 'Delivered' | 'Paid' | 'Closed' | string;
   current_stage: CurrentStage;
   sales_person: string;
   sales_staff_id?: string;
@@ -370,6 +401,24 @@ export interface Order {
   lost_notes?: string;
   lead_score?: number;
   booking_status?: string;
+  events?: LeadEvent[];
+  Event_End_Date?: string;
+  event_end_date?: string;
+  event_start_time?: string;
+  event_end_time?: string;
+  remarks?: string;
+  notes?: string;
+  raw_footage_link?: string;
+  consolidated_drive_link?: string;
+  client_communication_proof?: string;
+  customer_communication_proof?: string;
+  proof_url?: string;
+  Final_Package_Amount?: number;
+  Final_Quotation_Amount?: number;
+  Advance_Collected?: number;
+  Transaction_ID?: string;
+  Payment_Mode?: string;
+  [key: string]: any;
 }
 
 export interface Customer {
@@ -408,6 +457,10 @@ export interface Operation {
   Consolidated_Drive_Link?: string;
   consolidated_drive_link?: string;
   event_id?: string;
+  event_date?: string;
+  equipment_allocated?: string | string[];
+  equipment_status?: string;
+  [key: string]: any;
 }
 
 export interface RawFootage {
@@ -416,11 +469,16 @@ export interface RawFootage {
   event_completed_date: string;
   raw_received: boolean;
   server_path?: string;
+  drive_link?: string;
   uploaded_by?: string;
   uploaded_date?: string;
-  status: 'Pending' | 'Received';
+  status: 'Pending' | 'Received' | string;
   storage_type?: string;
   upload_notes?: string;
+  assignment_id?: string;
+  event_id?: string;
+  event_name?: string;
+  [key: string]: any;
 }
 
 export interface Production {
@@ -474,11 +532,36 @@ export interface Production {
   final_image_uploaded_at?: string;
   final_image_event_id?: string;
   final_image_event_name?: string;
+  final_image_customer_name?: string;
+  order_id?: string;
+  lead_id?: string;
+  customer_name?: string;
+  created_at?: string;
+  updated_at?: string;
+  edited_drive_link?: string;
+  Edited_Drive_Link?: string;
+  final_consolidated_drive_link?: string;
+  final_edited_footage_link?: string;
+  upload_link_path?: string;
+  folder_name?: string;
+  proof_url?: string;
+  proof_image?: string;
+  uploaded_proof?: string;
+  confirmation_proof?: string;
+  customer_communication_proof?: string;
+  client_communication_consent_proof?: string;
+  customer_review_image?: string;
+  edited_folder_uploaded_to_server?: boolean;
+  assigned_team?: string;
+  status?: string;
+  [key: string]: any;
 }
 
 export interface Payment {
   payment_id: string;
   order_id: string;
+  lead_id?: string;
+  tracking_id?: string;
   quotation_amount: number;
   advance_received: number;
   balance_due: number;
@@ -491,6 +574,9 @@ export interface Payment {
   transaction_id?: string;
   Payment_type?: string;
   payment_type?: string;
+  created_at?: string;
+  updated_at?: string;
+  [key: string]: any;
 }
 
 export interface CalendarMemo {
@@ -512,8 +598,13 @@ export interface ActivityLog {
   timestamp: string;
   previous_stage?: string;
   new_stage?: string;
+  previous_state?: string;
+  new_state?: string;
+  details?: string;
+  metadata_reference?: any;
   date?: string;
   time?: string;
+  [key: string]: any;
 }
 
 export interface Staff {
@@ -524,8 +615,8 @@ export interface Staff {
   email: string;
   role: string;
   department: string;
-  status: 'Active' | 'Inactive';
-  staff_type?: 'In-House' | 'Freelancer';
+  status: 'Active' | 'Inactive' | string;
+  staff_type?: 'In-House' | 'Freelancer' | string;
   joining_date: string;
   profile_photo?: string;
   notes?: string;
@@ -533,13 +624,18 @@ export interface Staff {
   experience?: string;
   employee_id?: string;
   city?: string;
-  Skill?: string[];
+  Skill?: string[] | string;
   created_by?: string;
   updated_by?: string;
   created_at?: string;
   updated_at?: string;
   auth_user_id?: string;
   password?: string;
+  Password?: string;
+  current_password?: string;
+  Staff_Type?: string;
+  id?: string;
+  [key: string]: any;
 }
 
 export interface ProductionSpeciality {
@@ -557,13 +653,19 @@ export interface EditorAssignment {
   speciality: string;
   assigned_date: string;
   target_finish_date: string;
-  status: 'Assigned' | 'Editing Started' | 'Customer Review' | 'Client Review' | 'Editing Complete' | 'Editing Completed' | 'In Progress' | 'Review Pending' | 'Revision' | 'Completed' | 'Project Completed';
+  status: 'Assigned' | 'Editing Started' | 'Customer Review' | 'Client Review' | 'Editing Complete' | 'Editing Completed' | 'In Progress' | 'Review Pending' | 'Revision' | 'Completed' | 'Project Completed' | string;
   created_at?: string;
+  updated_at?: string;
+  completed_at?: string;
+  editing_start_date?: string;
   Edited_Drive_Link?: string;
   edited_drive_link?: string;
   order_id?: string;
   event_id?: string;
   deliverable_id?: string;
+  deliverable?: string;
+  qty?: number | string;
+  quantity?: number | string;
   customer_communication_proof?: string;
   client_communication_proof?: string;
   confirmation_proof?: string;
@@ -588,12 +690,14 @@ export interface EditorAssignment {
   upload_link?: string;
   folder_name?: string;
   upload_link_path?: string;
+  [key: string]: any;
 }
 
 export interface ClientAcceptanceVerification {
   id?: string;
   order_id: string;
   event_id: string;
+  event_date?: string;
   task_id?: string;
   assignment_id?: string;
   client_communication_consent_proof?: string;
@@ -615,6 +719,7 @@ export interface ClientAcceptanceVerification {
   final_image_production_id?: string;
   created_at?: string;
   updated_at?: string;
+  [key: string]: any;
 }
 
 export interface TaskAssignmentDetail {
@@ -668,6 +773,10 @@ export interface StaffAssignment {
   proofs?: any;
   notes?: string;
   remarks?: string;
+  created_at?: string;
+  task_id?: string;
+  slot_number?: number;
+  [key: string]: any;
 }
 
 export interface StaffTaskSubmission {
@@ -767,6 +876,9 @@ export interface Equipment {
   updated_by?: string;
   created_at?: string;
   updated_at?: string;
+  Equipment_Category?: string;
+  Equipment_Status?: string;
+  [key: string]: any;
 }
 
 export interface Package {
@@ -784,6 +896,7 @@ export interface Package {
   package_includes?: string;
   created_at?: string;
   updated_at?: string;
+  [key: string]: any;
 }
 
 export interface EquipmentHandover {
@@ -795,6 +908,7 @@ export interface EquipmentHandover {
   returned_by: string;
   notes: string;
   created_at?: string;
+  [key: string]: any;
 }
 
 export interface LeadEquipmentHistory {
@@ -802,12 +916,16 @@ export interface LeadEquipmentHistory {
   lead_id: string;
   order_id?: string;
   assignment_id?: string;
+  equipment_id?: string;
   equipment_name: string;
   equipment_serial?: string;
   equipment_status: string;
   assigned_to_name?: string;
   assigned_to_id?: string;
+  staff_name?: string;
   assigned_at?: string;
+  checkout_date?: string;
+  event_date?: string;
   returned_by?: string;
   returned_at?: string;
   condition_on_return?: string;
@@ -819,6 +937,7 @@ export interface LeadEquipmentHistory {
   remarks?: string;
   created_at?: string;
   updated_at?: string;
+  [key: string]: any;
 }
 
 export interface UnlockOverride {

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useRole } from '../RoleContext';
 import { 
   Camera, Package, PlusCircle, Wrench, Edit3, Calendar, 
@@ -7,8 +7,18 @@ import {
 } from 'lucide-react';
 import { Equipment } from '../../types';
 import { supabaseClient } from '../../supabaseClient';
-
-import { formatTime12Hour, formatDateDDMMYY, getStoredEquipmentCategories, saveEquipmentCategoryToStorage, updateStoredEquipmentCategory, getEquipmentCategoryRenames, scrollToFirstError } from "../../utils";
+import * as XLSX from 'xlsx';
+import { jsPDF } from 'jspdf';
+import 'jspdf-autotable';
+import {
+  formatDateDDMMYY,
+  formatTime12Hour,
+  getEquipmentCategoryRenames,
+  getStoredEquipmentCategories,
+  saveEquipmentCategoryToStorage,
+  updateStoredEquipmentCategory,
+  scrollToFirstError
+} from '../../utils';
 
 const toCalendarDateString = (dateVal?: string | null | Date): string | null => {
   if (!dateVal && (dateVal as any) !== 0) return null;
@@ -213,6 +223,7 @@ export const EquipmentManagement: React.FC = () => {
   // Pagination states
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
+  const [showDownloadDropdown, setShowDownloadDropdown] = useState(false);
 
   // Custom Toast notifications state to avoid browser alerts
   const [toast, setToast] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
@@ -302,6 +313,7 @@ export const EquipmentManagement: React.FC = () => {
   // Form states
   const [showGearForm, setShowGearForm] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const isSavingRef = useRef(false);
   const [formErrors, setFormErrors] = useState<string[]>([]);
   const [form, setForm] = useState({
     equipment_name: '',
@@ -317,16 +329,7 @@ export const EquipmentManagement: React.FC = () => {
     }
   }, [formErrors]);
 
-  useEffect(() => {
-    if (showGearForm || selectedEq || busyEquipment || showAddCategoryModal || showEditCategoryModal) {
-      document.body.style.overflow = 'hidden';
-    } else {
-      document.body.style.overflow = '';
-    }
-    return () => {
-      document.body.style.overflow = '';
-    };
-  }, [showGearForm, selectedEq, busyEquipment, showAddCategoryModal, showEditCategoryModal]);
+  // Background scroll lock is managed centrally by modalViewportHandler
 
   // Handle selecting an item for editing
   const handleSelectEdit = (eq: Equipment, e?: React.MouseEvent) => {
@@ -366,7 +369,7 @@ export const EquipmentManagement: React.FC = () => {
   // Form submission
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (isSaving) return;
+    if (isSavingRef.current || isSaving) return;
     if (!canEdit) {
       showToast('error', 'Unauthorized! Operations Team or Business Owner privileges required.');
       return;
@@ -402,6 +405,7 @@ export const EquipmentManagement: React.FC = () => {
       return;
     }
 
+    isSavingRef.current = true;
     setIsSaving(true);
     try {
       if (editingId) {
@@ -433,6 +437,7 @@ export const EquipmentManagement: React.FC = () => {
     } catch (err: any) {
       showToast('error', err.message || 'An error occurred while saving equipment.');
     } finally {
+      isSavingRef.current = false;
       setIsSaving(false);
     }
   };
@@ -1497,6 +1502,144 @@ export const EquipmentManagement: React.FC = () => {
     showToast('success', `Equipment report downloaded successfully (${sortedForReport.length} items).`);
   };
 
+  const handleDownloadExcel = () => {
+    const itemsToReport = filteredAndSortedEquipment;
+    if (!itemsToReport || itemsToReport.length === 0) {
+      showToast('error', 'No equipment records available for the selected filter.');
+      return;
+    }
+
+    const sortedForReport = [...itemsToReport].sort((a, b) => {
+      const catA = (a.categoryName || 'Other').toLowerCase();
+      const catB = (b.categoryName || 'Other').toLowerCase();
+      if (catA !== catB) return catA.localeCompare(catB);
+      return (a.equipment_name || '').localeCompare(b.equipment_name || '');
+    });
+
+    const rows = sortedForReport.map((item, idx) => {
+      const assignedQty = item.quantity - (item.available_quantity ?? item.quantity);
+      const activeTasksSummary = item.activeTasks && item.activeTasks.length > 0
+        ? item.activeTasks.map((t: any) => `${t.eventName} (${t.assignedStaff || 'Unassigned'}) [${t.orderId}]`).join('; ')
+        : 'None';
+
+      return {
+        'S.No': idx + 1,
+        'Equipment Name': item.equipment_name || '—',
+        'Equipment Category': item.categoryName || 'Other',
+        'Equipment ID': item.equipment_id || '—',
+        'Quantity': item.quantity ?? 1,
+        'Available Quantity': item.available_quantity ?? (item.dynamicStatus === 'Available' ? item.quantity : 0),
+        'Assigned Quantity': assignedQty > 0 ? assignedQty : (item.dynamicStatus === 'Busy' ? item.quantity : 0),
+        'Current Status': item.dynamicStatus || item.status || 'Available',
+        'Brand': item.brand || '—',
+        'Model': item.model || '—',
+        'Serial Number': item.serial_number || '—',
+        'Condition': item.parsedMeta?.condition || 'Excellent',
+        'Storage Location': item.storage_location || 'Main Studio',
+        'Current Assignment / Event Shoot': activeTasksSummary,
+        'Notes / Remarks': item.parsedMeta?.notes || item.notes || '—'
+      };
+    });
+
+    const worksheet = XLSX.utils.json_to_sheet(rows);
+    worksheet['!cols'] = [
+      { wch: 6 }, { wch: 25 }, { wch: 18 }, { wch: 15 }, { wch: 10 },
+      { wch: 18 }, { wch: 18 }, { wch: 15 }, { wch: 15 }, { wch: 15 },
+      { wch: 18 }, { wch: 12 }, { wch: 18 }, { wch: 30 }, { wch: 25 }
+    ];
+
+    const workbook = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(workbook, worksheet, 'Equipment Report');
+
+    const dateStr = selectedDate || new Date().toISOString().split('T')[0];
+    const filterSuffix = filters.type !== 'All' ? `_${filters.type.replace(/\s+/g, '_')}` : '';
+    XLSX.writeFile(workbook, `Equipment_Report_${dateStr}${filterSuffix}.xlsx`);
+
+    showToast('success', `Equipment Excel report downloaded successfully (${sortedForReport.length} items).`);
+  };
+
+  const handleDownloadPDF = () => {
+    const itemsToReport = filteredAndSortedEquipment;
+    if (!itemsToReport || itemsToReport.length === 0) {
+      showToast('error', 'No equipment records available for the selected filter.');
+      return;
+    }
+
+    const sortedForReport = [...itemsToReport].sort((a, b) => {
+      const catA = (a.categoryName || 'Other').toLowerCase();
+      const catB = (b.categoryName || 'Other').toLowerCase();
+      if (catA !== catB) return catA.localeCompare(catB);
+      return (a.equipment_name || '').localeCompare(b.equipment_name || '');
+    });
+
+    const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
+
+    doc.setFontSize(16);
+    doc.setTextColor(20, 20, 20);
+    doc.text('Studio Equipment Inventory & Status Report', 14, 15);
+
+    doc.setFontSize(10);
+    doc.setTextColor(100, 100, 100);
+    const dateStr = selectedDate || new Date().toISOString().split('T')[0];
+    doc.text(`Generated on: ${dateStr} | Total Items: ${sortedForReport.length}`, 14, 22);
+
+    const tableHeaders = [
+      'S.No', 'Equipment Name', 'Category', 'ID', 'Qty', 'Avail',
+      'Status', 'Brand', 'Serial No', 'Condition', 'Location', 'Assignment'
+    ];
+
+    const tableData = sortedForReport.map((item, idx) => {
+      const assignedQty = item.quantity - (item.available_quantity ?? item.quantity);
+      const activeTasksSummary = item.activeTasks && item.activeTasks.length > 0
+        ? item.activeTasks.map((t: any) => `${t.eventName} (${t.assignedStaff || 'Unassigned'})`).join(', ')
+        : 'None';
+
+      return [
+        String(idx + 1),
+        item.equipment_name || '—',
+        item.categoryName || 'Other',
+        item.equipment_id || '—',
+        String(item.quantity ?? 1),
+        String(item.available_quantity ?? (item.dynamicStatus === 'Available' ? item.quantity : 0)),
+        item.dynamicStatus || item.status || 'Available',
+        item.brand || '—',
+        item.serial_number || '—',
+        item.parsedMeta?.condition || 'Excellent',
+        item.storage_location || 'Main Studio',
+        activeTasksSummary
+      ];
+    });
+
+    (doc as any).autoTable({
+      head: [tableHeaders],
+      body: tableData,
+      startY: 26,
+      theme: 'grid',
+      styles: { fontSize: 8, cellPadding: 2, textColor: 30 },
+      headStyles: { fillColor: [40, 40, 40], textColor: [255, 255, 255], fontStyle: 'bold' },
+      alternateRowStyles: { fillColor: [245, 245, 245] },
+      columnStyles: {
+        0: { cellWidth: 10 },
+        1: { cellWidth: 38 },
+        2: { cellWidth: 22 },
+        3: { cellWidth: 22 },
+        4: { cellWidth: 12 },
+        5: { cellWidth: 14 },
+        6: { cellWidth: 20 },
+        7: { cellWidth: 20 },
+        8: { cellWidth: 25 },
+        9: { cellWidth: 18 },
+        10: { cellWidth: 22 },
+        11: { cellWidth: 45 }
+      }
+    });
+
+    const filterSuffix = filters.type !== 'All' ? `_${filters.type.replace(/\s+/g, '_')}` : '';
+    doc.save(`Equipment_Report_${dateStr}${filterSuffix}.pdf`);
+
+    showToast('success', `Equipment PDF report downloaded successfully (${sortedForReport.length} items).`);
+  };
+
   return (
     <div className="space-y-6 font-sans relative">
       
@@ -1603,16 +1746,55 @@ export const EquipmentManagement: React.FC = () => {
               <PlusCircle className="w-3.5 h-3.5 text-amber-400" />
               <span>Add Equipment Category</span>
             </button>
-            <button
-              type="button"
-              id="btn_download_equipment_report"
-              onClick={handleDownloadEquipmentReport}
-              className="px-3.5 py-2.5 rounded-xl border border-emerald-500/30 text-[10px] sm:text-xs font-bold font-mono flex items-center justify-center gap-1.5 transition-all cursor-pointer bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 hover:text-emerald-300 shrink-0 w-full sm:w-auto shadow-sm"
-              title="Download category-wise equipment report CSV"
-            >
-              <Download className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Download Report</span>
-            </button>
+            <div className="relative">
+              <button
+                type="button"
+                id="btn_download_equipment_report"
+                onClick={() => setShowDownloadDropdown(!showDownloadDropdown)}
+                className="px-3.5 py-2.5 rounded-xl border border-emerald-500/30 text-[10px] sm:text-xs font-bold font-mono flex items-center justify-center gap-1.5 transition-all cursor-pointer bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 hover:text-emerald-300 shrink-0 w-full sm:w-auto shadow-sm"
+                title="Download equipment report"
+              >
+                <Download className="w-3.5 h-3.5 text-emerald-400" />
+                <span>Download Report</span>
+              </button>
+              {showDownloadDropdown && (
+                <div className="absolute right-0 mt-2 w-48 bg-zinc-900 border border-zinc-750 rounded-xl shadow-2xl z-50 overflow-hidden py-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowDownloadDropdown(false);
+                      handleDownloadEquipmentReport();
+                    }}
+                    className="w-full px-4 py-2 text-left text-xs text-zinc-200 hover:bg-emerald-500/10 hover:text-emerald-400 flex items-center gap-2 font-mono transition-all cursor-pointer"
+                  >
+                    <span className="w-2 h-2 rounded-full bg-emerald-400"></span>
+                    <span>Download CSV (.csv)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowDownloadDropdown(false);
+                      handleDownloadExcel();
+                    }}
+                    className="w-full px-4 py-2 text-left text-xs text-zinc-200 hover:bg-emerald-500/10 hover:text-emerald-400 flex items-center gap-2 font-mono transition-all cursor-pointer"
+                  >
+                    <span className="w-2 h-2 rounded-full bg-blue-400"></span>
+                    <span>Download Excel (.xlsx)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowDownloadDropdown(false);
+                      handleDownloadPDF();
+                    }}
+                    className="w-full px-4 py-2 text-left text-xs text-zinc-200 hover:bg-emerald-500/10 hover:text-emerald-400 flex items-center gap-2 font-mono transition-all cursor-pointer"
+                  >
+                    <span className="w-2 h-2 rounded-full bg-rose-400"></span>
+                    <span>Download PDF (.pdf)</span>
+                  </button>
+                </div>
+              )}
+            </div>
             <button
               type="button"
               onClick={() => { setEditingId(null); setShowGearForm(true); }}

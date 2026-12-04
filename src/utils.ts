@@ -1,6 +1,7 @@
 import { Lead, Order, Payment, Customer } from './types';
 import { supabaseClient } from './supabaseClient';
 import heic2any from 'heic2any';
+import { fetchWithTimeout, withTimeout } from './utils/asyncTimeout';
 
 /**
  * Resolves a raw image value (which could be a full URL, base64 data URI, or a Supabase Storage relative path)
@@ -124,11 +125,15 @@ export async function processAndCompressImage(
   if (isHeic && typeof window !== 'undefined') {
     try {
       console.log('[Proof Image Processing] Converting HEIC image to JPEG via heic2any...');
-      const converted = await heic2any({
-        blob: activeBlob,
-        toType: 'image/jpeg',
-        quality: 0.90
-      });
+      const converted = await withTimeout(
+        heic2any({
+          blob: activeBlob,
+          toType: 'image/jpeg',
+          quality: 0.90
+        }),
+        15000,
+        'HEIC image conversion'
+      );
       activeBlob = Array.isArray(converted) ? converted[0] : converted;
       originalType = 'image/jpeg';
       console.log('[Proof Image Processing] HEIC conversion successful.');
@@ -138,12 +143,16 @@ export async function processAndCompressImage(
   }
 
   // 3. Read activeBlob as Data URL
-  const rawDataUrl = await new Promise<string>((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = (e) => resolve((e.target?.result as string) || '');
-    reader.onerror = (e) => reject(e);
-    reader.readAsDataURL(activeBlob);
-  });
+  const rawDataUrl = await withTimeout(
+    new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = (e) => resolve((e.target?.result as string) || '');
+      reader.onerror = (e) => reject(e);
+      reader.readAsDataURL(activeBlob);
+    }),
+    10000,
+    'Image file reading'
+  );
 
   if (!rawDataUrl) {
     throw new Error('Failed to read image file');
@@ -162,8 +171,17 @@ export async function processAndCompressImage(
 
   // 4. For very large images or HEIC: resize safely via canvas while strictly preserving original colors and aspect ratio
   return new Promise((resolve) => {
+    let settled = false;
+    let decodeTimeout: ReturnType<typeof setTimeout> | undefined;
+    const settle = (val: { dataUrl: string; blob: Blob; contentType: string }) => {
+      if (settled) return;
+      settled = true;
+      if (decodeTimeout !== undefined) clearTimeout(decodeTimeout);
+      resolve(val);
+    };
+
     const fallback = () => {
-      resolve({
+      settle({
         dataUrl: rawDataUrl,
         blob: activeBlob,
         contentType: activeBlob.type || targetMime
@@ -174,6 +192,11 @@ export async function processAndCompressImage(
       fallback();
       return;
     }
+
+    decodeTimeout = setTimeout(() => {
+      console.warn('[Proof Image Processing] Image decode/canvas timed out, falling back to original.');
+      fallback();
+    }, 12000);
 
     const img = new Image();
     // Do NOT set crossOrigin on local data URIs to avoid canvas tainting/blackout in WebKit & mobile browsers
@@ -248,7 +271,7 @@ export async function processAndCompressImage(
           return;
         }
 
-        resolve({
+        settle({
           dataUrl: processedDataUrl,
           blob: processedBlob,
           contentType: outMime
@@ -327,12 +350,16 @@ export async function uploadProofToStorage(proofInput: string | File | Blob, fil
   // 1. Try Direct Supabase Client Upload first
   if (supabaseClient) {
     try {
-      const { data, error } = await supabaseClient.storage
-        .from('img')
-        .upload(fileName, blob, {
-          contentType,
-          upsert: true
-        });
+      const { error } = await withTimeout(
+        supabaseClient.storage
+          .from('img')
+          .upload(fileName, blob, {
+            contentType,
+            upsert: true
+          }),
+        25000,
+        'Direct storage upload'
+      );
 
       if (!error) {
         const { data: publicData } = supabaseClient.storage
@@ -354,7 +381,7 @@ export async function uploadProofToStorage(proofInput: string | File | Blob, fil
   // 2. Fallback to Server Proxy /api/upload-proof (Admin client with Service Role key)
   if (base64DataUri) {
     try {
-      const resp = await fetch('/api/upload-proof', {
+      const resp = await fetchWithTimeout('/api/upload-proof', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -362,13 +389,18 @@ export async function uploadProofToStorage(proofInput: string | File | Blob, fil
           fileName,
           contentType
         })
-      });
-      const resData = await resp.json();
-      if (resData.success && resData.publicUrl) {
+      }, 25000);
+      let resData: any = null;
+      try {
+        resData = await resp.json();
+      } catch {
+        resData = null;
+      }
+      if (resp.ok && resData?.success && resData?.publicUrl) {
         console.log("[uploadProofToStorage] Uploaded successfully via server admin proxy:", resData.publicUrl);
         return resData.publicUrl;
       } else {
-        throw new Error(resData.error || 'Server storage upload failed');
+        throw new Error(resData?.error || `Server storage upload failed (HTTP ${resp.status})`);
       }
     } catch (proxyErr: any) {
       console.error("[uploadProofToStorage] Server proxy upload exception:", proxyErr);

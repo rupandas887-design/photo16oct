@@ -182,19 +182,13 @@ export const OrderHistoryModal: React.FC<OrderHistoryModalProps> = ({
   const [lightboxImageIndex, setLightboxImageIndex] = useState<number | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
 
-  // Lock body scroll when modal is open
+  // Reset nested modal states when closed (body scroll lock managed centrally by modalViewportHandler)
   useEffect(() => {
-    if (isOpen) {
-      document.body.style.overflow = 'hidden';
-    } else {
-      document.body.style.overflow = '';
+    if (!isOpen) {
       setSelectedGallery(null);
       setSelectedChecklist(null);
       setLightboxImageIndex(null);
     }
-    return () => {
-      document.body.style.overflow = '';
-    };
   }, [isOpen]);
 
   // Handle Escape key: close nested modals first, then main modal
@@ -1092,9 +1086,8 @@ export const OrderHistoryModal: React.FC<OrderHistoryModalProps> = ({
           resolvedFinalImgUrl,
           `Final Image${finalImgName ? ` (${finalImgName})` : ''}`,
           'Production Team',
-          'Client Acceptance',
-          (finalImgValUploads as any).final_image_uploaded_at || cav?.updated_at || prod?.updated_at,
-          finalImgEventName || undefined
+          finalImgEventName || 'Client Acceptance',
+          (finalImgValUploads as any).final_image_uploaded_at || cav?.updated_at || prod?.updated_at
         );
       }
 

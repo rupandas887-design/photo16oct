@@ -604,7 +604,7 @@ export const ProductionAnalytics: React.FC = () => {
           const totalProjectsInReview = editorPerformanceData.reduce((sum, e) => sum + e.inReviewCount, 0);
           const totalClientApprovedProjects = editorPerformanceData.reduce((sum, e) => sum + e.clientApprovedCount, 0);
           const totalRevisionProjects = editorPerformanceData.reduce((sum, e) => sum + e.revisionCount, 0);
-          const totalDeliveredProjects = editorPerformanceData.reduce((sum, e) => sum + e.completeProjects || sum + e.deliveredCount, 0);
+          const totalDeliveredProjects = editorPerformanceData.reduce((sum, e) => sum + (e.deliveredCount || 0), 0);
           const totalOverdueProjects = editorPerformanceData.reduce((sum, e) => sum + e.overdueCount, 0);
 
           // Filtering editors list

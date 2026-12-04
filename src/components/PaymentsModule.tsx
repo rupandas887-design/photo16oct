@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useRole } from './RoleContext';
 import { 
   Landmark, DollarSign, Calendar, FileText, CheckCircle2, AlertCircle, Sparkles, Ban, Trash2
@@ -14,6 +14,7 @@ export const PaymentsModule: React.FC = () => {
   // State to manage active record selection
   const [selectedOrderId, setSelectedOrderId] = useState<string | null>(null);
   const [isSaving, setIsSaving] = useState(false);
+  const isSavingRef = useRef(false);
 
   // Form State
   const [payAmount, setPayAmount] = useState<number | ''>('');
@@ -34,7 +35,7 @@ export const PaymentsModule: React.FC = () => {
 
   const handlePaySubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedOrderId || isSaving) return;
+    if (!selectedOrderId || isSavingRef.current || isSaving) return;
     if (!paymentType || paymentType === '') {
       alert('Please select a Payment Type *');
       return;
@@ -44,6 +45,7 @@ export const PaymentsModule: React.FC = () => {
       return;
     }
 
+    isSavingRef.current = true;
     try {
       setIsSaving(true);
       await recordPayment(selectedOrderId, Number(payAmount), payDate, proofUrl, transactionId, 'UPI', 'Recorded via ledger', paymentType);
@@ -53,6 +55,7 @@ export const PaymentsModule: React.FC = () => {
       console.error("Failed to record payment:", err);
       alert("Failed to record payment. Details: " + (err.message || "Please try again."));
     } finally {
+      isSavingRef.current = false;
       setIsSaving(false);
     }
   };

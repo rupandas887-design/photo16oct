@@ -843,7 +843,6 @@ div.fixed.inset-0.z-\[130\],
 div.fixed.inset-0.z-\[140\],
 div.fixed.inset-0.z-\[150\],
 div.fixed.inset-0.z-\[200\],
-div.fixed.inset-0:has(span:is([class*="text-emerald-400"])),
 div.fixed.inset-0:has(h4 span.text-purple-300),
 .proof-preview-modal-layer {
   z-index: 1000005 !important;
@@ -911,8 +910,8 @@ div.fixed.inset-0:has(h4 span.text-purple-300),
   will-change: auto !important;
 }
 
-/* Ensure fixed modal overlays always cover the visible viewport and allow smooth vertical scrolling */
-.fixed.inset-0:has([class*="bg-zinc-9"], [class*="bg-slate-9"], [class*="bg-zinc-8"], [class*="shadow-2xl"], form, [role="dialog"], [role="alertdialog"]) {
+/* Ensure fixed modal overlays always cover the visible viewport and allow smooth vertical scrolling when not constrained internally */
+.fixed.inset-0:not(.overflow-hidden):has([class*="bg-zinc-9"], [class*="bg-slate-9"], [class*="bg-zinc-8"], [class*="shadow-2xl"], form, [role="dialog"], [role="alertdialog"]) {
   position: fixed !important;
   top: 0 !important;
   left: 0 !important;
@@ -927,6 +926,21 @@ div.fixed.inset-0:has(h4 span.text-purple-300),
   box-sizing: border-box !important;
 }
 
+/* Guarantee internal scroll areas inside flex-column modals never freeze on mobile WebKit/Chrome/desktop */
+.fixed.inset-0 .overflow-y-auto,
+.fixed.inset-0 .overflow-auto {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+}
+
+.fixed.inset-0 .flex.flex-col > .overflow-y-auto,
+.fixed.inset-0 .flex.flex-col > form > .overflow-y-auto,
+.fixed.inset-0 .flex.flex-col > .overflow-auto,
+.fixed.inset-0 .flex.flex-col > form > .overflow-auto {
+  min-height: 0;
+}
+
 /* Modal cards: maintain safe viewport bounds, avoid clipping, and center gracefully */
 .fixed.inset-0 > div:not(.w-screen):not(.h-screen):not(.fixed):not(.absolute) {
   max-height: min(94vh, 94dvh, calc(100vh - 24px));
@@ -934,7 +948,7 @@ div.fixed.inset-0:has(h4 span.text-purple-300),
 }
 
 @media (max-height: 850px) {
-  .fixed.inset-0.flex > div:not(.w-screen):not(.h-screen) {
+  .fixed.inset-0:not(.overflow-hidden).flex > div:not(.w-screen):not(.h-screen) {
     margin-top: auto !important;
     margin-bottom: auto !important;
   }

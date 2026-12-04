@@ -691,6 +691,7 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
   const [statusError, setStatusError] = useState<{ title: string; reason: string; suggestedFix: string } | null>(null);
 
   const [isSaving, setIsSaving] = useState(false);
+  const isSavingRef = useRef(false);
   const inFlightConfirmRef = useRef(false);
   const inFlightLostRef = useRef(false);
   const [noteModalOpen, setNoteModalOpen] = useState(false);
@@ -1325,18 +1326,7 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
   const [showConfirmModal, setShowConfirmModal] = useState(false);
   const [isCustomerInfoExpanded, setIsCustomerInfoExpanded] = useState(true);
 
-  // Manage scroll locking when Booking Confirmation modal is active
-  useEffect(() => {
-    if (showConfirmModal) {
-      // Prevent background dashboard scrolling while modal is active
-      const originalOverflow = document.body.style.overflow;
-      document.body.style.overflow = 'hidden';
-
-      return () => {
-        document.body.style.overflow = originalOverflow;
-      };
-    }
-  }, [showConfirmModal]);
+  // Background scroll lock for modals is managed centrally by modalViewportHandler
   const [confirmForm, setConfirmForm] = useState<{
     package_name: string;
     quotation_amount: number;
@@ -1786,9 +1776,9 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
           localStorage.removeItem(`erp_quote_services_${leadId}`);
         } catch (e) {}
 
-        // Global refresh to ensure all dashboards, pending payments, and revenue reports are synchronized
+        // Non-blocking background refresh so auto-save never stalls Save/Next/Confirm clicks
         if (refreshData) {
-          await refreshData();
+          refreshData().catch((e) => console.warn('[saveStep3DataRealtime] Background refresh warning:', e));
         }
 
         setStep3AutoSaveStatus('saved');
@@ -5027,7 +5017,7 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
   };
 
   const handleSavePackageOnly = async () => {
-    if (isSaving) return;
+    if (isSavingRef.current || isSaving) return;
     if (isCrmLocked) {
       showToastMsg(
         isMultiEventLead
@@ -5042,11 +5032,11 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
       return;
     }
     const targetLeadId = selectedLead?.lead_id || createdLeadId;
+    isSavingRef.current = true;
     setIsSaving(true);
     try {
       // 1. Perform unified validation
       if (!validateStep3Data('package')) {
-        setIsSaving(false);
         return;
       }
 
@@ -5087,41 +5077,9 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
 
       if (targetLeadId && targetLeadId !== 'DRAFT-LEAD' && supabaseClient) {
         console.log('TEAM MEMBERS SAVE in handleSavePackageOnly', { leadId: targetLeadId, teamMembers: flatTeamMembers, serialized: safeTeamMembersText });
-        
-        try {
-          const { data: dbResult, error: dbError } = await supabaseClient
-            .from('leads')
-            .update({
-              budget: cleanPkgCost,
-              package_price: cleanPkgCost,
-              deliverables_description: safeDeliverablesText,
-              Team_member: safeTeamMembersText,
-              Team_Members: safeTeamMembersText,
-              Add_Deliverable: safeDeliverablesText,
-              Add_Member: safeTeamMembersText,
-              notes_special_customizations: wizardLeadData.notes,
-              remarks: updatedRemarks,
-              Select_Package_Option: pkgId,
-              sales_staff_name: effectiveSalesName,
-              sales_staff_mobile: effectiveSalesMobile,
-              Quotation_Discount: cleanDiscount,
-              quotation_discount: cleanDiscount || 0,
-              Additional_Services_Cost: cleanAdditional,
-              Final_Quotation_Amount: cleanFinalAmt,
-              Final_Package_Amount: cleanFinalAmt,
-              events: updatedEvents
-            })
-            .eq('lead_id', targetLeadId)
-            .select('*');
 
-          if (dbError) {
-            console.warn("Direct Supabase leads update warning in handleSavePackageOnly:", dbError);
-          }
-        } catch (leadUpdateErr) {
-          console.warn("Direct Supabase update exception in handleSavePackageOnly:", leadUpdateErr);
-        }
-
-        await updateLead(targetLeadId, {
+        // Run single authoritative leads update + lead_packages upsert in parallel (eliminates duplicate direct leads update)
+        const leadUpdatePromise = updateLead(targetLeadId, {
           budget: cleanPkgCost,
           package_price: cleanPkgCost,
           deliverables_description: safeDeliverablesText,
@@ -5144,86 +5102,92 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
           events: updatedEvents
         });
 
-        // Also upsert to lead_packages table so that Step 3 reloads from lead_packages perfectly
-        try {
-          const rawPackagePayload = {
-            lead_id: targetLeadId,
-            package_id: pkgId,
-            package_name: wizardLeadData.package_name || (pkgId === 'Custom Package' || pkgId === 'custom_package' ? 'Custom Package' : `Package ${pkgId}`),
-            package_cost: cleanPkgCost || 0,
-            quantity: 1,
-            total_amount: cleanPkgCost || 0,
-            discount: cleanDiscount || 0,
-            final_amount: cleanFinalAmt || 0,
-            Team_Members_Included: teamMembersJson,
-            editable_inclusions: editableInclusions,
-            deliverables_descriptionn: deliverablesJson,
-            deliverables_description: deliverablesText,
-            editable_deliverables: editableDeliverables,
-            updated_at: new Date().toISOString()
-          };
+        const leadPackagesPromise = (async () => {
+          try {
+            const rawPackagePayload = {
+              lead_id: targetLeadId,
+              package_id: pkgId,
+              package_name: wizardLeadData.package_name || (pkgId === 'Custom Package' || pkgId === 'custom_package' ? 'Custom Package' : `Package ${pkgId}`),
+              package_cost: cleanPkgCost || 0,
+              quantity: 1,
+              total_amount: cleanPkgCost || 0,
+              discount: cleanDiscount || 0,
+              final_amount: cleanFinalAmt || 0,
+              Team_Members_Included: teamMembersJson,
+              editable_inclusions: editableInclusions,
+              deliverables_descriptionn: deliverablesJson,
+              deliverables_description: deliverablesText,
+              editable_deliverables: editableDeliverables,
+              updated_at: new Date().toISOString()
+            };
 
-          // Verify if 'Team_Members_Included' and 'deliverables_descriptionn' data are correctly structured before the API call
-          const { payload: packagePayload, isValid, teamMembersValid, deliverablesValid, issues } = verifyAndFormatLeadPackagePayload(
-            rawPackagePayload,
-            'handleSavePackageOnly [Save Package]'
-          );
+            const { payload: packagePayload } = verifyAndFormatLeadPackagePayload(
+              rawPackagePayload,
+              'handleSavePackageOnly [Save Package]'
+            );
 
-          console.log('[lead_packages API Preparation] Target Lead ID:', targetLeadId, 'Package ID:', pkgId);
-          console.log('[lead_packages API Preparation] Verification status:', {
-            isValid,
-            teamMembersValid,
-            deliverablesValid,
-            issuesCount: issues.length,
-            Team_Members_Included_Type: Array.isArray(packagePayload.Team_Members_Included) ? 'Array' : typeof packagePayload.Team_Members_Included,
-            deliverables_descriptionn_Type: Array.isArray(packagePayload.deliverables_descriptionn) ? 'Array' : typeof packagePayload.deliverables_descriptionn
-          });
-
-          const { data: existingLps, error: fetchLpErr } = await supabaseClient
-            .from('lead_packages')
-            .select('*')
-            .eq('lead_id', targetLeadId);
-
-          if (fetchLpErr) {
-            console.warn("[lead_packages] Error querying existing lead_packages:", fetchLpErr);
-          }
-
-          let targetLpId = `LP-${targetLeadId}-${pkgId}`;
-          if (existingLps && existingLps.length > 0) {
-            const matched = existingLps.find(lp => String(lp.package_id) === String(pkgId)) || existingLps[0];
-            targetLpId = matched.lead_package_id || matched.id || targetLpId;
-            console.log(`🚀 [Supabase API Call] Updating 'lead_packages' record (lead_package_id: "${targetLpId}"):`, packagePayload);
-            const { data: updateRes, error: updateErr } = await supabaseClient
+            const { data: existingLps, error: fetchLpErr } = await supabaseClient
               .from('lead_packages')
-              .update(packagePayload)
-              .eq(matched.lead_package_id ? 'lead_package_id' : 'id', targetLpId)
-              .select('*');
+              .select('lead_package_id, id, package_id')
+              .eq('lead_id', targetLeadId);
 
-            if (updateErr) {
-              console.error(`❌ [Supabase API Error] Error updating 'lead_packages':`, updateErr);
-            } else {
-              console.log(`✅ [Supabase API Success] Successfully updated 'lead_packages' record:`, updateRes);
+            if (fetchLpErr) {
+              console.warn("[lead_packages] Error querying existing lead_packages:", fetchLpErr);
             }
-          } else {
-            console.log(`🚀 [Supabase API Call] Inserting new 'lead_packages' record (lead_package_id: "${targetLpId}"):`, packagePayload);
-            const { data: insertRes, error: insertErr } = await supabaseClient
-              .from('lead_packages')
-              .insert({
-                ...packagePayload,
-                lead_package_id: targetLpId,
-                created_at: new Date().toISOString()
-              })
-              .select('*');
 
-            if (insertErr) {
-              console.error(`❌ [Supabase API Error] Error inserting into 'lead_packages':`, insertErr);
+            let targetLpId = `LP-${targetLeadId}-${pkgId}`;
+            if (existingLps && existingLps.length > 0) {
+              const matched = existingLps.find(lp => String(lp.package_id) === String(pkgId)) || existingLps[0];
+              targetLpId = matched.lead_package_id || matched.id || targetLpId;
+              const { error: updateErr } = await supabaseClient
+                .from('lead_packages')
+                .update(packagePayload)
+                .eq(matched.lead_package_id ? 'lead_package_id' : 'id', targetLpId);
+
+              if (updateErr) {
+                console.error(`❌ [Supabase API Error] Error updating 'lead_packages':`, updateErr);
+              }
             } else {
-              console.log(`✅ [Supabase API Success] Successfully inserted 'lead_packages' record:`, insertRes);
+              const { error: insertErr } = await supabaseClient
+                .from('lead_packages')
+                .insert({
+                  ...packagePayload,
+                  lead_package_id: targetLpId,
+                  created_at: new Date().toISOString()
+                });
+              if (insertErr) {
+                console.error(`❌ [Supabase API Error] Error inserting 'lead_packages':`, insertErr);
+              }
             }
+          } catch (lpErr) {
+            console.warn("Could not upsert lead_packages record in handleSavePackageOnly:", lpErr);
           }
-        } catch (lpErr) {
-          console.error("❌ Exception while upserting lead_packages record in handleSavePackageOnly:", lpErr);
-        }
+        })();
+
+        await Promise.all([leadUpdatePromise, leadPackagesPromise]);
+      } else if (targetLeadId && targetLeadId !== 'DRAFT-LEAD') {
+        await updateLead(targetLeadId, {
+          budget: cleanPkgCost,
+          package_price: cleanPkgCost,
+          deliverables_description: safeDeliverablesText,
+          Team_member: safeTeamMembersText,
+          Team_Members: safeTeamMembersText,
+          Add_Deliverable: safeDeliverablesText,
+          Add_Member: safeTeamMembersText,
+          notes_special_customizations: wizardLeadData.notes,
+          remarks: updatedRemarks,
+          Select_Package_Option: pkgId,
+          sales_staff_name: effectiveSalesName,
+          sales_staff_mobile: effectiveSalesMobile,
+          Quotation_Discount: cleanDiscount,
+          quotation_discount: cleanDiscount || 0,
+          Additional_Services_Cost: cleanAdditional,
+          Final_Quotation_Amount: cleanFinalAmt,
+          Final_Package_Amount: cleanFinalAmt,
+          final_package_amount: cleanFinalAmt,
+          _explicit_step3_save: true,
+          events: updatedEvents
+        });
       }
 
       // Persist step 3 completion so reopening opens at step 3
@@ -5292,12 +5256,13 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
         message: `❌ Failed to save package: ${err?.message || 'Unknown error'}.\nPlease try again.`
       });
     } finally {
+      isSavingRef.current = false;
       setIsSaving(false);
     }
   };
 
   const handleSaveStep = async (step: number, advanceStep: boolean = true) => {
-    if (!selectedLead || isSaving) return;
+    if (!selectedLead || isSavingRef.current || isSaving) return;
     if (isCrmLocked) {
       showToastMsg(
         isMultiEventLead
@@ -5307,6 +5272,7 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
       );
       return;
     }
+    isSavingRef.current = true;
     setIsSaving(true);
     try {
       if (step === 1) {
@@ -5522,44 +5488,8 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
 
         console.log('TEAM MEMBERS SAVE in handleStep3Submit', { leadId: selectedLead.lead_id, teamMembers: flatTeamMembers, serialized: safeTeamMembersText });
 
-        try {
-          const { data: dbResult, error: dbError } = await supabaseClient
-            .from('leads')
-            .update({
-              budget: cleanPkgCost,
-              package_price: cleanPkgCost,
-              deliverables_description: safeDeliverablesText,
-              Team_member: safeTeamMembersText,
-              Team_Members: safeTeamMembersText,
-              Add_Deliverable: safeDeliverablesText,
-              Add_Member: safeTeamMembersText,
-              notes_special_customizations: wizardLeadData.notes,
-              remarks: updatedRemarks,
-              Select_Package_Option: pkgId,
-              client_residence_address: wizardLeadData.client_residence_address,
-              city: wizardLeadData.city,
-              state: wizardLeadData.state,
-              pincode: cleanPincode,
-              sales_staff_name: effectiveSalesName,
-              sales_staff_mobile: effectiveSalesMobile,
-              Quotation_Discount: cleanDiscount,
-              quotation_discount: cleanDiscount || 0,
-              Additional_Services_Cost: cleanAdditional,
-              Final_Quotation_Amount: cleanFinalAmt,
-              Final_Package_Amount: cleanFinalAmt,
-              events: updatedEvents
-            })
-            .eq('lead_id', selectedLead.lead_id)
-            .select('*');
-
-          if (dbError) {
-            console.warn("Direct Supabase leads update warning in handleStep3Submit:", dbError);
-          }
-        } catch (leadUpdateErr) {
-          console.warn("Direct Supabase update exception in handleStep3Submit:", leadUpdateErr);
-        }
-
-        await updateLead(selectedLead.lead_id, {
+        // Single authoritative leads update + lead_packages upsert in parallel (eliminates duplicate direct leads update)
+        const step3LeadUpdatePromise = updateLead(selectedLead.lead_id, {
           budget: cleanPkgCost,
           package_price: cleanPkgCost,
           deliverables_description: safeDeliverablesText,
@@ -5586,75 +5516,71 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
           events: updatedEvents
         });
 
-        // Also upsert to lead_packages table
-        try {
-          const rawPackagePayloadStep3 = {
-            lead_id: selectedLead.lead_id,
-            package_id: pkgId,
-            package_name: wizardLeadData.package_name || (pkgId === 'Custom Package' || pkgId === 'custom_package' ? 'Custom Package' : `Package ${pkgId}`),
-            package_cost: cleanPkgCost || 0,
-            quantity: 1,
-            total_amount: cleanPkgCost || 0,
-            discount: cleanDiscount || 0,
-            final_amount: cleanFinalAmt || 0,
-            Team_Members_Included: teamMembersJson,
-            editable_inclusions: editableInclusions,
-            deliverables_descriptionn: deliverablesJson,
-            deliverables_description: deliverablesText,
-            editable_deliverables: editableDeliverables,
-            updated_at: new Date().toISOString()
-          };
+        const step3PackagesPromise = (async () => {
+          if (!supabaseClient) return;
+          try {
+            const rawPackagePayloadStep3 = {
+              lead_id: selectedLead.lead_id,
+              package_id: pkgId,
+              package_name: wizardLeadData.package_name || (pkgId === 'Custom Package' || pkgId === 'custom_package' ? 'Custom Package' : `Package ${pkgId}`),
+              package_cost: cleanPkgCost || 0,
+              quantity: 1,
+              total_amount: cleanPkgCost || 0,
+              discount: cleanDiscount || 0,
+              final_amount: cleanFinalAmt || 0,
+              Team_Members_Included: teamMembersJson,
+              editable_inclusions: editableInclusions,
+              deliverables_descriptionn: deliverablesJson,
+              deliverables_description: deliverablesText,
+              editable_deliverables: editableDeliverables,
+              updated_at: new Date().toISOString()
+            };
 
-          const { payload: packagePayloadStep3, isValid, teamMembersValid, deliverablesValid, issues } = verifyAndFormatLeadPackagePayload(
-            rawPackagePayloadStep3,
-            'handleStep3Submit [Step 3 Save & Continue]'
-          );
+            const { payload: packagePayloadStep3 } = verifyAndFormatLeadPackagePayload(
+              rawPackagePayloadStep3,
+              'handleStep3Submit [Step 3 Save & Continue]'
+            );
 
-          const { data: existingLpsS3, error: fetchErrS3 } = await supabaseClient
-            .from('lead_packages')
-            .select('*')
-            .eq('lead_id', selectedLead.lead_id);
-
-          if (fetchErrS3) {
-            console.warn("[lead_packages Step3] Error querying existing lead_packages:", fetchErrS3);
-          }
-
-          let targetLpIdS3 = `LP-${selectedLead.lead_id}-${pkgId}`;
-          if (existingLpsS3 && existingLpsS3.length > 0) {
-            const matched = existingLpsS3.find(lp => String(lp.package_id) === String(pkgId)) || existingLpsS3[0];
-            targetLpIdS3 = matched.lead_package_id || matched.id || targetLpIdS3;
-            console.log(`🚀 [Supabase API Call] Step 3 updating 'lead_packages' (ID: "${targetLpIdS3}"):`, packagePayloadStep3);
-            const { data: updateRes, error: updateErr } = await supabaseClient
+            const { data: existingLpsS3, error: fetchErrS3 } = await supabaseClient
               .from('lead_packages')
-              .update(packagePayloadStep3)
-              .eq(matched.lead_package_id ? 'lead_package_id' : 'id', targetLpIdS3)
-              .select('*');
+              .select('lead_package_id, id, package_id')
+              .eq('lead_id', selectedLead.lead_id);
 
-            if (updateErr) {
-              console.error(`❌ [Supabase API Error] Step 3 error updating 'lead_packages':`, updateErr);
-            } else {
-              console.log(`✅ [Supabase API Success] Step 3 updated 'lead_packages' record:`, updateRes);
+            if (fetchErrS3) {
+              console.warn("[lead_packages Step3] Error querying existing lead_packages:", fetchErrS3);
             }
-          } else {
-            console.log(`🚀 [Supabase API Call] Step 3 inserting 'lead_packages' (ID: "${targetLpIdS3}"):`, packagePayloadStep3);
-            const { data: insertRes, error: insertErr } = await supabaseClient
-              .from('lead_packages')
-              .insert({
-                ...packagePayloadStep3,
-                lead_package_id: targetLpIdS3,
-                created_at: new Date().toISOString()
-              })
-              .select('*');
 
-            if (insertErr) {
-              console.error(`❌ [Supabase API Error] Step 3 error inserting 'lead_packages':`, insertErr);
+            let targetLpIdS3 = `LP-${selectedLead.lead_id}-${pkgId}`;
+            if (existingLpsS3 && existingLpsS3.length > 0) {
+              const matched = existingLpsS3.find(lp => String(lp.package_id) === String(pkgId)) || existingLpsS3[0];
+              targetLpIdS3 = matched.lead_package_id || matched.id || targetLpIdS3;
+              const { error: updateErr } = await supabaseClient
+                .from('lead_packages')
+                .update(packagePayloadStep3)
+                .eq(matched.lead_package_id ? 'lead_package_id' : 'id', targetLpIdS3);
+
+              if (updateErr) {
+                console.error(`❌ [Supabase API Error] Step 3 error updating 'lead_packages':`, updateErr);
+              }
             } else {
-              console.log(`✅ [Supabase API Success] Step 3 inserted 'lead_packages' record:`, insertRes);
+              const { error: insertErr } = await supabaseClient
+                .from('lead_packages')
+                .insert({
+                  ...packagePayloadStep3,
+                  lead_package_id: targetLpIdS3,
+                  created_at: new Date().toISOString()
+                });
+
+              if (insertErr) {
+                console.error(`❌ [Supabase API Error] Step 3 error inserting 'lead_packages':`, insertErr);
+              }
             }
+          } catch (lpErr) {
+            console.warn("Could not upsert lead_packages record in handleStep3Submit:", lpErr);
           }
-        } catch (lpErr) {
-          console.warn("Could not upsert lead_packages record in handleStep3Submit:", lpErr);
-        }
+        })();
+
+        await Promise.all([step3LeadUpdatePromise, step3PackagesPromise]);
 
         setWizardLeadData(prev => ({
           ...prev,
@@ -5707,31 +5633,32 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
             if (linkedOrder && supabaseClient) {
               const adv = Number(linkedOrder.advance_received || 0);
               const newBalance = Math.max(0, cleanFinalAmt - adv);
-              await supabaseClient
-                .from('orders')
-                .update({
-                  package_name: packages.find(p => p.package_id === pkgId)?.package_name || pkgId,
-                  quotation_amount: cleanFinalAmt,
-                  final_amount: cleanFinalAmt,
-                  package_price: cleanPkgCost,
-                  quotation_discount: cleanDiscount,
-                  additional_services_cost: cleanAdditional,
-                  balance_amount: newBalance,
-                  deliverables_description: safeDeliverablesText,
-                  team_members: safeTeamMembersText,
-                  notes: wizardLeadData.notes || (linkedOrder as any)?.notes || '',
-                  updated_at: new Date().toISOString()
-                })
-                .eq('order_id', linkedOrder.order_id);
+              const [, paymentsRes] = await Promise.all([
+                supabaseClient
+                  .from('orders')
+                  .update({
+                    package_name: packages.find(p => p.package_id === pkgId)?.package_name || pkgId,
+                    quotation_amount: cleanFinalAmt,
+                    final_amount: cleanFinalAmt,
+                    package_price: cleanPkgCost,
+                    quotation_discount: cleanDiscount,
+                    additional_services_cost: cleanAdditional,
+                    balance_amount: newBalance,
+                    deliverables_description: safeDeliverablesText,
+                    team_members: safeTeamMembersText,
+                    notes: wizardLeadData.notes || (linkedOrder as any)?.notes || '',
+                    updated_at: new Date().toISOString()
+                  })
+                  .eq('order_id', linkedOrder.order_id),
+                supabaseClient
+                  .from('payments')
+                  .select('*')
+                  .eq('order_id', linkedOrder.order_id)
+              ]);
 
-              // Update payments table without modifying historical payment transactions
-              const { data: linkedPayments } = await supabaseClient
-                .from('payments')
-                .select('*')
-                .eq('order_id', linkedOrder.order_id);
-
+              const linkedPayments = paymentsRes?.data;
               if (linkedPayments && linkedPayments.length > 0) {
-                for (const pay of linkedPayments) {
+                await Promise.all(linkedPayments.map((pay: any) => {
                   const actualPaid = (Number(pay.advance_received) || 0) + (Number(pay.final_payment_received) || 0) + (Number(pay.additional_received) || 0);
                   const newBalanceDue = Math.max(0, cleanFinalAmt - actualPaid);
                   const newStatus = (pay.payment_status === 'Waiting for Approval')
@@ -5740,7 +5667,7 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
                       ? 'Fully Paid' 
                       : (actualPaid > 0 ? 'Partially Paid' : (pay.payment_status || 'Pending'));
 
-                  await supabaseClient
+                  return supabaseClient
                     .from('payments')
                     .update({
                       quotation_amount: cleanFinalAmt,
@@ -5749,7 +5676,7 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
                       updated_at: new Date().toISOString()
                     })
                     .eq('payment_id', pay.payment_id);
-                }
+                }));
               }
             }
 
@@ -5758,45 +5685,9 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
               localStorage.removeItem(`erp_quote_services_${selectedLead.lead_id}`);
             } catch (e) {}
 
-            // Re-fetch and verify from Supabase
-            if (supabaseClient) {
-              const { data: verifiedLead } = await supabaseClient
-                .from('leads')
-                .select('*')
-                .eq('lead_id', selectedLead.lead_id)
-                .single();
-
-              if (verifiedLead) {
-                const verifiedPkgPrice = Number(verifiedLead.package_price ?? cleanPkgCost);
-                const verifiedDiscount = Number(verifiedLead.Quotation_Discount ?? cleanDiscount);
-                const verifiedAdditional = Number(verifiedLead.Additional_Services_Cost ?? cleanAdditional);
-                const verifiedFinalAmt = Math.max(0, verifiedPkgPrice - verifiedDiscount + verifiedAdditional);
-
-                setSelectedLead(prev => prev ? {
-                  ...prev,
-                  ...verifiedLead,
-                  package_price: verifiedPkgPrice,
-                  budget: verifiedPkgPrice,
-                  Quotation_Discount: verifiedDiscount,
-                  Additional_Services_Cost: verifiedAdditional,
-                  Final_Quotation_Amount: verifiedFinalAmt,
-                  Final_Package_Amount: verifiedFinalAmt,
-                  final_package_amount: verifiedFinalAmt
-                } : null);
-
-                setWizardLeadData(prev => ({
-                  ...prev,
-                  package_cost: verifiedPkgPrice,
-                  package_price: verifiedPkgPrice,
-                  budget: verifiedPkgPrice,
-                  final_amount: verifiedFinalAmt,
-                  final_quoted_amount: verifiedFinalAmt
-                }));
-              }
-            }
-
+            // Non-blocking background refresh so Save button finishes immediately after DB confirmation
             if (refreshData) {
-              await refreshData();
+              refreshData().catch(e => console.warn('[Step 3 Save] Background refresh warning:', e));
             }
           } catch (syncErr) {
             console.warn("Order/payment sync warning on Step 3 Save:", syncErr);
@@ -5804,7 +5695,6 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
 
           showToastMsg("Record saved successfully.", "success");
           setShowStep3Popup(false);
-          setIsSaving(false);
           return;
         }
 
@@ -5860,6 +5750,7 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
       });
       showToastMsg(parsed.reason, "error");
     } finally {
+      isSavingRef.current = false;
       setIsSaving(false);
     }
   };
@@ -5894,6 +5785,7 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
   }, [leads]);
 
   const handleSaveStep2Direct = async (passedEvents?: any[]) => {
+    if (isSavingRef.current || isSaving) return;
     const isCreateFlow = activeTab === 'create';
     if (!isCreateFlow && isStep2Locked) {
       showToastMsg("Event details are locked after order confirmation.", "error");
@@ -5904,6 +5796,7 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
       showToastMsg("Lead not initialized yet.", "error");
       return;
     }
+    isSavingRef.current = true;
     setIsSaving(true);
     try {
       const finalEventsList = passedEvents || (isCreateFlow ? [...createEvents] : [...crmEvents]);
@@ -6089,6 +5982,7 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
       console.error("Step 2 direct save failed:", err);
       showToastMsg(`Failed to save event details: ${err.message || err}`, "error");
     } finally {
+      isSavingRef.current = false;
       setIsSaving(false);
     }
   };
@@ -8814,42 +8708,11 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
     try {
       setIsSaving(true);
 
-      // Save each event's reporting details to lead_events table in Supabase
-      if (modalEvents.length > 0) {
-        const updatedEvents = modalEvents.map((ev, idx) => {
-          const key = ev.id || `ev_${idx}`;
-          const rep = eventsReporting[key] || {
-            reporting_date: ev.reporting_date || (ev as any).Reporting_date || ev.event_date || ev.event_start_date || selectedLead.Reporting_date || (selectedLead as any).reporting_date || selectedLead.event_date || '',
-            reporting_time: ev.reporting_time || selectedLead.reporting_time || ''
-          };
-          return {
-            ...ev,
-            reporting_date: rep.reporting_date || ev.reporting_date || ev.event_date || '',
-            reporting_time: rep.reporting_time || ev.reporting_time || ''
-          };
-        });
-
-        await updateLead(selectedLead.lead_id, {
-          events: updatedEvents,
-          Reporting_date: updatedEvents[0]?.reporting_date || '',
-          reporting_time: updatedEvents[0]?.reporting_time || ''
-        });
-      } else {
-        const rep = eventsReporting['default'] || {
-          reporting_date: selectedLead.Reporting_date || (selectedLead as any).reporting_date || selectedLead.event_date || '',
-          reporting_time: selectedLead.reporting_time || ''
-        };
-        await updateLead(selectedLead.lead_id, {
-          Reporting_date: rep.reporting_date,
-          reporting_time: rep.reporting_time
-        });
-      }
-
       const firstRepTime = (modalEvents.length > 0)
         ? (eventsReporting[modalEvents[0].id || 'ev_0']?.reporting_time || modalEvents[0]?.reporting_time || selectedLead.reporting_time)
         : (eventsReporting['default']?.reporting_time || selectedLead.reporting_time);
 
-      // Save Step 3 team members and deliverables to Supabase before confirming order
+      // Prepare Step 3 team members, deliverables, and pricing payload so reporting + Step 3 updates execute in ONE single updateLead call in parallel with lead_packages
       const pkgId = wizardLeadData.selected_package_id || confirmForm.package_name || selectedLead.Select_Package_Option || 'Custom Package';
       const eventsForPayload = modalEvents.length > 0 ? modalEvents : (selectedLead.events || []);
       const { teamMembersJson, deliverablesJson, teamMembersText, deliverablesText } = buildStep3EventPayloads(
@@ -8861,7 +8724,6 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
       const safeTeamMembersText = teamMembersText;
       const safeDeliverablesText = deliverablesText;
 
-      // Ensure original Package Base Price remains intact and is never overwritten or increased by discount
       const resolvedDiscount = Number(
         selectedLead.Quotation_Discount ??
         (selectedLead as any).quotation_discount ??
@@ -8894,35 +8756,51 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
         ? Math.max(0, originalBasePrice - resolvedDiscount + resolvedAdditional)
         : effectiveFinalAmt;
 
-      if (supabaseClient) {
-        try {
-          const { error: dbError } = await supabaseClient
-            .from('leads')
-            .update({
-              deliverables_description: safeDeliverablesText,
-              Team_member: safeTeamMembersText,
-              Team_Members: safeTeamMembersText,
-              Add_Deliverable: safeDeliverablesText,
-              Add_Member: safeTeamMembersText,
-              Select_Package_Option: pkgId,
-              package_price: originalBasePrice,
-              budget: originalBasePrice,
-              Quotation_Discount: resolvedDiscount,
-              quotation_discount: resolvedDiscount,
-              Additional_Services_Cost: resolvedAdditional,
-              Final_Quotation_Amount: confirmedFinalQuotationAmt,
-              Final_Package_Amount: confirmedFinalQuotationAmt,
-              final_package_amount: confirmedFinalQuotationAmt
-            })
-            .eq('lead_id', selectedLead.lead_id);
+      const mergedLeadConfirmPayload: any = {
+        deliverables_description: safeDeliverablesText,
+        Team_member: safeTeamMembersText,
+        Team_Members: safeTeamMembersText,
+        Add_Deliverable: safeDeliverablesText,
+        Add_Member: safeTeamMembersText,
+        Select_Package_Option: pkgId,
+        package_price: originalBasePrice,
+        budget: originalBasePrice,
+        Quotation_Discount: resolvedDiscount,
+        quotation_discount: resolvedDiscount,
+        Additional_Services_Cost: resolvedAdditional,
+        Final_Quotation_Amount: confirmedFinalQuotationAmt,
+        Final_Package_Amount: confirmedFinalQuotationAmt,
+        final_package_amount: confirmedFinalQuotationAmt
+      };
 
-          if (dbError) {
-            console.warn("Direct Supabase leads update warning on order confirmation:", dbError);
-          }
-        } catch (leadUpdateErr) {
-          console.warn("Direct Supabase update exception on order confirmation:", leadUpdateErr);
-        }
+      if (modalEvents.length > 0) {
+        const updatedEvents = modalEvents.map((ev, idx) => {
+          const key = ev.id || `ev_${idx}`;
+          const rep = eventsReporting[key] || {
+            reporting_date: ev.reporting_date || (ev as any).Reporting_date || ev.event_date || ev.event_start_date || selectedLead.Reporting_date || (selectedLead as any).reporting_date || selectedLead.event_date || '',
+            reporting_time: ev.reporting_time || selectedLead.reporting_time || ''
+          };
+          return {
+            ...ev,
+            reporting_date: rep.reporting_date || ev.reporting_date || ev.event_date || '',
+            reporting_time: rep.reporting_time || ev.reporting_time || ''
+          };
+        });
+        mergedLeadConfirmPayload.events = updatedEvents;
+        mergedLeadConfirmPayload.Reporting_date = updatedEvents[0]?.reporting_date || '';
+        mergedLeadConfirmPayload.reporting_time = updatedEvents[0]?.reporting_time || '';
+      } else {
+        const rep = eventsReporting['default'] || {
+          reporting_date: selectedLead.Reporting_date || (selectedLead as any).reporting_date || selectedLead.event_date || '',
+          reporting_time: selectedLead.reporting_time || ''
+        };
+        mergedLeadConfirmPayload.Reporting_date = rep.reporting_date;
+        mergedLeadConfirmPayload.reporting_time = rep.reporting_time;
+      }
 
+      // Run consolidated lead+events update and lead_packages upsert in parallel (eliminates redundant sequential leads update)
+      const leadPackagesConfirmPromise = (async () => {
+        if (!supabaseClient) return;
         try {
           const rawPackagePayloadConfirm = {
             lead_id: selectedLead.lead_id,
@@ -8942,14 +8820,14 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
             updated_at: new Date().toISOString()
           };
 
-          const { payload: packagePayloadConfirm, isValid, teamMembersValid, deliverablesValid, issues } = verifyAndFormatLeadPackagePayload(
+          const { payload: packagePayloadConfirm } = verifyAndFormatLeadPackagePayload(
             rawPackagePayloadConfirm,
             'Order Confirmation [Confirm Order]'
           );
 
           const { data: existingLpsC, error: fetchErrC } = await supabaseClient
             .from('lead_packages')
-            .select('*')
+            .select('lead_package_id, id, package_id')
             .eq('lead_id', selectedLead.lead_id);
 
           if (fetchErrC) {
@@ -8960,39 +8838,36 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
           if (existingLpsC && existingLpsC.length > 0) {
             const matched = existingLpsC.find(lp => String(lp.package_id) === String(pkgId)) || existingLpsC[0];
             targetLpIdC = matched.lead_package_id || matched.id || targetLpIdC;
-            console.log(`🚀 [Supabase API Call] Order Confirmation updating 'lead_packages' (ID: "${targetLpIdC}"):`, packagePayloadConfirm);
-            const { data: updateRes, error: updateErr } = await supabaseClient
+            const { error: updateErr } = await supabaseClient
               .from('lead_packages')
               .update(packagePayloadConfirm)
-              .eq(matched.lead_package_id ? 'lead_package_id' : 'id', targetLpIdC)
-              .select('*');
+              .eq(matched.lead_package_id ? 'lead_package_id' : 'id', targetLpIdC);
 
             if (updateErr) {
               console.error(`❌ [Supabase API Error] Order Confirmation error updating 'lead_packages':`, updateErr);
-            } else {
-              console.log(`✅ [Supabase API Success] Order Confirmation updated 'lead_packages' record:`, updateRes);
             }
           } else {
-            console.log(`🚀 [Supabase API Call] Order Confirmation inserting 'lead_packages' (ID: "${targetLpIdC}"):`, packagePayloadConfirm);
-            const { data: insertRes, error: insertErr } = await supabaseClient
+            const { error: insertErr } = await supabaseClient
               .from('lead_packages')
               .insert({
                 ...packagePayloadConfirm,
                 lead_package_id: targetLpIdC,
                 created_at: new Date().toISOString()
-              })
-              .select('*');
+              });
 
             if (insertErr) {
               console.error(`❌ [Supabase API Error] Order Confirmation error inserting 'lead_packages':`, insertErr);
-            } else {
-              console.log(`✅ [Supabase API Success] Order Confirmation inserted 'lead_packages' record:`, insertRes);
             }
           }
         } catch (lpErr) {
           console.warn("Could not upsert lead_packages record on order confirmation:", lpErr);
         }
-      }
+      })();
+
+      await Promise.all([
+        updateLead(selectedLead.lead_id, mergedLeadConfirmPayload),
+        leadPackagesConfirmPromise
+      ]);
 
       await confirmOrder(
         selectedLead.lead_id,

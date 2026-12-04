@@ -2716,3 +2716,4 @@ export const EquipmentManagement: React.FC = () => {
     </div>
   );
 };
+
