@@ -20,6 +20,7 @@ import { AddressAutocomplete } from '../AddressAutocomplete';
 import { TimePicker12Hour } from '../TimePicker12Hour';
 import { UpdatePaymentModal } from '../analytics/UpdatePaymentModal';
 import { SearchablePackageSelect } from './SearchablePackageSelect';
+import { withTimeout } from '../../utils/asyncTimeout';
 
 export const useSalesDashboardState = (externalActiveTab?: string, externalSetActiveTab?: (tab: any) => void) => {
   const { 
@@ -5341,9 +5342,10 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
           stopSaving();
           return;
         }
-        let finalEventsList = [...crmEvents];
+        let finalEventsList = crmEvents.map(ev => ({ ...ev }));
+        const isEventFormActive = showEventForm || Boolean(editingEventId) || finalEventsList.length === 0;
 
-        if (showEventForm || finalEventsList.length === 0) {
+        if (isEventFormActive) {
           if (!eventForm.event_type || eventForm.event_type === '') {
             showToastMsg("Please select Event Type.", "error");
             stopSaving();
@@ -5386,10 +5388,6 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
               id: `EV-${Math.floor(1000 + Math.random() * 9000)}`
             });
           }
-
-          setCrmEvents(finalEventsList);
-          setEditingEventId(null);
-          setShowEventForm(false);
         }
 
         if (finalEventsList.length === 0) {
@@ -5398,13 +5396,14 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
           return;
         }
 
-        // Pre-validate and format all events in the finalEventsList
+        // Pre-validate and format all events in the finalEventsList before mutating UI state or saving
         for (const ev of finalEventsList) {
           if (!ev.event_type || ev.event_type.trim() === '') {
             showToastMsg("Please select Event Type for all events.", "error");
             stopSaving(); return;
           }
           if (ev.event_type === 'Other' && (!ev.event_name || ev.event_name.trim() === '')) {
+            if (isEventFormActive) showValidationError("input_event_name", "Please enter Event Name for 'Other' event types.");
             showToastMsg("Please enter Event Name for 'Other' event types.", "error");
             stopSaving(); return;
           }
@@ -5413,10 +5412,12 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
             stopSaving(); return;
           }
           if (!ev.event_start_time || ev.event_start_time.trim() === '') {
+            if (isEventFormActive) showValidationError("input_event_start_time", "Please select Event Start Time for all events.");
             showToastMsg("Please select Event Start Time for all events.", "error");
             stopSaving(); return;
           }
           if (!ev.event_end_time || ev.event_end_time.trim() === '') {
+            if (isEventFormActive) showValidationError("input_event_end_time", "Please select Event End Time for all events.");
             showToastMsg("Please select Event End Time for all events.", "error");
             stopSaving(); return;
           }
@@ -5448,9 +5449,8 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
           }
         }
 
-
-        // Perform direct save for Step 2 with the newly constructed finalEventsList (avoids stale state closure)
-        await handleSaveStep2Direct(finalEventsList);
+        // Perform direct save for Step 2 with the newly constructed finalEventsList (pass callerHoldsLock=true to avoid self-deadlock)
+        await handleSaveStep2Direct(finalEventsList, true);
         return;
       } else if (step === 3) {
         if (isStep3Locked) {
@@ -5788,16 +5788,24 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
     return () => clearInterval(interval);
   }, [leads]);
 
-  const handleSaveStep2Direct = async (passedEvents?: any[]) => {
-    if (isSavingRef.current || isSaving) return;
+  const handleSaveStep2Direct = async (passedEvents?: any[], callerHoldsLock: boolean = false) => {
+    if (!callerHoldsLock && (isSavingRef.current || isSaving)) return;
     const isCreateFlow = activeTab === 'create';
     if (!isCreateFlow && isStep2Locked) {
       showToastMsg("Event details are locked after order confirmation.", "error");
+      if (callerHoldsLock) {
+        isSavingRef.current = false;
+        setIsSaving(false);
+      }
       return;
     }
     const currentLeadId = isCreateFlow ? createdLeadId : selectedLead?.lead_id;
     if (!currentLeadId) {
       showToastMsg("Lead not initialized yet.", "error");
+      if (callerHoldsLock) {
+        isSavingRef.current = false;
+        setIsSaving(false);
+      }
       return;
     }
     isSavingRef.current = true;
@@ -5807,7 +5815,7 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
       setIsSaving(false);
     };
     try {
-      const finalEventsList = passedEvents || (isCreateFlow ? [...createEvents] : [...crmEvents]);
+      const finalEventsList = (passedEvents || (isCreateFlow ? createEvents : crmEvents)).map(ev => ({ ...ev }));
       if (finalEventsList.length === 0) {
         showToastMsg("Please add at least one event.", "error");
         stopSaving();
@@ -5920,26 +5928,35 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
 
       let reloadedEvents: LeadEvent[] = finalEventsList;
       if (supabaseClient) {
-        const { data: dbEvents, error: dbErr } = await supabaseClient
-          .from('lead_events')
-          .select('*')
-          .eq('lead_id', currentLeadId)
-          .order('created_at', { ascending: true });
-          
-        if (!dbErr && Array.isArray(dbEvents) && dbEvents.length > 0) {
-          reloadedEvents = dbEvents.map((ev: any) => ({
-            ...ev,
-            event_start_date: ev.event_date || '',
-            event_end_date: ev.event_end_date || ev.Event_End_Date || '',
-            guest_pax: ev.guest_pax !== null && ev.guest_pax !== undefined ? ev.guest_pax : ('' as any),
-            staff_pax: ev.staff_pax !== null && ev.staff_pax !== undefined ? ev.staff_pax : ('' as any)
-          })) as LeadEvent[];
-          if (isCreateFlow) {
-            setCreateEvents(reloadedEvents);
-          } else {
-            setCrmEvents(reloadedEvents);
+        try {
+          const { data: dbEvents, error: dbErr } = await withTimeout(
+            supabaseClient
+              .from('lead_events')
+              .select('*')
+              .eq('lead_id', currentLeadId)
+              .order('created_at', { ascending: true }),
+            8000,
+            'Reload Step 2 events'
+          );
+
+          if (!dbErr && Array.isArray(dbEvents) && dbEvents.length > 0) {
+            reloadedEvents = dbEvents.map((ev: any) => ({
+              ...ev,
+              event_start_date: ev.event_date || '',
+              event_end_date: ev.event_end_date || ev.Event_End_Date || '',
+              guest_pax: ev.guest_pax !== null && ev.guest_pax !== undefined ? ev.guest_pax : ('' as any),
+              staff_pax: ev.staff_pax !== null && ev.staff_pax !== undefined ? ev.staff_pax : ('' as any)
+            })) as LeadEvent[];
           }
+        } catch (reloadErr) {
+          console.warn('Step 2 post-save reload warning:', reloadErr);
         }
+      }
+
+      if (isCreateFlow) {
+        setCreateEvents(reloadedEvents);
+      } else {
+        setCrmEvents(reloadedEvents);
       }
 
       setEditingEventId(null);
@@ -7555,7 +7572,7 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
   };
 
   const saveStep1CreateFlow = async (advanceToStep2: boolean) => {
-    if (isSaving) return;
+    if (isSavingRef.current || isSaving) return;
     pendingStep1AdvanceRef.current = advanceToStep2;
     let finalUser: any = null;
     if (wizardStep === 1) {
@@ -7906,10 +7923,11 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
     }
 
     else if (wizardStep === 2) {
-      let finalEventsList = [...createEvents];
+      let finalEventsList = createEvents.map(ev => ({ ...ev }));
+      const isEventFormActive = showEventForm || Boolean(editingEventId) || finalEventsList.length === 0;
       
-      // If eventForm is visible or there are no events in the list, validate and add
-      if (showEventForm || finalEventsList.length === 0) {
+      // If eventForm is visible or there are no events in the list, validate and stage without closing form until DB save confirms
+      if (isEventFormActive) {
         if (!eventForm.event_type || eventForm.event_type === '') {
           showValidationError("input_event_type", "Please select Event Type.");
           return;
@@ -7947,10 +7965,6 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
             id: `EV-${Math.floor(1000 + Math.random() * 9000)}`
           });
         }
-        
-        setCreateEvents(finalEventsList);
-        setEditingEventId(null);
-        setShowEventForm(false);
       }
 
       if (finalEventsList.length === 0) {
@@ -7965,6 +7979,7 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
           return;
         }
         if (ev.event_type === 'Other' && (!ev.event_name || ev.event_name.trim() === '')) {
+          if (isEventFormActive) showValidationError("input_event_name", "Please enter Event Name for 'Other' event types.");
           showToastMsg("Please enter Event Name for 'Other' event types.", "error");
           return;
         }
@@ -7973,10 +7988,12 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
           return;
         }
         if (!ev.event_start_time || ev.event_start_time.trim() === '') {
+          if (isEventFormActive) showValidationError("input_event_start_time", "Please select Event Start Time for all events.");
           showToastMsg("Please select Event Start Time for all events.", "error");
           return;
         }
         if (!ev.event_end_time || ev.event_end_time.trim() === '') {
+          if (isEventFormActive) showValidationError("input_event_end_time", "Please select Event End Time for all events.");
           showToastMsg("Please select Event End Time for all events.", "error");
           return;
         }
@@ -8005,8 +8022,6 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
         }
       }
 
-      const firstEvent = finalEventsList[0];
-
       try {
         await handleSaveStep2Direct(finalEventsList);
       } catch (err: any) {
@@ -8023,6 +8038,7 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
         const properSql = `ALTER TABLE "${table}" ADD COLUMN "${col}" ${colType};`;
         
         showToastMsg(`CRITICAL DB ERROR:\nTable: ${table}\nMissing Column: ${col}\nSuggested SQL: ${properSql}`, "error");
+        isSavingRef.current = false;
         setIsSaving(false);
         return;
       }
@@ -8035,6 +8051,7 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
         }
         showToastMsg(displayedMsg, "error");
       } finally {
+        isSavingRef.current = false;
         setIsSaving(false);
       }
     }
