@@ -1401,8 +1401,8 @@ export function getEventImagesData(params: {
 
   let startPhoto = sa?.event_start_photo || null;
   let endPhoto = sa?.event_end_photo || null;
-  let startTimestamp = sa?.event_start_time || null;
-  let endTimestamp = sa?.event_end_time || null;
+  let startTimestamp = sa?.event_start_time || (sa && startPhoto ? (sa.created_at || (sa as any).updated_at) : null);
+  let endTimestamp = sa?.event_end_time || (sa && endPhoto ? ((sa as any).updated_at || sa.created_at) : null);
 
   // Fallback to leadEquipmentHistory if sa doesn't have start/end photo
   if ((!startPhoto || !endPhoto || !startTimestamp || !endTimestamp) && leadEquipmentHistory && leadEquipmentHistory.length > 0) {

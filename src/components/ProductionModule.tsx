@@ -5086,8 +5086,45 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
     };
   };
 
+  const [operationDuration, setOperationDuration] = useState<number>(0);
+  const [slowOperationReason, setSlowOperationReason] = useState<string | null>(null);
+
+  useEffect(() => {
+    let timer: any;
+    const handleSlowNetwork = (e: Event) => {
+      const ce = e as CustomEvent;
+      setSlowOperationReason(ce.detail?.message || 'Action taking longer than expected due to unstable internet connection or server response delay.');
+    };
+    const handleRecovered = () => {
+      setSlowOperationReason(null);
+    };
+
+    window.addEventListener('erp-network-slow', handleSlowNetwork as EventListener);
+    window.addEventListener('erp-network-recovered', handleRecovered);
+
+    return () => {
+      window.removeEventListener('erp-network-slow', handleSlowNetwork as EventListener);
+      window.removeEventListener('erp-network-recovered', handleRecovered);
+    };
+  }, []);
+
   return (
-    <div id="production_module" className="space-y-6 animate-fade-in font-sans">
+    <div id="production_module" className="w-full h-full overflow-y-auto overflow-x-hidden touch-pan-y overscroll-y-auto space-y-6 animate-fade-in font-sans relative">
+      {slowOperationReason && (
+        <div className="sticky top-0 z-[99999] w-full bg-amber-500 text-zinc-950 px-4 py-2.5 text-xs font-mono font-bold tracking-wide shadow-2xl flex items-center justify-between gap-3 animate-pulse border-b-2 border-amber-600">
+          <div className="flex items-center gap-2">
+            <span className="text-base">⏳</span>
+            <span>Slow loading detected (&gt;5s): {slowOperationReason}</span>
+          </div>
+          <button 
+            type="button" 
+            onClick={() => setSlowOperationReason(null)}
+            className="text-[10px] bg-zinc-950 text-amber-300 px-2 py-1 rounded hover:bg-zinc-900 cursor-pointer font-bold"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
       
       {/* Production Dashboard Header / User Info */}
       <div className="border-b border-zinc-900 pb-5">
@@ -10310,8 +10347,8 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
 
                       {/* Compact Deliverable Assignment Table */}
                       <div className="border border-zinc-900 rounded-xl overflow-hidden bg-zinc-950">
-                        <div className="overflow-x-auto w-full">
-                          <table className="w-full text-left border-collapse min-w-max">
+                        <div className="overflow-x-auto overflow-y-hidden w-full touch-pan-x overscroll-x-contain [-webkit-overflow-scrolling:touch]">
+                          <table className="w-full text-left border-collapse min-w-[520px]">
                             <thead>
                               <tr className="bg-zinc-900/50 border-b border-zinc-900 font-mono text-[9px] text-zinc-500 uppercase tracking-wider">
                                 <th className="px-3.5 py-2 font-bold w-[35%]">Deliverable</th>
