@@ -32,9 +32,12 @@ export const GitHubPublishModal: React.FC<GitHubPublishModalProps> = ({ isOpen, 
     setResult(null);
 
     try {
+      const { getErpAuthHeaders } = await import('../utils/authHeaders');
+      const authHeaders = await getErpAuthHeaders({ 'Content-Type': 'application/json' });
       const res = await fetch('/api/github/push', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: authHeaders,
         body: JSON.stringify({
           repoUrl: repoUrl.trim(),
           token: token.trim(),

@@ -17,6 +17,7 @@ import { AddressAutocomplete } from '../AddressAutocomplete';
 import { jsPDF } from 'jspdf';
 import { SHOOT_TYPES, LocalEditableInput, parseQtyAndText, combineQtyAndText, formatListToStructuredObjects, buildStep3EventPayloads, parseTeamMembersJsonToRecord, parseDeliverablesJsonToRecord, CompactQtyItemRowProps, CompactQtyItemRow, validateAndFormatTime, getLogoBase64FromUrl, generateQuotationPdfFileName, generateQuotationPDF, highlightText, LEAD_SOURCES, SalesModuleProps } from '../SalesUtils';
 import { AddNoteModal } from '../AddNoteModal';
+import { sortSubEventsChronologically } from '../../utils/dateSortingAndFiltering';
 
 export interface SalesCustomerProfilesProps {
   [key: string]: any;
@@ -386,7 +387,7 @@ export const SalesCustomerProfiles: React.FC<SalesCustomerProfilesProps> = (prop
                                   
                                   {/* Render each event separately */}
                                   <div className="space-y-2 mt-2">
-                                    {ld.events && ld.events.length > 0 ? ld.events.map((ev, evIdx) => (
+                                    {ld.events && ld.events.length > 0 ? sortSubEventsChronologically(ld.events).map((ev, evIdx) => (
                                       <div key={ev.id || evIdx} className="bg-slate-950/40 p-2 rounded border border-slate-800/50">
                                         <div className="flex items-center gap-2 mb-1">
                                           <span className="text-[10px] text-slate-500 font-mono">📅 {ev.event_name || ev.event_type || 'Event'}</span>
@@ -447,7 +448,7 @@ export const SalesCustomerProfiles: React.FC<SalesCustomerProfilesProps> = (prop
                                   {(() => {
                                     const ordLead = leads.find(l => l.lead_id === ord.lead_id);
                                     if (ordLead && ordLead.events && ordLead.events.length > 0) {
-                                      return ordLead.events.map((ev, evIdx) => (
+                                      return sortSubEventsChronologically(ordLead.events).map((ev, evIdx) => (
                                         <div key={ev.id || evIdx} className="bg-slate-950/40 p-2 rounded border border-slate-800/50">
                                           <div className="flex items-center gap-2 mb-1">
                                             <span className="text-[10px] text-slate-500 font-mono">📅 {ev.event_name || ev.event_type || 'Event'}</span>

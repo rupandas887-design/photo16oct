@@ -12,6 +12,15 @@ interface ModuleErrorBoundaryState {
   errorMessage: string;
 }
 
+const DYNAMIC_CHUNK_RELOAD_KEY = 'erp_dynamic_chunk_reload_at';
+const DYNAMIC_CHUNK_RELOAD_COOLDOWN_MS = 20_000;
+
+function isDynamicChunkFetchError(message: string): boolean {
+  return /Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module|Loading chunk [\d\w-]+ failed|Unable to preload CSS/i.test(
+    message
+  );
+}
+
 export class ModuleErrorBoundary extends React.Component<
   ModuleErrorBoundaryProps,
   ModuleErrorBoundaryState
@@ -36,7 +45,23 @@ export class ModuleErrorBoundary extends React.Component<
   }
 
   componentDidCatch(error: unknown, errorInfo: React.ErrorInfo): void {
-    console.error(
+    const rawMessage = error instanceof Error ? error.message : String(error ?? '');
+
+    if (isDynamicChunkFetchError(rawMessage) && typeof window !== 'undefined') {
+      try {
+        const lastReload = Number(window.sessionStorage.getItem(DYNAMIC_CHUNK_RELOAD_KEY) || '0');
+        const now = Date.now();
+        if (!lastReload || now - lastReload > DYNAMIC_CHUNK_RELOAD_COOLDOWN_MS) {
+          window.sessionStorage.setItem(DYNAMIC_CHUNK_RELOAD_KEY, String(now));
+          window.location.reload();
+          return;
+        }
+      } catch {
+        // Ignore sessionStorage restrictions and fall through to manual recovery UI
+      }
+    }
+
+    console.warn(
       `[ModuleErrorBoundary:${this.props.moduleName || 'Module'}] Render error caught:`,
       error,
       errorInfo?.componentStack
@@ -50,10 +75,7 @@ export class ModuleErrorBoundary extends React.Component<
   }
 
   handleRecover = (): void => {
-    const isChunkError =
-      /Failed to fetch dynamically imported module|Importing a module script failed|Loading chunk/i.test(
-        this.state.errorMessage
-      );
+    const isChunkError = isDynamicChunkFetchError(this.state.errorMessage);
     this.setState({ hasError: false, errorMessage: '' });
     if (this.props.onReset) {
       this.props.onReset();
@@ -65,6 +87,12 @@ export class ModuleErrorBoundary extends React.Component<
 
   render() {
     if (this.state.hasError) {
+      const isChunkError = isDynamicChunkFetchError(this.state.errorMessage);
+      const displayMessage = isChunkError
+        ? 'A temporary connection interruption occurred while loading this workspace view. Click Reload Section to continue—your saved data is safe.'
+        : this.state.errorMessage ||
+          'Something went wrong while displaying this view. Your saved data is safe.';
+
       return (
         <div
           role="alert"
@@ -80,8 +108,7 @@ export class ModuleErrorBoundary extends React.Component<
               : 'This section encountered a temporary issue'}
           </h3>
           <p className="text-sm text-zinc-400 max-w-md mb-5">
-            {this.state.errorMessage ||
-              'Something went wrong while displaying this view. Your saved data is safe.'}
+            {displayMessage}
           </p>
           <button
             type="button"

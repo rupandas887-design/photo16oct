@@ -341,17 +341,6 @@ export const SalesCrmWizard: React.FC<SalesCrmWizardProps> = (props) => {
               <X className="w-4 h-4" />
             </button>
 
-            {crmToast && (
-              <div id="crm-create-toast-container" className={`mx-4 mt-4 p-3 rounded-xl shadow-lg flex items-center gap-2.5 animate-in fade-in slide-in-from-top-2 duration-200 shrink-0 ${
-                crmToast.type === 'success' 
-                  ? 'bg-emerald-950/90 border border-emerald-500/20 text-emerald-400' 
-                  : 'bg-red-950/90 border border-red-500/20 text-red-400'
-              }`}>
-                <span>{crmToast.type === 'success' ? '⚡' : '⚠️'}</span>
-                <span className="text-[11px] font-mono font-bold whitespace-pre-wrap">{crmToast.message}</span>
-              </div>
-            )}
-
             {/* Wizard Progress Bar */}
             <div className="bg-slate-955/30 px-4 sm:px-6 py-1.5 border-b border-slate-800/50 shrink-0">
               <div className="grid grid-cols-3 gap-1.5 sm:gap-3">
@@ -788,18 +777,6 @@ export const SalesCrmWizard: React.FC<SalesCrmWizardProps> = (props) => {
               </div>
             )}
 
-            {/* Custom Toast Alert */}
-            {crmToast && (
-              <div id="crm-toast-container" className={`mx-4 mt-1.5 p-1.5 rounded-lg shadow-lg flex items-center gap-2 animate-in fade-in slide-in-from-top-2 duration-200 shrink-0 ${
-                crmToast.type === 'success' 
-                  ? 'bg-emerald-950 border border-emerald-500/20 text-emerald-400' 
-                  : 'bg-red-950 border border-red-500/20 text-red-400'
-              }`}>
-                <span>{crmToast.type === 'success' ? '⚡' : '⚠️'}</span>
-                <span className="text-[10px] font-mono font-bold whitespace-pre-wrap">{crmToast.message}</span>
-              </div>
-            )}
-
             {/* Event Completion CRM Lock Banner */}
             {isCrmLocked && (
               <div className="mx-4 sm:mx-5 mt-2 p-2.5 sm:p-3 bg-amber-500/10 border border-amber-500/30 rounded-xl flex items-center gap-2.5 text-amber-300 font-mono text-xs sm:text-sm font-bold shadow-md animate-fade-in shrink-0">
@@ -1101,11 +1078,13 @@ export const SalesCrmWizard: React.FC<SalesCrmWizardProps> = (props) => {
                               {/* Event-Wise Configuration or Single Configuration */}
                               <div>
                                 {(() => {
-                                  const activeEventsList = (normalizedCrmEvents.length > 0) ? normalizedCrmEvents : normalizedCreateEvents;
+                                  const rawActiveEvents = (normalizedCrmEvents.length > 0) ? normalizedCrmEvents : normalizedCreateEvents;
+                                  const activeEventsList = sortEventsAscending(rawActiveEvents);
                                   return (activeEventsList.length > 0) ? (
                                     activeEventsList.map((event, eventIdx) => {
                                       const isMulti = activeEventsList.length > 1;
-                                      const evId = String(event.id || event.event_id || `EV-${eventIdx + 1}`);
+                                      const origIdx = rawActiveEvents.indexOf(event) >= 0 ? rawActiveEvents.indexOf(event) : eventIdx;
+                                      const evId = String(event.id || event.event_id || `EV-${origIdx + 1}`);
                                       const eventKey = `${selectedPkgId}_${evId}`;
                                       const altKey = `Custom Package_${evId}`;
                                       const customKey = `custom_package_${evId}`;

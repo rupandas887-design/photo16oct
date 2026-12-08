@@ -1,6 +1,9 @@
 import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { supabaseClient } from '../supabaseClient';
+import { cleanupRealtimeChannel } from '../utils/runtimeResilience';
+import { fetchSharedTableRows, invalidateSharedLookupCache } from '../utils/sharedLookupCache';
+import { upsertSanitizedNotifications } from '../utils/notificationDbHelper';
 import { useRole } from './RoleContext';
 import { DashboardGreetingHeader } from './DashboardGreetingHeader';
 import { jsPDF } from 'jspdf';
@@ -61,6 +64,16 @@ import { compareRecordsByDate, compareAlphanumeric } from './ui/ListSortFilter';
 import { getAllMatchingOrderIds } from './SalesUtils';
 import { DateFilterInput } from './ui/DateFilterInput';
 import { broadcastDropdownOpen } from './ui/useDropdownCoordinator';
+import { computeOperationsManagerBuckets, computeProductionManagerBuckets, getProductionDeliveryStatus } from '../utils/businessOverviewSync';
+import {
+  buildEventSortLookupContext,
+  compareByUpcomingEventDate,
+  extractChronologicalEventDateYMDs,
+  getLocalTodayYMD,
+  isWithinInclusiveDateRange,
+  normalizeDateRangeBounds,
+  normalizeToYMD,
+} from '../utils/dateSortingAndFiltering';
 
 const REPORT_MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
@@ -416,6 +429,11 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
     rawFootage = [],
     users = [],
     clientAcceptanceVerifications = [],
+    leadEquipmentHistory = [],
+    leadPackages = [],
+    quotations = [],
+    productionStaff = [],
+    getLeadCurrentStatus,
     updateOrderStage, 
     updateLead,
     updateProduction, 
@@ -586,12 +604,19 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
     return `${y}-${m}-${day}`;
   };
 
-  const [startDate, setStartDate] = useState<string>('2020-01-01');
-  const [endDate, setEndDate] = useState<string>(() => {
-    return formatYMD(new Date());
-  });
+  const [startDate, setStartDate] = useState<string>('');
+  const [endDate, setEndDate] = useState<string>('');
 
-  // Apply date preset
+  const overviewNormalizedBounds = useMemo(
+    () => (datePreset === 'all' ? { start: null, end: null } : normalizeDateRangeBounds(startDate, endDate)),
+    [datePreset, startDate, endDate]
+  );
+
+  const hasActiveOverviewDateFilter = Boolean(
+    datePreset !== 'all' && (overviewNormalizedBounds.start || overviewNormalizedBounds.end)
+  );
+
+  // Apply date preset inclusively across old and new date ranges
   const handlePresetChange = (preset: 'all' | 'today' | 'this_month' | 'last_month' | 'last_3_months' | 'this_year' | 'custom') => {
     setDatePreset(preset);
     const today = new Date();
@@ -611,70 +636,72 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
       setStartDate(firstDay);
       setEndDate(lastDay);
     } else if (preset === 'last_3_months') {
-      const firstDay = formatYMD(new Date(today.getFullYear(), today.getMonth() - 3, 1));
-      const lastDay = formatYMD(new Date(today.getFullYear(), today.getMonth(), 0));
+      const firstDay = formatYMD(new Date(today.getFullYear(), today.getMonth() - 2, 1));
+      const lastDay = formatYMD(new Date(today.getFullYear(), today.getMonth() + 1, 0));
       setStartDate(firstDay);
       setEndDate(lastDay);
     } else if (preset === 'this_year') {
       const firstDayOfYear = formatYMD(new Date(today.getFullYear(), 0, 1));
+      const lastDayOfYear = formatYMD(new Date(today.getFullYear(), 11, 31));
       setStartDate(firstDayOfYear);
-      setEndDate(todayStr);
+      setEndDate(lastDayOfYear);
     } else if (preset === 'all') {
-      setStartDate('2020-01-01');
-      setEndDate(todayStr);
+      setStartDate('');
+      setEndDate('');
     }
   };
 
-  // Filter orders based on active date range
+  // Filter & sort orders based on active inclusive date range (earliest upcoming event date at top, null/empty at bottom)
   const filteredOrders = useMemo(() => {
-    return orders.filter(order => {
-      const dateToCheck = order.created_at ? order.created_at.split('T')[0] : order.event_date;
-      if (datePreset === 'all') return true;
-      if (!startDate || !endDate) return true;
-      return dateToCheck >= startDate && dateToCheck <= endDate;
-    });
-  }, [orders, startDate, endDate, datePreset]);
+    const todayYMD = getLocalTodayYMD();
+    return orders
+      .filter(order => {
+        if (datePreset === 'all' || (!overviewNormalizedBounds.start && !overviewNormalizedBounds.end)) return true;
+        const dateToCheck = order.event_date || order.created_at;
+        return isWithinInclusiveDateRange(dateToCheck, overviewNormalizedBounds.start, overviewNormalizedBounds.end);
+      })
+      .sort((a, b) => compareByUpcomingEventDate(a, b, { todayYMD }));
+  }, [orders, overviewNormalizedBounds, datePreset]);
 
   const filteredLeads = useMemo(() => {
-    return leads.filter(lead => {
-      const dateToCheck = lead.created_date || lead.created_at?.split('T')[0] || '';
-      if (datePreset === 'all') return true;
-      if (!startDate || !endDate) return true;
-      return dateToCheck >= startDate && dateToCheck <= endDate;
-    });
-  }, [leads, startDate, endDate, datePreset]);
+    const todayYMD = getLocalTodayYMD();
+    return leads
+      .filter(lead => {
+        if (datePreset === 'all' || (!overviewNormalizedBounds.start && !overviewNormalizedBounds.end)) return true;
+        const dateToCheck = lead.created_date || lead.created_at || lead.event_date || '';
+        return isWithinInclusiveDateRange(dateToCheck, overviewNormalizedBounds.start, overviewNormalizedBounds.end);
+      })
+      .sort((a, b) => compareByUpcomingEventDate(a, b, { todayYMD }));
+  }, [leads, overviewNormalizedBounds, datePreset]);
 
   const filteredOperations = useMemo(() => {
     return operations.filter(op => {
-      const dateToCheck = op.created_at ? op.created_at.split('T')[0] : '';
-      if (datePreset === 'all') return true;
-      if (!startDate || !endDate) return true;
-      return dateToCheck >= startDate && dateToCheck <= endDate;
+      if (datePreset === 'all' || (!overviewNormalizedBounds.start && !overviewNormalizedBounds.end)) return true;
+      const dateToCheck = op.event_date || op.created_at || '';
+      return isWithinInclusiveDateRange(dateToCheck, overviewNormalizedBounds.start, overviewNormalizedBounds.end);
     });
-  }, [operations, startDate, endDate, datePreset]);
+  }, [operations, overviewNormalizedBounds, datePreset]);
 
   const filteredProduction = useMemo(() => {
     return production.filter(prod => {
-      const dateToCheck = prod.created_at ? prod.created_at.split('T')[0] : '';
-      if (datePreset === 'all') return true;
-      if (!startDate || !endDate) return true;
-      return dateToCheck >= startDate && dateToCheck <= endDate;
+      if (datePreset === 'all' || (!overviewNormalizedBounds.start && !overviewNormalizedBounds.end)) return true;
+      const dateToCheck = prod.event_date || prod.created_at || '';
+      return isWithinInclusiveDateRange(dateToCheck, overviewNormalizedBounds.start, overviewNormalizedBounds.end);
     });
-  }, [production, startDate, endDate, datePreset]);
+  }, [production, overviewNormalizedBounds, datePreset]);
 
   const [unlockRequests, setUnlockRequests] = useState<any[]>([]);
 
   useEffect(() => {
     if (!supabaseClient) return;
 
-    const fetchUnlockRequests = async () => {
-      const { data, error } = await supabaseClient
-        .from('unlock_requests')
-        .select('*')
-        .eq('request_status', 'Pending');
+    let isMounted = true;
+    const fetchUnlockRequests = async (forceRefresh = false) => {
+      const { data, error } = await fetchSharedTableRows(supabaseClient, 'unlock_requests', { forceRefresh });
         
-      if (!error && data) {
-        const normalized = data.map((r: any) => ({
+      if (isMounted && !error && data) {
+        const pendingRows = data.filter((r: any) => (r.request_status || r.status || 'Pending') === 'Pending');
+        const normalized = pendingRows.map((r: any) => ({
           ...r,
           status: r.request_status || r.status || 'Pending',
           reason: r.request_reason || r.reason || '',
@@ -685,17 +712,21 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
       }
     };
 
-    fetchUnlockRequests();
+    fetchUnlockRequests(false);
 
     const channel = supabaseClient
-      .channel('rt-unlock_requests')
+      .channel('rt-unlock_requests-owner')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'unlock_requests' }, () => {
-        fetchUnlockRequests();
+        invalidateSharedLookupCache('unlock_requests');
+        if (isMounted) {
+          fetchUnlockRequests(true);
+        }
       })
       .subscribe();
 
     return () => {
-      supabaseClient.removeChannel(channel);
+      isMounted = false;
+      void cleanupRealtimeChannel(supabaseClient, channel);
     };
   }, []);
 
@@ -835,7 +866,8 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
       }
     });
 
-    return Array.from(candidatesMap.values()).sort((a, b) => compareRecordsByDate(a, b, 'latest'));
+    const todayYMD = getLocalTodayYMD();
+    return Array.from(candidatesMap.values()).sort((a, b) => compareByUpcomingEventDate(a, b, { todayYMD }));
   }, [orders, production, leads, payments]);
 
   // KPI Metrics Calculation for Overview
@@ -1066,21 +1098,20 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
       }
     });
 
-    // Date range filtering helper
+    // Inclusive date range filtering helper
     const isWithinDate = (dateStr?: string) => {
-      if (datePreset === 'all' || (!startDate && !endDate)) return true;
-      if (!dateStr) return true;
-      const cleanDate = dateStr.split('T')[0];
-      if (startDate && cleanDate < startDate) return false;
-      if (endDate && cleanDate > endDate) return false;
-      return true;
+      if (datePreset === 'all' || (!overviewNormalizedBounds.start && !overviewNormalizedBounds.end)) return true;
+      return isWithinInclusiveDateRange(dateStr, overviewNormalizedBounds.start, overviewNormalizedBounds.end);
     };
 
-    return Array.from(itemMap.values()).filter(item => {
-      const d = item.created_at || item.event_date || '';
-      return isWithinDate(d);
-    });
-  }, [leads, orders, operations, production, startDate, endDate, datePreset]);
+    const todayYMD = getLocalTodayYMD();
+    return Array.from(itemMap.values())
+      .filter(item => {
+        const d = item.event_date || item.created_at || '';
+        return isWithinDate(d);
+      })
+      .sort((a, b) => compareByUpcomingEventDate(a, b, { todayYMD }));
+  }, [leads, orders, operations, production, overviewNormalizedBounds, datePreset]);
 
   // Dedicated Production Projects Pipeline with Strict Event-Level Isolation and Zero Operations Data
   const productionProjects = useMemo(() => {
@@ -1323,21 +1354,20 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
       }
     });
 
-    // Date range filtering helper
+    // Inclusive date range filtering helper
     const isWithinDate = (dateStr?: string) => {
-      if (datePreset === 'all' || (!startDate && !endDate)) return true;
-      if (!dateStr) return true;
-      const cleanDate = dateStr.split('T')[0];
-      if (startDate && cleanDate < startDate) return false;
-      if (endDate && cleanDate > endDate) return false;
-      return true;
+      if (datePreset === 'all' || (!overviewNormalizedBounds.start && !overviewNormalizedBounds.end)) return true;
+      return isWithinInclusiveDateRange(dateStr, overviewNormalizedBounds.start, overviewNormalizedBounds.end);
     };
 
-    return projectItems.filter(item => {
-      const d = item.delivery_date || item.event_date || item.created_at || '';
-      return isWithinDate(d);
-    });
-  }, [production, orders, leads, editorAssignments, startDate, endDate, datePreset]);
+    const todayYMD = getLocalTodayYMD();
+    return projectItems
+      .filter(item => {
+        const d = item.event_date || item.delivery_date || item.created_at || '';
+        return isWithinDate(d);
+      })
+      .sort((a, b) => compareByUpcomingEventDate(a, b, { todayYMD }));
+  }, [production, orders, leads, editorAssignments, overviewNormalizedBounds, datePreset]);
 
   const boCardsData = useMemo(() => {
     // SALES
@@ -1468,14 +1498,10 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
       return null;
     };
 
-    // Date range filtering helper
+    // Inclusive date range filtering helper
     const isWithinDate = (dateStr?: string | null) => {
-      if (datePreset === 'all' || (!startDate && !endDate)) return true;
-      if (!dateStr) return true;
-      const cleanDate = dateStr.split('T')[0];
-      if (startDate && cleanDate < startDate) return false;
-      if (endDate && cleanDate > endDate) return false;
-      return true;
+      if (datePreset === 'all' || (!overviewNormalizedBounds.start && !overviewNormalizedBounds.end)) return true;
+      return isWithinInclusiveDateRange(dateStr, overviewNormalizedBounds.start, overviewNormalizedBounds.end);
     };
 
     const opsEventEndList: any[] = [];
@@ -1649,6 +1675,33 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
       return true;
     };
 
+    const opsManagerBuckets = computeOperationsManagerBuckets({
+      orders: filteredOrders,
+      leads,
+      operations,
+      production,
+      staffAssignments,
+      leadEquipmentHistory,
+      leadPackages,
+      getLeadCurrentStatus,
+    });
+
+    const prodManagerBuckets = computeProductionManagerBuckets({
+      orders,
+      leads,
+      operations,
+      production,
+      rawFootage,
+      editorAssignments,
+      quotations,
+      productionStaff,
+      staff,
+      statusHistory,
+      datePreset,
+      startDate: overviewNormalizedBounds.start || '',
+      endDate: overviewNormalizedBounds.end || '',
+    });
+
     const prodTotal = productionProjects;
     const prodPending = productionProjects.filter(isPendingProject);
     const prodInProgress = productionProjects.filter(isInProgressProject);
@@ -1659,15 +1712,25 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
       salesTotalLeads, salesConverted, salesLost, salesFollowup,
       opsNew, opsCompleted, opsUpcoming, opsScheduled, opsAll,
       opsEventEnd: opsEventEndList,
-      // Production - 5 standardized production-only metrics
+      // Operations Manager Dashboard synced 5 cards
+      opsNewProjectArrived: opsManagerBuckets.newProjectArrived,
+      opsAssignedCrew: opsManagerBuckets.assignedCrew,
+      opsEventStarted: opsManagerBuckets.eventStarted,
+      opsEventEnded: opsManagerBuckets.eventEnded,
+      opsFootageHandover: opsManagerBuckets.footageHandover,
+      // Production Manager Dashboard synced 5 cards
+      prodNewProjectReceived: prodManagerBuckets.newProjectReceived,
+      prodEditingStarted: prodManagerBuckets.editingStarted,
+      prodCustomerReview: prodManagerBuckets.customerReview,
+      prodEditingCompleted: prodManagerBuckets.editingCompleted,
+      prodClientAcceptance: prodManagerBuckets.clientAcceptance,
+      prodProjectOverdue: prodManagerBuckets.projectOverdue,
+      // Production - 5 standardized production-only metrics & backwards-compatible aliases
       prodTotal, prodPending, prodInProgress, prodCompleted, prodOverdue,
-      // Aliases for backwards compatibility
       prodNew: prodPending,
-      prodEditingCompleted: prodCompleted,
-      prodClientAcceptance: prodCompleted,
       prodAll: prodTotal
     };
-  }, [unifiedPipeline, productionProjects, orders, leads, operations, production, staffAssignments, rawFootage, startDate, endDate, datePreset]);
+  }, [unifiedPipeline, productionProjects, filteredOrders, orders, leads, operations, production, staffAssignments, rawFootage, leadEquipmentHistory, leadPackages, quotations, productionStaff, staff, editorAssignments, statusHistory, getLeadCurrentStatus, overviewNormalizedBounds, datePreset]);
 
   // Unified pending payment records matching Sales Dashboard Payment Pending exactly
   const allPendingRecords = useMemo(() => {
@@ -1718,7 +1781,13 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
       return boCardsData.salesFollowup;
     }
 
-    // OPERATIONS CARDS
+    // OPERATIONS CARDS (Manager Dashboard Synced + Backwards-Compatible Aliases)
+    if (selectedCard === 'ops_new_project') return boCardsData.opsNewProjectArrived;
+    if (selectedCard === 'ops_assigned_crew') return boCardsData.opsAssignedCrew;
+    if (selectedCard === 'ops_event_started') return boCardsData.opsEventStarted;
+    if (selectedCard === 'ops_event_ended') return boCardsData.opsEventEnded;
+    if (selectedCard === 'ops_footage_handover') return boCardsData.opsFootageHandover;
+
     if (selectedCard === 'ops_event_end') {
       return boCardsData.opsEventEnd;
     }
@@ -1730,15 +1799,20 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
         : boCardsData.opsAll;
     }
 
-    // PRODUCTION CARDS
+    // PRODUCTION CARDS (Manager Dashboard Synced + Backwards-Compatible Aliases)
+    if (selectedCard === 'prod_new_project_received') return boCardsData.prodNewProjectReceived;
+    if (selectedCard === 'prod_editing_started') return boCardsData.prodEditingStarted;
+    if (selectedCard === 'prod_customer_review') return boCardsData.prodCustomerReview;
+    if (selectedCard === 'prod_editing_completed') return boCardsData.prodEditingCompleted;
+    if (selectedCard === 'prod_project_overdue') return boCardsData.prodProjectOverdue;
+    if (selectedCard === 'prod_client_acceptance') return boCardsData.prodClientAcceptance;
+
     if (
       selectedCard === 'prod_total' ||
       selectedCard === 'prod_pending' ||
       selectedCard === 'prod_new' ||
       selectedCard === 'prod_inprogress' ||
       selectedCard === 'prod_completed' ||
-      selectedCard === 'prod_editing_completed' ||
-      selectedCard === 'prod_client_acceptance' ||
       selectedCard === 'prod_overdue' ||
       selectedCard === 'overview_prod' ||
       selectedCard === 'overview_acceptance'
@@ -1746,7 +1820,7 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
       return selectedCard === 'prod_total' ? boCardsData.prodTotal
         : (selectedCard === 'prod_pending' || selectedCard === 'prod_new') ? boCardsData.prodPending
         : selectedCard === 'prod_inprogress' ? boCardsData.prodInProgress
-        : (selectedCard === 'prod_completed' || selectedCard === 'prod_editing_completed' || selectedCard === 'prod_client_acceptance' || selectedCard === 'overview_acceptance') ? boCardsData.prodCompleted
+        : (selectedCard === 'prod_completed' || selectedCard === 'overview_acceptance') ? boCardsData.prodCompleted
         : selectedCard === 'prod_overdue' ? boCardsData.prodOverdue
         : boCardsData.prodTotal;
     }
@@ -1811,12 +1885,30 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
       )
     };
 
+    const modalEventSortCtx = buildEventSortLookupContext({ leads, orders });
+    const renderChronologicalEventDates = (item: any, className = 'font-mono text-zinc-400 text-xs') => {
+      const ymds = extractChronologicalEventDateYMDs(item, modalEventSortCtx);
+      if (ymds.length > 1) {
+        return (
+          <div className={`flex flex-col gap-0.5 ${className}`}>
+            {ymds.map((d, idx) => (
+              <span key={`${d}-${idx}`}>{formatDateDDMMYY(d)}</span>
+            ))}
+          </div>
+        );
+      }
+      if (ymds.length === 1) {
+        return <span className={className}>{formatDateDDMMYY(ymds[0])}</span>;
+      }
+      return <span className={className}>{item.event_date ? formatDateDDMMYY(item.event_date) : 'N/A'}</span>;
+    };
+
     const baseOrderCols = [
       { key: 'order_id', label: 'Order ID', render: (item: any) => <span className="font-mono text-zinc-400">{item.order_id || item.lead_id}</span> },
       { key: 'customer_name', label: 'Customer Name', render: (item: any) => <span className="font-bold text-white">{item.customer_name}</span> },
       { key: 'custom_event_name', label: 'Event Name', render: (item: any) => <span className="text-zinc-200">{item.custom_event_name || item.event_type || 'Photography'}</span> },
       { key: 'assigned_staff', label: 'Assigned Staff', render: (item: any) => <AssignedStaffDropdown orderId={item.order_id || item.orderId} leadId={item.lead_id || item.leadId} lead={item.rawLead} order={item.rawOrder} /> },
-      { key: 'event_date', label: 'Event Date', render: (item: any) => <span className="font-mono text-zinc-400">{item.event_date ? formatDateDDMMYY(item.event_date) : 'N/A'}</span> }
+      { key: 'event_date', label: 'Event Date', render: (item: any) => renderChronologicalEventDates(item, 'font-mono text-zinc-400') }
     ];
 
     const baseLeadCols = [
@@ -1829,7 +1921,7 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
         </div>
       )},
       { key: 'custom_event_name', label: 'Event / Type', render: (item: any) => <span className="text-zinc-300">{item.custom_event_name || 'Event'}</span> },
-      { key: 'event_date', label: 'Event Date', render: (item: any) => <span className="font-mono text-zinc-400 text-xs">{item.event_date ? formatDateDDMMYY(item.event_date) : 'N/A'}</span> },
+      { key: 'event_date', label: 'Event Date', render: (item: any) => renderChronologicalEventDates(item, 'font-mono text-zinc-400 text-xs') },
       { key: 'assigned_staff', label: 'Assigned Staff', render: (item: any) => {
         const matchedLead = item.rawLead || leads.find(l => l.lead_id === item.lead_id || (item.order_id && l.order_id === item.order_id));
         const matchedOrder = item.rawOrder || orders.find(o => (item.order_id && o.order_id === item.order_id) || (item.lead_id && o.lead_id === item.lead_id));
@@ -1880,7 +1972,7 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
       { key: 'order_id', label: 'Order ID', render: (item: any) => <span className="font-mono text-zinc-300 font-bold">{item.order_id || 'N/A'}</span> },
       { key: 'customer_name', label: 'Customer Name', render: (item: any) => <span className="font-bold text-white">{item.customer_name}</span> },
       { key: 'custom_event_name', label: 'Event / Shoot Type', render: (item: any) => <span className="text-zinc-200">{item.custom_event_name}</span> },
-      { key: 'event_date', label: 'Shoot Date', render: (item: any) => <span className="font-mono text-zinc-400 text-xs">{item.event_date ? formatDateDDMMYY(item.event_date) : 'N/A'}</span> },
+      { key: 'event_date', label: 'Shoot Date', render: (item: any) => renderChronologicalEventDates(item, 'font-mono text-zinc-400 text-xs') },
       { key: 'assigned_staff', label: 'Assigned Staff', render: (item: any) => <AssignedStaffDropdown leadId={item.lead_id} orderId={item.order_id} lead={item.rawLead} order={item.rawOrder} /> },
       { key: 'current_status', label: 'Status', render: (item: any) => (
         <span className={`px-2 py-0.5 rounded-lg border font-bold font-mono text-[10px] ${
@@ -2039,6 +2131,41 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
 
     if (selectedCard && (selectedCard.startsWith('sales_') || selectedCard === 'overview_sales')) return [...baseLeadCols, actionCol];
     if (selectedCard && (selectedCard.startsWith('ops_') || selectedCard === 'overview_ops')) return [...baseOpsCols, actionCol];
+    if (selectedCard === 'prod_project_overdue') {
+      const deliveryStatusCol = {
+        key: 'delivery_status',
+        label: 'Delivery Status',
+        render: (item: any) => {
+          const info = item.delivery_status
+            ? { label: item.delivery_status, tone: item.delivery_status_tone }
+            : getProductionDeliveryStatus({
+                prod: item.rawProd || item,
+                order: item.rawOrder,
+                displayStatus: item.prod_status || item.current_status,
+                deliveryDate: item.delivery_date,
+                assignedEditorsText: item.assigned_editor || item.editor,
+              });
+          const badgeCls =
+            info.tone === 'overdue'
+              ? 'bg-red-500/10 text-red-400 border-red-500/20 font-bold'
+              : info.tone === 'due_soon'
+              ? 'bg-yellow-500/10 text-yellow-400 border-yellow-500/20 font-bold'
+              : info.tone === 'on_time'
+              ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20 font-bold'
+              : info.tone === 'pending'
+              ? 'bg-zinc-900/50 text-zinc-400 border-zinc-700 font-bold'
+              : info.tone === 'completed'
+              ? 'bg-zinc-800/70 text-zinc-400 border-zinc-700 font-bold'
+              : 'bg-zinc-900 text-zinc-500 border-zinc-800';
+          return (
+            <span className={`px-2 py-0.5 rounded-lg border font-mono text-[10px] whitespace-nowrap ${badgeCls}`}>
+              {info.label}
+            </span>
+          );
+        },
+      };
+      return [...baseProdCols.slice(0, 5), deliveryStatusCol, ...baseProdCols.slice(5), actionCol];
+    }
     if (selectedCard && (selectedCard.startsWith('prod_') || selectedCard === 'overview_prod' || selectedCard === 'overview_acceptance')) return [...baseProdCols, actionCol];
     if (selectedCard === 'overview_closed') return [...baseOrderCols, { key: 'current_stage', label: 'Status', render: () => <span className="px-2.5 py-1 rounded-lg bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 font-bold font-mono text-[10px]">Closed & Completed</span> }, finalImageOrderCol, actionCol];
 
@@ -2058,6 +2185,11 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
       case 'sales_total_lost': return { title: 'Total Leads Lost', totalLabel: 'Lost Leads Count', totalValue: `${modalData.length}`, accentColor: 'rose' as const, filterDescription: 'Leads whose status has been marked as Lost.' };
       case 'sales_quotation_followup': return { title: 'Total Quotation Follow-up', totalLabel: 'Follow-up Count', totalValue: `${modalData.length}`, accentColor: 'amber' as const, filterDescription: 'Leads requiring active quotation follow-up.' };
 
+      case 'ops_new_project': return { title: 'New Project Arrived', totalLabel: 'New Projects Count', totalValue: `${modalData.length}`, accentColor: 'blue' as const, filterDescription: 'Confirmed orders awaiting crew allocation or stage progression in Operations.' };
+      case 'ops_assigned_crew': return { title: 'Assigned Crew', totalLabel: 'Assigned Crew Count', totalValue: `${modalData.length}`, accentColor: 'purple' as const, filterDescription: 'Projects with rostered crew awaiting event start.' };
+      case 'ops_event_started': return { title: 'Event Started', totalLabel: 'Active Events Count', totalValue: `${modalData.length}`, accentColor: 'blue' as const, filterDescription: 'Projects where shoot operations are currently live on-site.' };
+      case 'ops_event_ended': return { title: 'Event Ended', totalLabel: 'Event Ended Count', totalValue: `${modalData.length}`, accentColor: 'purple' as const, filterDescription: 'Projects where shoot execution has wrapped and is awaiting footage handover.' };
+      case 'ops_footage_handover': return { title: 'Footage Handover', totalLabel: 'Handover Count', totalValue: `${modalData.length}`, accentColor: 'rose' as const, filterDescription: 'Projects at footage handover / drive upload stage awaiting verification.' };
       case 'ops_new': return { title: 'Total New Projects (Operations)', totalLabel: 'New Projects Count', totalValue: `${modalData.length}`, accentColor: 'blue' as const, filterDescription: 'New incoming shoot assignments requiring operational planning and crew deployment.' };
       case 'ops_completed': return { title: 'Total Completed Shoot Projects', totalLabel: 'Completed Count', totalValue: `${modalData.length}`, accentColor: 'emerald' as const, filterDescription: 'Shoot assignments successfully completed on location.' };
       case 'ops_upcoming': return { title: 'Total Upcoming Shoots', totalLabel: 'Upcoming Count', totalValue: `${modalData.length}`, accentColor: 'blue' as const, filterDescription: 'Scheduled shoots with future event dates.' };
@@ -2065,13 +2197,17 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
       case 'ops_event_end': return { title: 'Event End Details', totalLabel: 'Total Events Reached Event End / Passed', totalValue: `${modalData.length}`, accentColor: 'purple' as const, filterDescription: 'Detailed view of events whose event end date has passed or have reached the Event End stage/status in Operations.' };
       case 'overview_ops': return { title: 'Operations Pipeline Breakdown', totalLabel: 'Total Operations Count', totalValue: `${modalData.length}`, accentColor: 'blue' as const, filterDescription: 'Comprehensive overview of all operations tasks and event shoots.' };
 
+      case 'prod_new_project_received': return { title: 'New Project Received', totalLabel: 'New Projects Count', totalValue: `${modalData.length}`, accentColor: 'blue' as const, filterDescription: 'Verified raw footage projects ready for editing and editor allocation.' };
+      case 'prod_editing_started': return { title: 'Editing Started', totalLabel: 'Active Editing Count', totalValue: `${modalData.length}`, accentColor: 'purple' as const, filterDescription: 'Projects actively in editing or internal QC review.' };
+      case 'prod_customer_review': return { title: 'Customer Review', totalLabel: 'Customer Review Count', totalValue: `${modalData.length}`, accentColor: 'amber' as const, filterDescription: 'Projects sent for client feedback or undergoing requested revisions.' };
+      case 'prod_editing_completed': return { title: 'Editing Completed', totalLabel: 'Editing Completed Count', totalValue: `${modalData.length}`, accentColor: 'emerald' as const, filterDescription: 'Projects where master cuts and editing deliverables are completed.' };
+      case 'prod_project_overdue': return { title: 'Project Overdue', totalLabel: 'Overdue Projects Count', totalValue: `${modalData.length}`, accentColor: 'rose' as const, filterDescription: 'Projects where editing work is past the target delivery deadline and not yet completed.' };
+      case 'prod_client_acceptance': return { title: 'Client Acceptance', totalLabel: 'Client Acceptance Count', totalValue: `${modalData.length}`, accentColor: 'blue' as const, filterDescription: 'Projects approved by client, delivered, or closed.' };
       case 'prod_total': return { title: 'Total Production Projects', totalLabel: 'Total Projects Count', totalValue: `${modalData.length}`, accentColor: 'purple' as const, filterDescription: 'All post-production projects across all editing workflows.' };
       case 'prod_pending':
       case 'prod_new': return { title: 'Pending Production Projects', totalLabel: 'Pending Projects Count', totalValue: `${modalData.length}`, accentColor: 'amber' as const, filterDescription: 'Production projects awaiting editor allocation or editing start.' };
       case 'prod_inprogress': return { title: 'Total In Progress Editing', totalLabel: 'In Progress Count', totalValue: `${modalData.length}`, accentColor: 'orange' as const, filterDescription: 'Projects actively being edited, reviewed, or revised by production staff.' };
       case 'prod_completed':
-      case 'prod_editing_completed':
-      case 'prod_client_acceptance':
       case 'overview_acceptance': return { title: 'Total Completed Production Projects', totalLabel: 'Completed Count', totalValue: `${modalData.length}`, accentColor: 'emerald' as const, filterDescription: 'Projects where post-production editing is completed, delivered, or approved.' };
       case 'prod_overdue': return { title: 'Overdue Production Projects', totalLabel: 'Overdue Count', totalValue: `${modalData.length}`, accentColor: 'rose' as const, filterDescription: 'Projects whose expected delivery date has passed and are not yet completed.' };
       case 'overview_prod': return { title: 'Production Overview Breakdown', totalLabel: 'Total Production Count', totalValue: `${modalData.length}`, accentColor: 'purple' as const, filterDescription: 'Comprehensive overview of deliverables across all editing phases.' };
@@ -2179,19 +2315,24 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
         })());
 
         unlockOps.push((async () => {
-          const { error: ntfErr } = await supabaseClient.from('notifications').insert({
-            notification_id: `NTF-${Math.floor(Math.random() * 100000)}`,
-            title: "Quotation Unlocked",
-            message: `Your request to unlock quotation for ${request.customer_name || 'lead'} (${effectiveLeadId}) has been approved.`,
-            notification_type: 'Alert',
-            read_status: false,
-            is_read: false,
-            recipient_role: 'Sales Team',
-            recipient_user_id: request.sales_staff_id || request.requested_by_user_id || null,
-            project_id: effectiveOrderId || effectiveLeadId
-          });
-          if (ntfErr) {
-            console.warn("[DEBUG handleApproveUnlock] notification insert warning:", ntfErr.message);
+          const res = await upsertSanitizedNotifications(
+            supabaseClient,
+            [
+              {
+                notification_id: `NTF-${Math.floor(Math.random() * 100000)}`,
+                title: "Quotation Unlocked",
+                message: `Your request to unlock quotation for ${request.customer_name || 'lead'} (${effectiveLeadId}) has been approved.`,
+                notification_type: 'Alert',
+                is_read: false,
+                recipient_role: 'Sales Team',
+                recipient_user_id: request.sales_staff_id || request.requested_by_user_id || null,
+                project_id: effectiveOrderId || effectiveLeadId,
+              },
+            ],
+            { currentUser, ignoreDuplicates: false }
+          );
+          if (res.error) {
+            console.warn("[DEBUG handleApproveUnlock] notification upsert warning:", res.error);
           }
         })());
       }
@@ -2279,17 +2420,22 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
 
         const [updRes] = await Promise.all([
           reqQuery,
-          supabaseClient.from('notifications').insert({
-            notification_id: `NTF-${Math.floor(Math.random() * 100000)}`,
-            title: "Quotation Unlock Rejected",
-            message: `Your request to unlock quotation for ${request.customer_name || 'lead'} (${targetLeadId}) was rejected.`,
-            notification_type: 'Alert',
-            read_status: false,
-            is_read: false,
-            recipient_role: 'Sales Team',
-            recipient_user_id: request.sales_staff_id || request.requested_by_user_id || null,
-            project_id: targetOrderId || targetLeadId
-          })
+          upsertSanitizedNotifications(
+            supabaseClient,
+            [
+              {
+                notification_id: `NTF-${Math.floor(Math.random() * 100000)}`,
+                title: "Quotation Unlock Rejected",
+                message: `Your request to unlock quotation for ${request.customer_name || 'lead'} (${targetLeadId}) was rejected.`,
+                notification_type: 'Alert',
+                is_read: false,
+                recipient_role: 'Sales Team',
+                recipient_user_id: request.sales_staff_id || request.requested_by_user_id || null,
+                project_id: targetOrderId || targetLeadId,
+              },
+            ],
+            { currentUser, ignoreDuplicates: false }
+          )
         ]);
         if (updRes?.error) throw new Error(`Supabase error rejecting unlock request: ${updRes.error.message}`);
       }
@@ -2520,56 +2666,99 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
               </p>
             </div>
 
-            {/* Filter toggle button */}
-            <button
-              onClick={() => setShowFilters(!showFilters)}
-              className={`flex items-center gap-1.5 px-3 py-1.5 bg-zinc-900 hover:bg-zinc-850 border rounded-xl text-xs font-bold transition-all cursor-pointer ${
-                showFilters ? 'border-amber-500/40 text-amber-400 bg-amber-500/5' : 'border-zinc-800 text-zinc-400'
-              }`}
-            >
-              <Filter className="w-3.5 h-3.5" />
-              <span>Filter</span>
-            </button>
+            {/* Active Filter Badge + Filter Toggle + Reset */}
+            <div className="flex flex-wrap items-center gap-2">
+              {hasActiveOverviewDateFilter && (
+                <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-300 text-xs font-mono">
+                  <CalendarIcon className="w-3.5 h-3.5 text-amber-400" />
+                  <span>
+                    {datePreset === 'this_month'
+                      ? 'This Month'
+                      : datePreset === 'last_month'
+                      ? 'Last Month'
+                      : datePreset === 'last_3_months'
+                      ? 'Last 3 Months'
+                      : datePreset === 'this_year'
+                      ? 'This Year'
+                      : datePreset === 'today'
+                      ? 'Today'
+                      : 'Custom'}:{' '}
+                    {overviewNormalizedBounds.start ? formatDateDDMMYY(overviewNormalizedBounds.start) : 'Any'} –{' '}
+                    {overviewNormalizedBounds.end ? formatDateDDMMYY(overviewNormalizedBounds.end) : 'Any'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handlePresetChange('all')}
+                    className="ml-0.5 hover:text-white cursor-pointer"
+                    title="Clear date filter"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {hasActiveOverviewDateFilter && (
+                <button
+                  type="button"
+                  onClick={() => handlePresetChange('all')}
+                  className="flex items-center gap-1 px-2.5 py-1.5 bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 rounded-xl text-xs font-mono font-bold text-amber-400 hover:text-amber-300 transition-all cursor-pointer"
+                  title="Reset Overview Date Filter"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  <span>Reset</span>
+                </button>
+              )}
+
+              <button
+                onClick={() => setShowFilters(!showFilters)}
+                className={`flex items-center gap-1.5 px-3 py-1.5 bg-zinc-900 hover:bg-zinc-850 border rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                  showFilters || hasActiveOverviewDateFilter ? 'border-amber-500/40 text-amber-400 bg-amber-500/5' : 'border-zinc-800 text-zinc-400'
+                }`}
+              >
+                <Filter className="w-3.5 h-3.5" />
+                <span>Filter</span>
+              </button>
+            </div>
           </div>
 
           {/* Collapsible Date Filter Bar */}
           {showFilters && (
             <div className="bg-zinc-950/40 border border-zinc-900 p-4 rounded-2xl flex flex-wrap items-center justify-between gap-3 animate-fade-in shadow-inner">
               <div className="flex flex-wrap items-center gap-2">
-                <div className="flex bg-zinc-900 p-1 rounded-xl border border-zinc-800 text-xs font-mono">
+                <div className="flex flex-wrap bg-zinc-900 p-1 rounded-xl border border-zinc-800 text-xs font-mono">
                   <button
                     onClick={() => handlePresetChange('this_month')}
-                    className={`px-2.5 py-1 rounded-lg transition-all ${datePreset === 'this_month' ? 'bg-amber-500 text-black font-bold' : 'text-zinc-400 hover:text-white'}`}
+                    className={`px-2.5 py-1 rounded-lg transition-all cursor-pointer ${datePreset === 'this_month' ? 'bg-amber-500 text-black font-bold' : 'text-zinc-400 hover:text-white'}`}
                   >
                     This Month
                   </button>
                   <button
                     onClick={() => handlePresetChange('last_month')}
-                    className={`px-2.5 py-1 rounded-lg transition-all ${datePreset === 'last_month' ? 'bg-amber-500 text-black font-bold' : 'text-zinc-400 hover:text-white'}`}
+                    className={`px-2.5 py-1 rounded-lg transition-all cursor-pointer ${datePreset === 'last_month' ? 'bg-amber-500 text-black font-bold' : 'text-zinc-400 hover:text-white'}`}
                   >
                     Last Month
                   </button>
                   <button
                     onClick={() => handlePresetChange('last_3_months')}
-                    className={`px-2.5 py-1 rounded-lg transition-all ${datePreset === 'last_3_months' ? 'bg-amber-500 text-black font-bold' : 'text-zinc-400 hover:text-white'}`}
+                    className={`px-2.5 py-1 rounded-lg transition-all cursor-pointer ${datePreset === 'last_3_months' ? 'bg-amber-500 text-black font-bold' : 'text-zinc-400 hover:text-white'}`}
                   >
                     Last 3 Months
                   </button>
                   <button
                     onClick={() => handlePresetChange('this_year')}
-                    className={`px-2.5 py-1 rounded-lg transition-all ${datePreset === 'this_year' ? 'bg-amber-500 text-black font-bold' : 'text-zinc-400 hover:text-white'}`}
+                    className={`px-2.5 py-1 rounded-lg transition-all cursor-pointer ${datePreset === 'this_year' ? 'bg-amber-500 text-black font-bold' : 'text-zinc-400 hover:text-white'}`}
                   >
                     This Year
                   </button>
                   <button
                     onClick={() => handlePresetChange('all')}
-                    className={`px-2.5 py-1 rounded-lg transition-all ${datePreset === 'all' ? 'bg-amber-500 text-black font-bold' : 'text-zinc-400 hover:text-white'}`}
+                    className={`px-2.5 py-1 rounded-lg transition-all cursor-pointer ${datePreset === 'all' ? 'bg-amber-500 text-black font-bold' : 'text-zinc-400 hover:text-white'}`}
                   >
                     All Time
                   </button>
                   <button
                     onClick={() => setDatePreset('custom')}
-                    className={`px-2.5 py-1 rounded-lg transition-all ${datePreset === 'custom' ? 'bg-amber-500 text-black font-bold' : 'text-zinc-400 hover:text-white'}`}
+                    className={`px-2.5 py-1 rounded-lg transition-all cursor-pointer ${datePreset === 'custom' ? 'bg-amber-500 text-black font-bold' : 'text-zinc-400 hover:text-white'}`}
                   >
                     Custom
                   </button>
@@ -2580,7 +2769,10 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
                     <div className="w-32">
                       <DateFilterInput
                         value={startDate}
-                        onChange={setStartDate}
+                        onChange={(val) => {
+                          setStartDate(val);
+                          setDatePreset('custom');
+                        }}
                         className="bg-zinc-900 border border-zinc-800 rounded-lg px-2.5 py-1 text-zinc-200 text-xs"
                       />
                     </div>
@@ -2588,7 +2780,10 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
                     <div className="w-32">
                       <DateFilterInput
                         value={endDate}
-                        onChange={setEndDate}
+                        onChange={(val) => {
+                          setEndDate(val);
+                          setDatePreset('custom');
+                        }}
                         className="bg-zinc-900 border border-zinc-800 rounded-lg px-2.5 py-1 text-zinc-200 text-xs"
                       />
                     </div>
@@ -2597,12 +2792,25 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
               </div>
 
               {/* Active Date Range Display */}
-              <div className="flex items-center gap-1.5 text-xs font-mono text-zinc-400 bg-zinc-900/60 border border-zinc-800/80 px-3 py-1.5 rounded-xl">
-                <CalendarIcon className="w-3.5 h-3.5 text-amber-400" />
-                <span className="text-zinc-500 font-bold uppercase text-[10px]">Active Range:</span>
-                <span className="text-zinc-200 font-bold">
-                  {datePreset === 'all' ? 'All Time' : `${formatDateDDMMYY(startDate)} – ${formatDateDDMMYY(endDate)}`}
-                </span>
+              <div className="flex items-center gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-mono text-zinc-400 bg-zinc-900/60 border border-zinc-800/80 px-3 py-1.5 rounded-xl">
+                  <CalendarIcon className="w-3.5 h-3.5 text-amber-400" />
+                  <span className="text-zinc-500 font-bold uppercase text-[10px]">Active Range:</span>
+                  <span className="text-zinc-200 font-bold">
+                    {!hasActiveOverviewDateFilter
+                      ? 'All Time'
+                      : `${overviewNormalizedBounds.start ? formatDateDDMMYY(overviewNormalizedBounds.start) : 'Any'} – ${overviewNormalizedBounds.end ? formatDateDDMMYY(overviewNormalizedBounds.end) : 'Any'}`}
+                  </span>
+                </div>
+                {hasActiveOverviewDateFilter && (
+                  <button
+                    type="button"
+                    onClick={() => handlePresetChange('all')}
+                    className="px-2.5 py-1.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-xs font-mono font-bold text-rose-400 hover:text-rose-300 cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                )}
               </div>
             </div>
           )}
@@ -2658,49 +2866,54 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
               <h3 className="text-xs font-black font-mono tracking-wider text-blue-400 uppercase">Operations Performance</h3>
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
                 <CameraLensStatsCard
-                  label="Total New Projects"
-                  val={boCardsData.opsNew.length}
-                  theme="blue"
-                  trendText="Awaiting Allocation"
-                  lensLabel="PRIME 24mm"
-                  chartPoints={[6, 10, 8, 14, 12, 18, 16]}
-                  onClick={() => setSelectedCard('ops_new')}
-                />
-                <CameraLensStatsCard
-                  label="Total Completed Shoot Projects"
-                  val={boCardsData.opsCompleted.length}
-                  theme="green"
-                  trendText="Shoots Wrapped"
-                  lensLabel="PRIME 50mm"
-                  chartPoints={[14, 18, 22, 28, 32, 38, 42]}
-                  onClick={() => setSelectedCard('ops_completed')}
-                />
-                <CameraLensStatsCard
-                  label="Total Upcoming Shoots"
-                  val={boCardsData.opsUpcoming.length}
+                  label="New Project Arrived"
+                  val={boCardsData.opsNewProjectArrived.length}
                   theme="cyan"
-                  trendText="Scheduled Fleet"
-                  lensLabel="TELE 135mm"
-                  chartPoints={[8, 12, 10, 16, 14, 20, 19]}
-                  onClick={() => setSelectedCard('ops_upcoming')}
+                  trendText="New"
+                  subText="OPS MONITOR"
+                  lensLabel="NEW PROJECT ARRIVED"
+                  chartPoints={[5, 12, 8, 15, 10, 20, boCardsData.opsNewProjectArrived.length || 5]}
+                  onClick={() => setSelectedCard('ops_new_project')}
                 />
                 <CameraLensStatsCard
-                  label="Total Scheduled"
-                  val={boCardsData.opsScheduled.length}
-                  theme="indigo"
-                  trendText="Crew Assigned"
-                  lensLabel="ZOOM 24-70"
-                  chartPoints={[10, 14, 12, 18, 16, 22, 21]}
-                  onClick={() => setSelectedCard('ops_scheduled')}
-                />
-                <CameraLensStatsCard
-                  label="Event End"
-                  val={boCardsData.opsEventEnd.length}
+                  label="Assigned Crew"
+                  val={boCardsData.opsAssignedCrew.length}
                   theme="purple"
-                  trendText="Shoots Ended"
-                  lensLabel="APO 85mm"
-                  chartPoints={[12, 16, 14, 20, 18, 24, boCardsData.opsEventEnd.length || 22]}
-                  onClick={() => setSelectedCard('ops_event_end')}
+                  trendText="Rostered"
+                  subText="OPS MONITOR"
+                  lensLabel="ASSIGNED CREW"
+                  chartPoints={[10, 18, 14, 25, 20, 31, boCardsData.opsAssignedCrew.length || 5]}
+                  onClick={() => setSelectedCard('ops_assigned_crew')}
+                />
+                <CameraLensStatsCard
+                  label="Event Started"
+                  val={boCardsData.opsEventStarted.length}
+                  theme="cyan"
+                  trendText="Live On-Site"
+                  subText="OPS MONITOR"
+                  lensLabel="EVENT STARTED"
+                  chartPoints={[5, 9, 7, 14, 11, 16, boCardsData.opsEventStarted.length || 5]}
+                  onClick={() => setSelectedCard('ops_event_started')}
+                />
+                <CameraLensStatsCard
+                  label="Event Ended"
+                  val={boCardsData.opsEventEnded.length}
+                  theme="purple"
+                  trendText="Wrapped"
+                  subText="OPS MONITOR"
+                  lensLabel="EVENT ENDED"
+                  chartPoints={[8, 15, 12, 20, 16, 25, boCardsData.opsEventEnded.length || 5]}
+                  onClick={() => setSelectedCard('ops_event_ended')}
+                />
+                <CameraLensStatsCard
+                  label="Footage Handover"
+                  val={boCardsData.opsFootageHandover.length}
+                  theme="red"
+                  trendText="Drive Upload"
+                  subText="OPS MONITOR"
+                  lensLabel="FOOTAGE HANDOVER"
+                  chartPoints={[2, 4, 1, 5, 3, 6, boCardsData.opsFootageHandover.length || 2]}
+                  onClick={() => setSelectedCard('ops_footage_handover')}
                 />
               </div>
             </div>
@@ -2710,49 +2923,54 @@ export const BusinessOwnerDashboard: React.FC<BusinessOwnerDashboardProps> = ({
               <h3 className="text-xs font-black font-mono tracking-wider text-pink-400 uppercase">Production Overview</h3>
               <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
                 <CameraLensStatsCard
-                  label="Total Production Projects"
-                  val={boCardsData.prodTotal.length}
+                  label="New Project Received"
+                  val={boCardsData.prodNewProjectReceived.length}
+                  theme="blue"
+                  trendText="Ready Ingest"
+                  subText="AF focus"
+                  lensLabel="AF-BLUE 50"
+                  chartPoints={[4, 12, 8, 16, 12, 22, boCardsData.prodNewProjectReceived.length || 5]}
+                  onClick={() => setSelectedCard('prod_new_project_received')}
+                />
+                <CameraLensStatsCard
+                  label="Editing Started"
+                  val={boCardsData.prodEditingStarted.length}
                   theme="purple"
-                  trendText="All Deliverables"
-                  lensLabel="PROD-ALL 35"
-                  chartPoints={[5, 9, 7, 13, 11, 17, boCardsData.prodTotal.length || 15]}
-                  onClick={() => setSelectedCard('prod_total')}
+                  trendText="Active Cutting"
+                  subText="AF focus"
+                  lensLabel="V-EDIT 35"
+                  chartPoints={[15, 10, 19, 14, 22, 18, boCardsData.prodEditingStarted.length || 5]}
+                  onClick={() => setSelectedCard('prod_editing_started')}
                 />
                 <CameraLensStatsCard
-                  label="Pending Production Projects"
-                  val={boCardsData.prodPending.length}
-                  theme="amber"
-                  trendText="Awaiting Editor"
-                  lensLabel="PEND-28"
-                  chartPoints={[4, 7, 5, 10, 8, 12, boCardsData.prodPending.length || 6]}
-                  onClick={() => setSelectedCard('prod_pending')}
+                  label="Customer Review"
+                  val={boCardsData.prodCustomerReview.length}
+                  theme="gold"
+                  trendText="Client Feedback"
+                  subText="AF focus"
+                  lensLabel="QC-GOLD 24"
+                  chartPoints={[5, 9, 7, 14, 11, 16, boCardsData.prodCustomerReview.length || 5]}
+                  onClick={() => setSelectedCard('prod_customer_review')}
                 />
                 <CameraLensStatsCard
-                  label="In Progress"
-                  val={boCardsData.prodInProgress.length}
-                  theme="orange"
-                  trendText="Active Editing"
-                  lensLabel="V-EDIT 50"
-                  chartPoints={[8, 14, 11, 19, 16, 24, boCardsData.prodInProgress.length || 22]}
-                  onClick={() => setSelectedCard('prod_inprogress')}
-                />
-                <CameraLensStatsCard
-                  label="Completed"
-                  val={boCardsData.prodCompleted.length}
+                  label="Editing Completed"
+                  val={boCardsData.prodEditingCompleted.length}
                   theme="green"
-                  trendText="Delivered & Closed"
-                  lensLabel="MASTER 85"
-                  chartPoints={[12, 16, 14, 22, 20, 26, boCardsData.prodCompleted.length || 28]}
-                  onClick={() => setSelectedCard('prod_completed')}
+                  trendText="Master Cuts"
+                  subText="AF focus"
+                  lensLabel="M-GREEN 85"
+                  chartPoints={[8, 15, 12, 20, 16, 25, boCardsData.prodEditingCompleted.length || 5]}
+                  onClick={() => setSelectedCard('prod_editing_completed')}
                 />
                 <CameraLensStatsCard
-                  label="Overdue Projects"
-                  val={boCardsData.prodOverdue.length}
+                  label="Project Overdue"
+                  val={boCardsData.prodProjectOverdue.length}
                   theme="red"
-                  trendText="Past Due Date"
-                  lensLabel="ALERT 100"
-                  chartPoints={[2, 4, 3, 6, 5, 8, boCardsData.prodOverdue.length]}
-                  onClick={() => setSelectedCard('prod_overdue')}
+                  trendText="Delayed Editing"
+                  subText="AF focus"
+                  lensLabel="OVERDUE"
+                  chartPoints={[2, 4, 3, 6, 5, 8, boCardsData.prodProjectOverdue.length]}
+                  onClick={() => setSelectedCard('prod_project_overdue')}
                 />
               </div>
             </div>
@@ -3838,10 +4056,11 @@ const LeadsReportSection: React.FC<LeadsReportSectionProps> = ({ leads, onOpenNo
   const [leadsStartDate, setLeadsStartDate] = useState(() => {
     const d = new Date();
     d.setMonth(d.getMonth() - 6);
-    return d.toISOString().split('T')[0];
+    return getLocalTodayYMD(d);
   });
-  const [leadsEndDate, setLeadsEndDate] = useState(() => new Date().toISOString().split('T')[0]);
+  const [leadsEndDate, setLeadsEndDate] = useState(() => getLocalTodayYMD());
   const [selectedLeadStages, setSelectedLeadStages] = useState<string[]>([]);
+  const [hasInitializedStages, setHasInitializedStages] = useState(false);
   const [selectedLeadEventType, setSelectedLeadEventType] = useState<string>('all');
   const [leadSearchTerm, setLeadSearchTerm] = useState('');
   const [showStageFilterDropdown, setShowStageFilterDropdown] = useState(false);
@@ -3899,10 +4118,11 @@ const LeadsReportSection: React.FC<LeadsReportSectionProps> = ({ leads, onOpenNo
   }, [leads]);
 
   useEffect(() => {
-    if (allLeadStages.length > 0 && selectedLeadStages.length === 0) {
+    if (allLeadStages.length > 0 && !hasInitializedStages) {
       setSelectedLeadStages(allLeadStages);
+      setHasInitializedStages(true);
     }
-  }, [allLeadStages]);
+  }, [allLeadStages, hasInitializedStages]);
 
   const allLeadEventTypes = useMemo(() => {
     const et = new Set<string>();
@@ -3912,33 +4132,59 @@ const LeadsReportSection: React.FC<LeadsReportSectionProps> = ({ leads, onOpenNo
     return Array.from(et);
   }, [leads]);
 
+  const leadsNormalizedBounds = useMemo(
+    () => normalizeDateRangeBounds(leadsStartDate, leadsEndDate),
+    [leadsStartDate, leadsEndDate]
+  );
+
+  const isStageSubsetActive = allLeadStages.length > 0 && selectedLeadStages.length < allLeadStages.length;
+  const hasActiveLeadsReportFilters = Boolean(
+    leadsNormalizedBounds.start ||
+    leadsNormalizedBounds.end ||
+    selectedLeadEventType !== 'all' ||
+    isStageSubsetActive ||
+    leadSearchTerm.trim()
+  );
+
+  const handleResetLeadsReportFilters = () => {
+    setLeadsStartDate('');
+    setLeadsEndDate('');
+    setSelectedLeadEventType('all');
+    setSelectedLeadStages(allLeadStages);
+    setLeadSearchTerm('');
+  };
+
   const filteredLeadsReport = useMemo(() => {
-    return leads.filter(l => {
-      const dateVal = (l.created_date || l.created_at || '').split('T')[0];
-      if (leadsStartDate && leadsEndDate && dateVal) {
-        if (dateVal < leadsStartDate || dateVal > leadsEndDate) return false;
-      }
+    const todayYMD = getLocalTodayYMD();
+    return leads
+      .filter(l => {
+        if (leadsNormalizedBounds.start || leadsNormalizedBounds.end) {
+          if (!isWithinInclusiveDateRange(l.created_date || l.created_at, leadsNormalizedBounds.start, leadsNormalizedBounds.end)) {
+            return false;
+          }
+        }
 
-      const stage = l.status || l.current_status || 'New';
-      if (selectedLeadStages.length > 0 && !selectedLeadStages.includes(stage)) {
-        return false;
-      }
+        const stage = l.status || l.current_status || 'New';
+        if (hasInitializedStages && !selectedLeadStages.includes(stage)) {
+          return false;
+        }
 
-      if (selectedLeadEventType !== 'all' && l.event_type !== selectedLeadEventType) {
-        return false;
-      }
+        if (selectedLeadEventType !== 'all' && l.event_type !== selectedLeadEventType) {
+          return false;
+        }
 
-      if (leadSearchTerm) {
-        const term = leadSearchTerm.toLowerCase();
-        const nameMatch = (l.customer_name || '').toLowerCase().includes(term);
-        const mobileMatch = (l.mobile || '').toLowerCase().includes(term);
-        const idMatch = (l.lead_id || '').toLowerCase().includes(term);
-        if (!nameMatch && !mobileMatch && !idMatch) return false;
-      }
+        if (leadSearchTerm.trim()) {
+          const term = leadSearchTerm.trim().toLowerCase();
+          const nameMatch = (l.customer_name || '').toLowerCase().includes(term);
+          const mobileMatch = (l.mobile || '').toLowerCase().includes(term);
+          const idMatch = (l.lead_id || '').toLowerCase().includes(term);
+          if (!nameMatch && !mobileMatch && !idMatch) return false;
+        }
 
-      return true;
-    }).sort((a, b) => compareRecordsByDate(a, b, 'latest'));
-  }, [leads, leadsStartDate, leadsEndDate, selectedLeadStages, selectedLeadEventType, leadSearchTerm]);
+        return true;
+      })
+      .sort((a, b) => compareByUpcomingEventDate(a, b, { todayYMD }));
+  }, [leads, leadsNormalizedBounds, hasInitializedStages, selectedLeadStages, selectedLeadEventType, leadSearchTerm]);
 
   const handleDownloadCSV = () => {
     if (filteredLeadsReport.length === 0) {
@@ -4314,6 +4560,88 @@ const LeadsReportSection: React.FC<LeadsReportSectionProps> = ({ leads, onOpenNo
           </div>
         </div>
 
+        {/* Active Filter Badges & Reset Button */}
+        {hasActiveLeadsReportFilters && (
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-zinc-800/80">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[10px] font-mono font-bold uppercase tracking-wider text-zinc-400 flex items-center gap-1 mr-1">
+                <Filter className="w-3 h-3 text-cyan-400" />
+                <span>Active Filters:</span>
+              </span>
+
+              {(leadsNormalizedBounds.start || leadsNormalizedBounds.end) && (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[11px] font-mono">
+                  <span>
+                    Date: {leadsNormalizedBounds.start ? formatDateDDMMYY(leadsNormalizedBounds.start) : 'Any'} – {leadsNormalizedBounds.end ? formatDateDDMMYY(leadsNormalizedBounds.end) : 'Any'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLeadsStartDate('');
+                      setLeadsEndDate('');
+                    }}
+                    className="hover:text-white cursor-pointer"
+                    title="Clear date filter"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              )}
+
+              {selectedLeadEventType !== 'all' && (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-cyan-500/10 border border-cyan-500/30 text-cyan-300 text-[11px] font-mono">
+                  <span>Event: {selectedLeadEventType}</span>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedLeadEventType('all')}
+                    className="hover:text-white cursor-pointer"
+                    title="Clear event type filter"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              )}
+
+              {isStageSubsetActive && (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-indigo-500/10 border border-indigo-500/30 text-indigo-300 text-[11px] font-mono">
+                  <span>Stages: {selectedLeadStages.length}/{allLeadStages.length}</span>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedLeadStages(allLeadStages)}
+                    className="hover:text-white cursor-pointer"
+                    title="Select all lead stages"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              )}
+
+              {leadSearchTerm.trim() && (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-[11px] font-mono">
+                  <span>Search: &ldquo;{leadSearchTerm.trim()}&rdquo;</span>
+                  <button
+                    type="button"
+                    onClick={() => setLeadSearchTerm('')}
+                    className="hover:text-white cursor-pointer"
+                    title="Clear search"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={handleResetLeadsReportFilters}
+              className="inline-flex items-center gap-1 text-xs font-mono font-bold text-amber-400 hover:text-amber-300 underline cursor-pointer"
+            >
+              <RefreshCw className="w-3 h-3" />
+              <span>Reset Filters</span>
+            </button>
+          </div>
+        )}
+
       </div>
 
       {/* Leads Table Card */}
@@ -4410,90 +4738,37 @@ interface RevenuePaymentSummarySectionProps {
   production: Production[];
 }
 
-// Helper to normalize any event date format to standard YYYY-MM-DD without timezone shifts
 const normalizeEventDateToYYYYMMDD = (dateVal: any): string | null => {
-  if (!dateVal) return null;
-  if (dateVal instanceof Date) {
-    if (isNaN(dateVal.getTime())) return null;
-    const y = dateVal.getFullYear();
-    const m = String(dateVal.getMonth() + 1).padStart(2, '0');
-    const d = String(dateVal.getDate()).padStart(2, '0');
-    return `${y}-${m}-${d}`;
-  }
-
-  const rawStr = String(dateVal).trim();
-  if (!rawStr || rawStr === 'undefined' || rawStr === 'null' || rawStr === '—' || rawStr === '-' || rawStr === 'N/A' || rawStr === 'TBD') {
-    return null;
-  }
-
-  // 1. ISO string with T (e.g. "2026-09-22T00:00:00.000Z")
-  if (rawStr.includes('T')) {
-    const isoPart = rawStr.split('T')[0].trim();
-    if (/^\d{4}-\d{2}-\d{2}$/.test(isoPart)) {
-      return isoPart;
-    }
-  }
-
-  // 2. Format like "22 Sep 2026" or "22-Sep-2026" or "22 September 2026"
-  const MONTHS: Record<string, string> = {
-    jan: '01', feb: '02', mar: '03', apr: '04', may: '05', jun: '06',
-    jul: '07', aug: '08', sep: '09', oct: '10', nov: '11', dec: '12',
-    january: '01', february: '02', march: '03', april: '04', june: '06',
-    july: '07', august: '08', september: '09', october: '10', november: '11', december: '12'
-  };
-  const dMmmYMatch = rawStr.match(/^(\d{1,2})[\/\-\.\s]+([a-zA-Z]{3,9})[\/\-\.\s]+(\d{2,4})/);
-  if (dMmmYMatch) {
-    const day = dMmmYMatch[1].padStart(2, '0');
-    const mKey = dMmmYMatch[2].toLowerCase();
-    const month = MONTHS[mKey] || MONTHS[mKey.slice(0, 3)] || '01';
-    let year = dMmmYMatch[3];
-    if (year.length === 2) year = '20' + year;
-    return `${year}-${month}-${day}`;
-  }
-
-  // 3. Format like "2026-09-22" or "2026/09/22" or "2026.09.22"
-  const ymdMatch = rawStr.match(/^(\d{4})[\/\-\.](\d{1,2})[\/\-\.](\d{1,2})/);
-  if (ymdMatch) {
-    const year = ymdMatch[1];
-    const month = ymdMatch[2].padStart(2, '0');
-    const day = ymdMatch[3].padStart(2, '0');
-    return `${year}-${month}-${day}`;
-  }
-
-  // 4. Format like "22/09/2026" or "22-09-2026" or "22.09.2026"
-  const dmyMatch = rawStr.match(/^(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{4})/);
-  if (dmyMatch) {
-    const day = dmyMatch[1].padStart(2, '0');
-    const month = dmyMatch[2].padStart(2, '0');
-    const year = dmyMatch[3];
-    return `${year}-${month}-${day}`;
-  }
-
-  // Fallback to Date object parsing
-  try {
-    const d = new Date(rawStr);
-    if (!isNaN(d.getTime())) {
-      const y = d.getFullYear();
-      const m = String(d.getMonth() + 1).padStart(2, '0');
-      const day = String(d.getDate()).padStart(2, '0');
-      return `${y}-${m}-${day}`;
-    }
-  } catch (_) {}
-
-  return null;
+  return normalizeToYMD(dateVal);
 };
 
 const isDateInRange = (dateStr: string | null, start: string | null, end: string | null): boolean => {
-  if (!dateStr) return false;
-  if (start && dateStr < start) return false;
-  if (end && dateStr > end) return false;
-  return true;
+  return isWithinInclusiveDateRange(dateStr, start, end);
 };
 
-const getPeriodDates = (period: 'this_month' | 'last_month' | 'last_3_months') => {
+type RevenueSummaryPeriod = 'this_month' | 'last_month' | 'last_3_months' | 'this_year' | 'all' | 'custom';
+
+const getPeriodDates = (period: RevenueSummaryPeriod) => {
   const now = new Date();
   const year = now.getFullYear();
   const month = now.getMonth();
+
+  const formatDate = (d: Date) => {
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  };
+
+  if (period === 'all') {
+    return { startDate: '', endDate: '' };
+  }
+  if (period === 'this_year') {
+    return {
+      startDate: `${year}-01-01`,
+      endDate: `${year}-12-31`,
+    };
+  }
 
   let startYear = year;
   let startMonth = month;
@@ -4527,13 +4802,6 @@ const getPeriodDates = (period: 'this_month' | 'last_month' | 'last_3_months') =
   const startDateObj = new Date(startYear, startMonth, 1);
   const endDateObj = new Date(endYear, endMonth + 1, 0);
 
-  const formatDate = (d: Date) => {
-    const y = d.getFullYear();
-    const m = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
-    return `${y}-${m}-${day}`;
-  };
-
   return {
     startDate: formatDate(startDateObj),
     endDate: formatDate(endDateObj)
@@ -4552,8 +4820,12 @@ const getPeriodLabel = (period: string) => {
     const m2 = new Date(now.getFullYear(), now.getMonth() - 2, 1);
     const m1 = new Date(now.getFullYear(), now.getMonth() - 1, 1);
     return `LAST 3 MONTHS — ${monthNames[m2.getMonth()].toUpperCase()} + ${monthNames[m1.getMonth()].toUpperCase()} + ${monthNames[now.getMonth()].toUpperCase()} ${now.getFullYear()}`;
+  } else if (period === 'this_year') {
+    return `THIS YEAR — ${now.getFullYear()}`;
+  } else if (period === 'all') {
+    return 'ALL TIME';
   }
-  return 'SELECTED PERIOD';
+  return 'CUSTOM DATE RANGE';
 };
 
 const RevenuePaymentSummarySection: React.FC<RevenuePaymentSummarySectionProps> = ({
@@ -4564,11 +4836,12 @@ const RevenuePaymentSummarySection: React.FC<RevenuePaymentSummarySectionProps> 
 }) => {
   const { paymentHistory } = useRole();
   const [searchTerm, setSearchTerm] = useState('');
-  const [selectedPeriod, setSelectedPeriod] = useState<'this_month' | 'last_month' | 'last_3_months'>('this_month');
+  const [selectedPeriod, setSelectedPeriod] = useState<RevenueSummaryPeriod>('this_month');
   const [startDate, setStartDate] = useState(() => getPeriodDates('this_month').startDate);
   const [endDate, setEndDate] = useState(() => getPeriodDates('this_month').endDate);
 
   useEffect(() => {
+    if (selectedPeriod === 'custom') return;
     const { startDate: s, endDate: e } = getPeriodDates(selectedPeriod);
     setStartDate(s);
     setEndDate(e);
@@ -4623,10 +4896,33 @@ const RevenuePaymentSummarySection: React.FC<RevenuePaymentSummarySectionProps> 
     });
   }, [orders, leads, payments, paymentHistory, production]);
 
-  // Base filtered by Search & Event Date & Payment Tab (used for KPI card totals)
+  const revenueNormalizedBounds = useMemo(
+    () => (selectedPeriod === 'all' ? { start: null, end: null } : normalizeDateRangeBounds(startDate, endDate)),
+    [selectedPeriod, startDate, endDate]
+  );
+
+  const hasActiveRevenueFilters = Boolean(
+    revenueNormalizedBounds.start ||
+    revenueNormalizedBounds.end ||
+    searchTerm.trim() ||
+    selectedCard ||
+    paymentTab !== 'all'
+  );
+
+  const handleResetRevenueFilters = () => {
+    setSearchTerm('');
+    setSelectedCard(null);
+    setPaymentTab('all');
+    setSelectedPeriod('all');
+    setStartDate('');
+    setEndDate('');
+  };
+
+  // Base filtered by Search & inclusive Event Date & Payment Tab (used for KPI card totals)
   const baseFiltered = useMemo(() => {
-    const startNorm = normalizeEventDateToYYYYMMDD(startDate);
-    const endNorm = normalizeEventDateToYYYYMMDD(endDate);
+    const startNorm = revenueNormalizedBounds.start;
+    const endNorm = revenueNormalizedBounds.end;
+    const todayYMD = getLocalTodayYMD();
 
     const matched = records.map(r => {
       // 1. Search text match
@@ -4637,21 +4933,19 @@ const RevenuePaymentSummarySection: React.FC<RevenuePaymentSummarySectionProps> 
         r.eventName.toLowerCase().includes(searchTerm.toLowerCase()) ||
         (r.events && r.events.some((ev: any) => (ev.event_name || ev.event_type || '').toLowerCase().includes(searchTerm.toLowerCase())));
 
-      // 2. Strict Event Date Only filter
+      // 2. Inclusive Event Date filter (supports both old & new date ranges)
       let matchDate = true;
       let matchingEvents: any[] = r.events || [];
 
       if (startNorm || endNorm) {
         matchingEvents = (r.events || []).filter((ev: any) => {
           const evDate = ev.event_date || ev.event_start_date || ev.reporting_date;
-          const normalized = normalizeEventDateToYYYYMMDD(evDate);
-          return isDateInRange(normalized, startNorm, endNorm);
+          return isWithinInclusiveDateRange(evDate, startNorm, endNorm);
         });
 
         // If events array had no dates, fallback to top-level eventDate
         if (matchingEvents.length === 0 && (!r.events || r.events.length === 0 || !r.events[0]?.event_date)) {
-          const topLevelDateNorm = normalizeEventDateToYYYYMMDD(r.eventDate);
-          const topLevelMatch = isDateInRange(topLevelDateNorm, startNorm, endNorm);
+          const topLevelMatch = isWithinInclusiveDateRange(r.eventDate, startNorm, endNorm);
           if (topLevelMatch) {
             matchingEvents = r.events || [];
             matchDate = true;
@@ -4663,7 +4957,6 @@ const RevenuePaymentSummarySection: React.FC<RevenuePaymentSummarySectionProps> 
         }
 
         // CRITICAL: Any record with payments waiting for approval MUST ALWAYS be visible for Business Owner approval
-        // and must NOT be excluded by date range filters!
         if (r.hasPendingApproval) {
           matchDate = true;
           if (matchingEvents.length === 0) {
@@ -4690,15 +4983,9 @@ const RevenuePaymentSummarySection: React.FC<RevenuePaymentSummarySectionProps> 
       };
     }).filter(Boolean) as (typeof records[0] & { matchingEvents: any[] })[];
 
-    return matched.sort((a, b) => {
-      const timeA = getOrderCreationOrUpdateTimestamp(a);
-      const timeB = getOrderCreationOrUpdateTimestamp(b);
-      if (timeA !== timeB) {
-        return timeB - timeA;
-      }
-      return compareAlphanumeric(b.orderId, a.orderId);
-    });
-  }, [records, searchTerm, startDate, endDate, paymentTab]);
+    // Sort Order rows so earliest upcoming event date appears at top and null/empty event dates at bottom
+    return matched.sort((a, b) => compareByUpcomingEventDate(a, b, { todayYMD }));
+  }, [records, searchTerm, revenueNormalizedBounds, paymentTab]);
 
   // Totals for summary header
   const totalRevSum = useMemo(() => baseFiltered.reduce((s, r) => s + r.totalRevenue, 0), [baseFiltered]);
@@ -5127,18 +5414,33 @@ const RevenuePaymentSummarySection: React.FC<RevenuePaymentSummarySectionProps> 
         <div className="flex flex-wrap items-center gap-2">
           <select
             value={selectedPeriod}
-            onChange={(e) => setSelectedPeriod(e.target.value as any)}
+            onChange={(e) => setSelectedPeriod(e.target.value as RevenueSummaryPeriod)}
             className="bg-zinc-900 border border-zinc-800 text-amber-400 font-mono text-xs font-bold rounded-xl px-3 py-1.5 focus:outline-none focus:border-amber-500 cursor-pointer"
           >
             <option value="this_month">THIS MONTH</option>
             <option value="last_month">LAST MONTH</option>
             <option value="last_3_months">LAST 3 MONTHS</option>
+            <option value="this_year">THIS YEAR</option>
+            <option value="all">ALL TIME</option>
+            <option value="custom">CUSTOM RANGE</option>
           </select>
+
+          {hasActiveRevenueFilters && (
+            <button
+              type="button"
+              onClick={handleResetRevenueFilters}
+              className="flex items-center gap-1 px-2.5 py-1.5 bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 rounded-xl text-xs font-mono font-bold text-amber-400 hover:text-amber-300 transition-all cursor-pointer"
+              title="Reset all Revenue & Payment Summary filters"
+            >
+              <RefreshCw className="w-3 h-3" />
+              <span>Reset</span>
+            </button>
+          )}
 
           <button
             onClick={() => setShowFilters(!showFilters)}
             className={`flex items-center gap-1.5 px-3 py-1.5 bg-zinc-900 hover:bg-zinc-850 border rounded-xl text-xs font-bold transition-all cursor-pointer ${
-              showFilters ? 'border-amber-500/40 text-amber-400 bg-amber-500/5' : 'border-zinc-800 text-zinc-400'
+              showFilters || hasActiveRevenueFilters ? 'border-amber-500/40 text-amber-400 bg-amber-500/5' : 'border-zinc-800 text-zinc-400'
             }`}
           >
             <Filter className="w-3.5 h-3.5" />
@@ -5146,6 +5448,95 @@ const RevenuePaymentSummarySection: React.FC<RevenuePaymentSummarySectionProps> 
           </button>
         </div>
       </div>
+
+      {/* Active Filter Badges Bar for Revenue & Payment Summary */}
+      {hasActiveRevenueFilters && (
+        <div className="bg-zinc-950/70 border border-zinc-850 rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-[10px] font-mono font-bold uppercase tracking-wider text-zinc-400 flex items-center gap-1 mr-1">
+              <Filter className="w-3 h-3 text-amber-400" />
+              <span>Active Filters:</span>
+            </span>
+
+            {(revenueNormalizedBounds.start || revenueNormalizedBounds.end) && (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[11px] font-mono">
+                <span>
+                  {selectedPeriod === 'this_month'
+                    ? 'This Month'
+                    : selectedPeriod === 'last_month'
+                    ? 'Last Month'
+                    : selectedPeriod === 'last_3_months'
+                    ? 'Last 3 Months'
+                    : selectedPeriod === 'this_year'
+                    ? 'This Year'
+                    : 'Custom Range'}:{' '}
+                  {revenueNormalizedBounds.start ? formatDateDDMMYY(revenueNormalizedBounds.start) : 'Any'} –{' '}
+                  {revenueNormalizedBounds.end ? formatDateDDMMYY(revenueNormalizedBounds.end) : 'Any'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedPeriod('all');
+                    setStartDate('');
+                    setEndDate('');
+                  }}
+                  className="hover:text-white cursor-pointer"
+                  title="Clear date range filter"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </span>
+            )}
+
+            {searchTerm.trim() && (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-[11px] font-mono">
+                <span>Search: &ldquo;{searchTerm.trim()}&rdquo;</span>
+                <button
+                  type="button"
+                  onClick={() => setSearchTerm('')}
+                  className="hover:text-white cursor-pointer"
+                  title="Clear search filter"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </span>
+            )}
+
+            {selectedCard && (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-blue-500/10 border border-blue-500/30 text-blue-300 text-[11px] font-mono">
+                <span>
+                  Card:{' '}
+                  {selectedCard === 'summary_revenue'
+                    ? 'Total Revenue'
+                    : selectedCard === 'summary_payment'
+                    ? 'Payment Received'
+                    : selectedCard === 'summary_outstanding'
+                    ? 'Outstanding'
+                    : selectedCard === 'summary_completed'
+                    ? 'Completed'
+                    : 'Closed Orders'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSelectedCard(null)}
+                  className="hover:text-white cursor-pointer"
+                  title="Clear selected card filter"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </span>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={handleResetRevenueFilters}
+            className="text-xs font-mono font-bold text-rose-400 hover:text-rose-300 underline cursor-pointer"
+          >
+            Clear All
+          </button>
+        </div>
+      )}
 
       {/* Revenue & Payment Summary Filter & Export Panel (scoped strictly to this Revenue section) */}
       {showFilters && (
@@ -5196,7 +5587,14 @@ const RevenuePaymentSummarySection: React.FC<RevenuePaymentSummarySectionProps> 
               <div className="w-32">
                 <DateFilterInput
                   value={startDate}
-                  onChange={setStartDate}
+                  onChange={(val) => {
+                    setStartDate(val);
+                    if (val || endDate) {
+                      setSelectedPeriod('custom');
+                    } else {
+                      setSelectedPeriod('all');
+                    }
+                  }}
                   className="bg-zinc-900 border border-zinc-800 rounded-xl px-2.5 py-1 text-zinc-200 text-xs"
                 />
               </div>
@@ -5204,7 +5602,14 @@ const RevenuePaymentSummarySection: React.FC<RevenuePaymentSummarySectionProps> 
               <div className="w-32">
                 <DateFilterInput
                   value={endDate}
-                  onChange={setEndDate}
+                  onChange={(val) => {
+                    setEndDate(val);
+                    if (val || startDate) {
+                      setSelectedPeriod('custom');
+                    } else {
+                      setSelectedPeriod('all');
+                    }
+                  }}
                   className="bg-zinc-900 border border-zinc-800 rounded-xl px-2.5 py-1 text-zinc-200 text-xs"
                 />
               </div>
@@ -5494,7 +5899,7 @@ const RevenuePaymentSummarySection: React.FC<RevenuePaymentSummarySectionProps> 
                             const fullOrder = orders.find(o => o.order_id === r.orderId || o.lead_id === r.leadId) || r;
                             setSelectedPaymentHistoryOrder(fullOrder);
                           }}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 text-xs font-mono font-bold transition-all cursor-pointer shadow-sm"
+                          className="hidden items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 text-xs font-mono font-bold transition-all cursor-pointer shadow-sm"
                           title="View Payment Details & Approval"
                         >
                           <History className="w-3.5 h-3.5" />

@@ -148,7 +148,7 @@ export const UpdatePaymentModal: React.FC<UpdatePaymentModalProps> = ({
 
     const maxAllowed = currentRecord ? currentRecord.remainingAmount : paymentModalRecord.remainingAmount;
     if (amt > maxAllowed) {
-      setModalErrorMsg(`❌ Payment cannot exceed the pending amount of ₹${maxAllowed.toLocaleString('en-IN')}`);
+      setModalErrorMsg(`Payment exceeds the remaining quotation amount. Maximum payable amount is ₹${maxAllowed.toLocaleString('en-IN')}.`);
       return;
     }
 

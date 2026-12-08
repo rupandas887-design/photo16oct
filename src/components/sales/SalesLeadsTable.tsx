@@ -24,6 +24,14 @@ import { jsPDF } from 'jspdf';
 import { SHOOT_TYPES, LocalEditableInput, parseQtyAndText, combineQtyAndText, formatListToStructuredObjects, buildStep3EventPayloads, parseTeamMembersJsonToRecord, parseDeliverablesJsonToRecord, CompactQtyItemRowProps, CompactQtyItemRow, validateAndFormatTime, getLogoBase64FromUrl, generateQuotationPdfFileName, generateQuotationPDF, highlightText, LEAD_SOURCES, SalesModuleProps, checkIsLeadCrmLocked, getStep3FinalQuotationAmount } from '../SalesUtils';
 import { AddNoteModal } from '../AddNoteModal';
 import { broadcastDropdownOpen } from '../ui/useDropdownCoordinator';
+import {
+  buildEventSortLookupContext,
+  compareByEventDateColumnMode,
+  compareByUpcomingEventDate,
+  normalizeDateRangeBounds,
+  normalizeToYMD,
+  sortSubEventsChronologically
+} from '../../utils/dateSortingAndFiltering';
 
 export interface SalesLeadsTableProps {
   [key: string]: any;
@@ -121,55 +129,46 @@ export const SalesLeadsTable: React.FC<SalesLeadsTableProps> = (props) => {
   const safeOrders = Array.isArray(orders) ? orders : [];
   const safePackages = Array.isArray(packages) ? packages : [];
 
-  const [sortColumn, setSortColumn] = useState<'created_date' | 'lead_id' | 'order_id' | 'event_date' | null>('created_date');
+  const [sortColumn, setSortColumn] = useState<'created_date' | 'lead_id' | 'order_id' | 'event_date' | null>('event_date');
   const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('desc');
+  const [eventDateSortMode, setEventDateSortMode] = useState<'upcoming' | 'asc' | 'desc'>(sortOrder === 'oldest' ? 'desc' : 'upcoming');
 
-  // Sync toolbar sortOrder if changed from outside
+  // Sync toolbar "SORT RECORDS" selection (default 'latest' = nearest upcoming event first, 'oldest' = descending newest-to-oldest)
   useEffect(() => {
-    if (sortOrder === 'latest') {
-      setSortDirection('desc');
-    } else if (sortOrder === 'oldest') {
-      setSortDirection('asc');
-    }
+    const targetMode: 'upcoming' | 'desc' = sortOrder === 'oldest' ? 'desc' : 'upcoming';
+    setSortColumn('event_date');
+    setSortDirection('desc');
+    setEventDateSortMode(targetMode);
   }, [sortOrder]);
 
   const handleColumnSort = (column: 'created_date' | 'lead_id' | 'order_id' | 'event_date') => {
     if (column === 'created_date') {
       if (sortColumn !== 'created_date') {
-        // 1st CLICK: Most Recent (Descending: Newest -> Oldest)
         setSortColumn('created_date');
         setSortDirection('desc');
-        if (setSortOrder) setSortOrder('latest');
       } else if (sortDirection === 'desc') {
-        // 2nd CLICK: Last (Ascending: Oldest -> Newest)
         setSortColumn('created_date');
         setSortDirection('asc');
-        if (setSortOrder) setSortOrder('oldest');
       } else {
-        // 3rd CLICK: All / Reset (Reset sorting and return to default Most Recent Created Lead First)
-        setSortColumn('created_date');
+        // 3rd click resets back to active SORT RECORDS event date order
+        const resetMode: 'upcoming' | 'desc' = sortOrder === 'oldest' ? 'desc' : 'upcoming';
+        setSortColumn('event_date');
         setSortDirection('desc');
-        if (setSortOrder) setSortOrder('latest');
+        setEventDateSortMode(resetMode);
       }
       return;
     }
 
     if (column === 'event_date') {
-      if (sortColumn !== 'event_date') {
-        // 1st CLICK: Most Recent Event First (desc)
-        setSortColumn('event_date');
-        setSortDirection('desc');
-        if (setSortOrder) setSortOrder('latest');
-      } else if (sortDirection === 'desc') {
-        // 2nd CLICK: Earliest / Oldest Event First (asc)
-        setSortColumn('event_date');
-        setSortDirection('asc');
-        if (setSortOrder) setSortOrder('oldest');
-      } else {
-        // 3rd CLICK: Reset to default Most Recent Created Lead First (desc)
-        setSortColumn('created_date');
-        setSortDirection('desc');
-        if (setSortOrder) setSortOrder('latest');
+      const nextMode: 'upcoming' | 'desc' =
+        sortColumn !== 'event_date'
+          ? (sortOrder === 'oldest' ? 'desc' : 'upcoming')
+          : (eventDateSortMode === 'desc' ? 'upcoming' : 'desc');
+      setSortColumn('event_date');
+      setSortDirection('desc');
+      setEventDateSortMode(nextMode);
+      if (setSortOrder) {
+        setSortOrder(nextMode === 'desc' ? 'oldest' : 'latest');
       }
       return;
     }
@@ -177,16 +176,9 @@ export const SalesLeadsTable: React.FC<SalesLeadsTableProps> = (props) => {
     if (sortColumn === column) {
       const nextDir = sortDirection === 'desc' ? 'asc' : 'desc';
       setSortDirection(nextDir);
-      if (setSortOrder) {
-        setSortOrder(nextDir === 'desc' ? 'latest' : 'oldest');
-      }
     } else {
       setSortColumn(column);
-      const initialDir = 'desc';
-      setSortDirection(initialDir);
-      if (setSortOrder) {
-        setSortOrder(initialDir === 'desc' ? 'latest' : 'oldest');
-      }
+      setSortDirection('desc');
     }
   };
 
@@ -287,28 +279,46 @@ export const SalesLeadsTable: React.FC<SalesLeadsTableProps> = (props) => {
     return timestamps[0];
   };
 
+  const eventSortContext = React.useMemo(
+    () => buildEventSortLookupContext({ leads: safeFilteredLeads, orders: safeOrders }),
+    [safeFilteredLeads, safeOrders]
+  );
+
   const displayedLeads = React.useMemo(() => {
-    // By default (or when sortColumn is null or created_date): Always show the MOST RECENTLY CREATED LEAD at the TOP (descending order)
-    if (!sortColumn || sortColumn === 'created_date') {
+    // Event Date sorting: default nearest upcoming first ('upcoming': Today -> Tomorrow -> Future ASC, Past DESC, null at bottom),
+    // or descending newest-to-oldest ('desc') when "Oldest Event Date on Top" is selected
+    if (!sortColumn || sortColumn === 'event_date') {
+      const effectiveMode =
+        sortColumn === 'event_date'
+          ? eventDateSortMode
+          : (sortOrder === 'oldest' ? 'desc' : 'upcoming');
+      return [...safeFilteredLeads].sort((a, b) =>
+        compareByEventDateColumnMode(
+          a,
+          b,
+          effectiveMode,
+          eventSortContext
+        )
+      );
+    }
+
+    if (sortColumn === 'created_date') {
       return [...safeFilteredLeads].sort((a, b) => {
         const timeA = getLeadCreatedTimestamp(a);
         const timeB = getLeadCreatedTimestamp(b);
         if (timeA !== timeB && timeA > 0 && timeB > 0) {
-          return (sortColumn === 'created_date' && sortDirection === 'asc') ? timeA - timeB : timeB - timeA;
+          return sortDirection === 'asc' ? timeA - timeB : timeB - timeA;
         }
-        if (timeA > 0 && timeB === 0) return (sortColumn === 'created_date' && sortDirection === 'asc') ? 1 : -1;
-        if (timeB > 0 && timeA === 0) return (sortColumn === 'created_date' && sortDirection === 'asc') ? -1 : 1;
+        // Keep missing created dates at the bottom
+        if (timeA > 0 && timeB === 0) return -1;
+        if (timeB > 0 && timeA === 0) return 1;
 
-        // Tie-breaker: Numeric sequence from lead_id (newest lead ID first) or alphanumeric
-        const idA = (a.lead_id || '').trim();
-        const idB = (b.lead_id || '').trim();
-        const numA = parseInt(idA.replace(/\D/g, ''), 10);
-        const numB = parseInt(idB.replace(/\D/g, ''), 10);
-        if (!isNaN(numA) && !isNaN(numB) && numA !== numB) {
-          return (sortColumn === 'created_date' && sortDirection === 'asc') ? numA - numB : numB - numA;
-        }
-        const comp = compareAlphanumeric(idA, idB);
-        return (sortColumn === 'created_date' && sortDirection === 'asc') ? comp : -comp;
+        return compareByEventDateColumnMode(
+          a,
+          b,
+          sortOrder === 'oldest' ? 'desc' : 'upcoming',
+          eventSortContext
+        );
       });
     }
 
@@ -328,9 +338,9 @@ export const SalesLeadsTable: React.FC<SalesLeadsTableProps> = (props) => {
             return sortDirection === 'desc' ? -comp : comp;
           }
         } else if (idA) {
-          return sortDirection === 'desc' ? -1 : 1;
+          return -1;
         } else if (idB) {
-          return sortDirection === 'desc' ? 1 : -1;
+          return 1;
         }
       }
 
@@ -350,40 +360,14 @@ export const SalesLeadsTable: React.FC<SalesLeadsTableProps> = (props) => {
         }
       }
 
-      // 3. If sorting by Event Category / Event Date
-      if (sortColumn === 'event_date') {
-        const tsA = getLeadEventTimestamp(a);
-        const tsB = getLeadEventTimestamp(b);
-        if (tsA > 0 && tsB > 0) {
-          if (tsA !== tsB) {
-            return sortDirection === 'asc' ? tsA - tsB : tsB - tsA;
-          }
-        } else if (tsA > 0) {
-          return sortDirection === 'asc' ? 1 : -1;
-        } else if (tsB > 0) {
-          return sortDirection === 'asc' ? -1 : 1;
-        }
-      }
-
-      // Default fallback: Most recently created lead first (descending)
-      const timeA = getLeadCreatedTimestamp(a);
-      const timeB = getLeadCreatedTimestamp(b);
-      if (timeA !== timeB && timeA > 0 && timeB > 0) {
-        return timeB - timeA;
-      }
-      if (timeB > 0 && timeA === 0) return 1;
-      if (timeA > 0 && timeB === 0) return -1;
-
-      const idA = (a.lead_id || '').trim();
-      const idB = (b.lead_id || '').trim();
-      const numA = parseInt(idA.replace(/\D/g, ''), 10);
-      const numB = parseInt(idB.replace(/\D/g, ''), 10);
-      if (!isNaN(numA) && !isNaN(numB) && numA !== numB) {
-        return numB - numA;
-      }
-      return compareAlphanumeric(idB, idA);
+      return compareByEventDateColumnMode(
+        a,
+        b,
+        sortOrder === 'oldest' ? 'desc' : 'upcoming',
+        eventSortContext
+      );
     });
-  }, [safeFilteredLeads, sortColumn, sortDirection, safeOrders, filterEventDateOption]);
+  }, [safeFilteredLeads, sortColumn, sortDirection, eventDateSortMode, sortOrder, safeOrders, eventSortContext]);
 
   const getMostRecentEventDisplay = (leadObj: Lead, ordersList?: any[]): string => {
     const linkedOrder = ordersList?.find((o: any) => 
@@ -400,7 +384,8 @@ export const SalesLeadsTable: React.FC<SalesLeadsTableProps> = (props) => {
         : [];
 
     if (rawEventsList.length > 0) {
-      const parsedEvents = rawEventsList.map((ev: any, idx: number) => {
+      const sortedSubEvents = sortSubEventsChronologically(rawEventsList);
+      const parsedEvents = sortedSubEvents.map((ev: any, idx: number) => {
         const name = (
           ev.event_name || 
           ev.custom_event_name || 
@@ -412,44 +397,19 @@ export const SalesLeadsTable: React.FC<SalesLeadsTableProps> = (props) => {
           `Event ${idx + 1}`
         ).trim();
 
-        const dateStr = (ev.event_date || ev.Event_Date || ev.date || '').trim();
-        let timestamp = 0;
-        if (dateStr) {
-          if (/^\d{1,2}[-/]\d{1,2}[-/]\d{4}$/.test(dateStr)) {
-            const parts = dateStr.split(/[-/]/);
-            const day = parseInt(parts[0], 10);
-            const month = parseInt(parts[1], 10) - 1;
-            const year = parseInt(parts[2], 10);
-            const d = new Date(year, month, day);
-            if (!isNaN(d.getTime())) timestamp = d.getTime();
-          } else {
-            const d = new Date(dateStr);
-            if (!isNaN(d.getTime())) {
-              timestamp = d.getTime();
-            }
-          }
-        }
+        const dateStr = (ev.event_date || ev.event_start_date || ev.Event_Date || ev.date || '').trim();
+        const ymd = normalizeToYMD(dateStr);
 
         return {
           id: ev.id || ev.event_id || `evt-${idx}`,
           name: name || 'Event',
           dateStr,
-          timestamp
+          ymd
         };
       });
 
-      // Sort by MOST RECENT event date FIRST (descending timestamp: furthest/latest event date first)
-      parsedEvents.sort((a, b) => {
-        if (a.timestamp && b.timestamp) {
-          return b.timestamp - a.timestamp;
-        }
-        if (a.timestamp) return -1;
-        if (b.timestamp) return 1;
-        return 0;
-      });
-
-      const mostRecentEvent = parsedEvents[0];
-      const mostRecentName = mostRecentEvent?.name || 'Event';
+      const earliestEvent = parsedEvents[0];
+      const mostRecentName = earliestEvent?.name || 'Event';
       const totalCount = parsedEvents.length;
 
       if (totalCount > 1) {
@@ -600,14 +560,82 @@ export const SalesLeadsTable: React.FC<SalesLeadsTableProps> = (props) => {
           
           {/* Leads Directory Header Bar & Collapsible Utilities */}
           {(() => {
-            const activeFilterCount = [
-              Boolean(filterQuery.trim()),
-              Boolean(filterSource),
-              Boolean(filterStatus),
-              Boolean(filterEventDateOption && filterEventDateOption !== 'all'),
-              Boolean(dateRangeStart || appliedStartDate),
-              Boolean(dateRangeEnd || appliedEndDate)
-            ].filter(Boolean).length;
+            const activeFilterBadges: { key: string; label: string; onClear: () => void }[] = [];
+            if (filterQuery && filterQuery.trim()) {
+              activeFilterBadges.push({
+                key: 'search',
+                label: `Search: "${filterQuery.trim()}"`,
+                onClear: () => setFilterQuery('')
+              });
+            }
+            if (filterStatus) {
+              activeFilterBadges.push({
+                key: 'status',
+                label: `Stage: ${filterStatus}`,
+                onClear: () => setFilterStatus('')
+              });
+            }
+            if (filterSource) {
+              activeFilterBadges.push({
+                key: 'source',
+                label: `Source: ${filterSource}`,
+                onClear: () => setFilterSource('')
+              });
+            }
+            if (filterSalesPerson) {
+              activeFilterBadges.push({
+                key: 'salesPerson',
+                label: `Sales: ${filterSalesPerson}`,
+                onClear: () => setFilterSalesPerson('')
+              });
+            }
+            if (filterDate) {
+              activeFilterBadges.push({
+                key: 'eventDate',
+                label: `Event Date: ${formatDateToDDMMYYYY(filterDate) || filterDate}`,
+                onClear: () => setFilterDate('')
+              });
+            }
+            if (filterEventDateOption && filterEventDateOption !== 'all') {
+              activeFilterBadges.push({
+                key: 'eventDateOpt',
+                label: `Event View: ${filterEventDateOption === 'most_recent' ? 'Most Recent Event' : 'Last Event'}`,
+                onClear: () => setFilterEventDateOption && setFilterEventDateOption('')
+              });
+            }
+            if (appliedStartDate || appliedEndDate) {
+              const startLabel = appliedStartDate ? (formatDateToDDMMYYYY(appliedStartDate) || appliedStartDate) : 'Any';
+              const endLabel = appliedEndDate ? (formatDateToDDMMYYYY(appliedEndDate) || appliedEndDate) : 'Any';
+              activeFilterBadges.push({
+                key: 'dateRange',
+                label: `Date Range: ${startLabel} → ${endLabel}`,
+                onClear: () => {
+                  setDateRangeStart('');
+                  setDateRangeEnd('');
+                  setAppliedStartDate('');
+                  setAppliedEndDate('');
+                }
+              });
+            }
+
+            const handleClearAllLeadFilters = () => {
+              setFilterQuery('');
+              setFilterSource('');
+              setFilterStatus('');
+              setFilterSalesPerson('');
+              setFilterDate('');
+              if (setFilterEventDateOption) setFilterEventDateOption('');
+              setDateRangeStart('');
+              setDateRangeEnd('');
+              setAppliedStartDate('');
+              setAppliedEndDate('');
+              if (setSortOrder) setSortOrder('latest');
+              setSortColumn('event_date');
+              setSortDirection('desc');
+              setEventDateSortMode('upcoming');
+            };
+
+            const activeFilterCount = activeFilterBadges.length;
 
             return (
               <div className="space-y-3">
@@ -624,7 +652,16 @@ export const SalesLeadsTable: React.FC<SalesLeadsTableProps> = (props) => {
                     
                     <div className="flex items-center gap-2 w-full sm:w-auto flex-wrap">
                       {/* Sort Order Filter Button */}
-                      <ListSortFilter value={sortOrder} onChange={setSortOrder} />
+                      <ListSortFilter
+                        value={sortOrder}
+                        onChange={(val) => {
+                          const targetMode: 'upcoming' | 'desc' = val === 'oldest' ? 'desc' : 'upcoming';
+                          setSortOrder(val);
+                          setSortColumn('event_date');
+                          setSortDirection('desc');
+                          setEventDateSortMode(targetMode);
+                        }}
+                      />
 
                       {/* Event Date Filter selector (Most Recent Event / Last Event / All) */}
                       <div className="relative">
@@ -821,25 +858,39 @@ export const SalesLeadsTable: React.FC<SalesLeadsTableProps> = (props) => {
                         </div>
 
                         {/* Start Date */}
-                        <div className="md:col-span-1 sm:col-span-2">
+                        <div className="md:col-span-2 sm:col-span-2">
                           <label className="block text-[10px] uppercase font-mono font-bold text-slate-400 mb-1">
-                            Start Date
+                            Start Date (Inclusive)
                           </label>
                           <DateFilterInput
                             value={dateRangeStart}
-                            onChange={setDateRangeStart}
+                            onChange={(val) => {
+                              setDateRangeStart(val);
+                              const bounds = normalizeDateRangeBounds(val, dateRangeEnd);
+                              setAppliedStartDate(val ? (bounds.start || val) : '');
+                              if (dateRangeEnd) {
+                                setAppliedEndDate(bounds.end || dateRangeEnd);
+                              }
+                            }}
                             className="w-full bg-slate-900 border border-slate-750 rounded-lg py-1.5 px-3 text-xs text-slate-100 font-mono focus:border-amber-500"
                           />
                         </div>
 
                         {/* End Date */}
-                        <div className="md:col-span-1 sm:col-span-2">
+                        <div className="md:col-span-2 sm:col-span-2">
                           <label className="block text-[10px] uppercase font-mono font-bold text-slate-400 mb-1">
-                            End Date
+                            End Date (Inclusive)
                           </label>
                           <DateFilterInput
                             value={dateRangeEnd}
-                            onChange={setDateRangeEnd}
+                            onChange={(val) => {
+                              setDateRangeEnd(val);
+                              const bounds = normalizeDateRangeBounds(dateRangeStart, val);
+                              if (dateRangeStart) {
+                                setAppliedStartDate(bounds.start || dateRangeStart);
+                              }
+                              setAppliedEndDate(val ? (bounds.end || val) : '');
+                            }}
                             className="w-full bg-slate-900 border border-slate-750 rounded-lg py-1.5 px-3 text-xs text-slate-100 font-mono focus:border-amber-500"
                           />
                         </div>
@@ -849,28 +900,22 @@ export const SalesLeadsTable: React.FC<SalesLeadsTableProps> = (props) => {
                           <button
                             type="button"
                             onClick={() => {
-                              setAppliedStartDate(dateRangeStart);
-                              setAppliedEndDate(dateRangeEnd);
+                              const bounds = normalizeDateRangeBounds(dateRangeStart, dateRangeEnd);
+                              const nextStart = bounds.start || '';
+                              const nextEnd = bounds.end || '';
+                              setDateRangeStart(nextStart);
+                              setDateRangeEnd(nextEnd);
+                              setAppliedStartDate(nextStart);
+                              setAppliedEndDate(nextEnd);
                             }}
                             className="w-full flex items-center justify-center gap-1 bg-emerald-600 hover:bg-emerald-500 py-1.5 text-[10px] font-bold text-white rounded transition-all cursor-pointer"
-                            title="Apply Date Filter"
+                            title="Apply Inclusive Date Range Filter"
                           >
                             Apply
                           </button>
                           <button
                             type="button"
-                            onClick={() => {
-                              setFilterQuery('');
-                              setFilterSource('');
-                              setFilterStatus('');
-                              setFilterSalesPerson('');
-                              setFilterDate('');
-                              if (setFilterEventDateOption) setFilterEventDateOption('');
-                              setDateRangeStart('');
-                              setDateRangeEnd('');
-                              setAppliedStartDate('');
-                              setAppliedEndDate('');
-                            }}
+                            onClick={handleClearAllLeadFilters}
                             className="w-full flex items-center justify-center gap-0.5 bg-slate-800 hover:bg-slate-750 border border-slate-700 py-1.5 px-1.5 text-[10px] text-zinc-300 rounded transition-all cursor-pointer animate-none"
                             title="Reset all filters"
                           >
@@ -881,6 +926,41 @@ export const SalesLeadsTable: React.FC<SalesLeadsTableProps> = (props) => {
                     </div>
                   </div>
                 </div>
+
+                {/* Active Filter Badges Bar */}
+                {activeFilterBadges.length > 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 bg-emerald-950/20 border border-emerald-500/30 rounded-xl">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[10px] font-mono font-black uppercase tracking-wider text-emerald-400 flex items-center gap-1">
+                        <Filter className="w-3 h-3" /> Active Filters ({activeFilterBadges.length}):
+                      </span>
+                      {activeFilterBadges.map((badge) => (
+                        <span
+                          key={badge.key}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-mono font-bold bg-zinc-900 text-emerald-300 border border-emerald-500/30 shadow-sm"
+                        >
+                          <span>{badge.label}</span>
+                          <button
+                            type="button"
+                            onClick={badge.onClear}
+                            className="text-zinc-400 hover:text-rose-400 transition-colors cursor-pointer"
+                            title={`Remove ${badge.label}`}
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleClearAllLeadFilters}
+                      className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-[11px] font-mono font-bold bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 transition-colors cursor-pointer shrink-0"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      <span>Clear All</span>
+                    </button>
+                  </div>
+                )}
               </div>
             );
           })()}
@@ -926,10 +1006,18 @@ export const SalesLeadsTable: React.FC<SalesLeadsTableProps> = (props) => {
                         type="button"
                         onClick={() => handleColumnSort('event_date')}
                         className="inline-flex items-center gap-1.5 uppercase font-mono tracking-wider text-[10px] font-bold text-zinc-405 hover:text-white transition-colors cursor-pointer select-none group"
-                        title="Sort by Event Date (Earliest / Latest)"
+                        title={
+                          sortColumn === 'event_date'
+                            ? eventDateSortMode === 'upcoming'
+                              ? 'Event Date: Earliest Upcoming First (Default) → Click for Chronological Earliest'
+                              : eventDateSortMode === 'asc'
+                                ? 'Event Date: Earliest First → Click for Latest First'
+                                : 'Event Date: Latest First → Click for Earliest Upcoming First'
+                            : 'Sort by Event Date (Earliest Upcoming First)'
+                        }
                       >
                         <span>Event Date</span>
-                        <ArrowUpDown className={`w-3 h-3 transition-colors ${sortColumn === 'event_date' ? 'text-sky-400' : 'text-zinc-500 group-hover:text-zinc-300'}`} />
+                        <ArrowUpDown className={`w-3 h-3 transition-colors ${sortColumn === 'event_date' ? (eventDateSortMode === 'upcoming' ? 'text-emerald-400' : 'text-sky-400') : 'text-zinc-500 group-hover:text-zinc-300'}`} />
                       </button>
                     </th>
                     <th className="p-3.5">

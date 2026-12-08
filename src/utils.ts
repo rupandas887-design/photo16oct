@@ -1,7 +1,8 @@
 import { Lead, Order, Payment, Customer } from './types';
 import { supabaseClient } from './supabaseClient';
 import heic2any from 'heic2any';
-import { fetchWithTimeout, withTimeout } from './utils/asyncTimeout';
+import { fetchWithTimeout, fetchWriteWithRetry, withTimeout } from './utils/asyncTimeout';
+import { revokeObjectUrlSafely } from './utils/runtimeResilience';
 
 /**
  * Resolves a raw image value (which could be a full URL, base64 data URI, or a Supabase Storage relative path)
@@ -100,6 +101,14 @@ export async function processAndCompressImage(
     }
     activeBlob = new Blob(byteArrays, { type: typeStr });
     originalType = typeStr;
+  } else if (typeof fileOrInput === 'string' && fileOrInput.trim().startsWith('blob:')) {
+    const trimmedBlobUrl = fileOrInput.trim();
+    const blobResp = await withTimeout(fetch(trimmedBlobUrl), 10000, 'Read temporary file URL');
+    if (!blobResp.ok) {
+      throw new Error('Temporary file preview is no longer readable. Please re-select the file.');
+    }
+    activeBlob = await blobResp.blob();
+    originalType = activeBlob.type || 'image/jpeg';
   } else if (typeof fileOrInput === 'string') {
     const resolved = resolveStorageUrl(fileOrInput);
     if (resolved) {
@@ -343,11 +352,16 @@ export async function uploadProofToStorage(proofInput: string | File | Blob, fil
     }
   }
 
+  const callerBlobUrl =
+    typeof proofInput === 'string' && proofInput.trim().startsWith('blob:')
+      ? proofInput.trim()
+      : null;
+
   const cleanPrefix = filenamePrefix.replace(/[^a-zA-Z0-9_-]/g, '_');
   const ext = contentType.includes('png') ? 'png' : contentType.includes('webp') ? 'webp' : 'jpg';
   const fileName = `proofs/${cleanPrefix}_${Date.now()}_${Math.floor(Math.random() * 10000)}.${ext}`;
 
-  // 1. Try Direct Supabase Client Upload first
+  // 1. Try Direct Supabase Client Upload first (supabaseClient transport enforces 15s per-attempt timeout + 2 retries)
   if (supabaseClient) {
     try {
       const { error } = await withTimeout(
@@ -357,7 +371,7 @@ export async function uploadProofToStorage(proofInput: string | File | Blob, fil
             contentType,
             upsert: true
           }),
-        25000,
+        55000,
         'Direct storage upload'
       );
 
@@ -368,6 +382,7 @@ export async function uploadProofToStorage(proofInput: string | File | Blob, fil
 
         if (publicData && publicData.publicUrl) {
           console.log("[uploadProofToStorage] Uploaded directly to Supabase storage:", publicData.publicUrl);
+          revokeObjectUrlSafely(callerBlobUrl);
           return publicData.publicUrl;
         }
       } else {
@@ -378,18 +393,20 @@ export async function uploadProofToStorage(proofInput: string | File | Blob, fil
     }
   }
 
-  // 2. Fallback to Server Proxy /api/upload-proof (Admin client with Service Role key)
+  // 2. Fallback to Server Proxy /api/upload-proof (15s per-attempt timeout + 2 retries)
   if (base64DataUri) {
     try {
-      const resp = await fetchWithTimeout('/api/upload-proof', {
+      const { getErpAuthHeaders } = await import('./utils/authHeaders');
+      const resp = await fetchWriteWithRetry('/api/upload-proof', async () => ({
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: await getErpAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           base64: base64DataUri,
           fileName,
           contentType
         })
-      }, 25000);
+      }));
       let resData: any = null;
       try {
         resData = await resp.json();
@@ -398,6 +415,7 @@ export async function uploadProofToStorage(proofInput: string | File | Blob, fil
       }
       if (resp.ok && resData?.success && resData?.publicUrl) {
         console.log("[uploadProofToStorage] Uploaded successfully via server admin proxy:", resData.publicUrl);
+        revokeObjectUrlSafely(callerBlobUrl);
         return resData.publicUrl;
       } else {
         throw new Error(resData?.error || `Server storage upload failed (HTTP ${resp.status})`);
@@ -3131,34 +3149,55 @@ export function calculateOrderAssignmentStats(params: {
   staffList?: any[];
 }): OrderAssignmentStats {
   const { lead, order, leadPkgs = [], eventAllocations, staffAssignments } = params;
+  const cleanRole = (r?: any) => String(r || '').replace(/[\uFEFF]+/g, '').trim();
 
-  // 1. Resolve raw events list
-  const rawEvents = lead?.events && Array.isArray(lead.events) && lead.events.length > 0
-    ? lead.events
-    : [{ id: 'default', event_name: order?.event_name || order?.event_type || lead?.event_type || 'Main Event' }];
+  // 1. Resolve raw events list identically to loadSalesEventRequirements
+  let resolvedRawEvents: any[] = [];
+  if (lead?.events && Array.isArray(lead.events) && lead.events.length > 0) {
+    resolvedRawEvents = lead.events;
+  } else if (lead?.notes_special_customizations) {
+    const fromLeadNotes = deserializeLeadEvents(lead.notes_special_customizations).events;
+    if (Array.isArray(fromLeadNotes) && fromLeadNotes.length > 0) {
+      resolvedRawEvents = fromLeadNotes;
+    }
+  }
+  if (resolvedRawEvents.length === 0 && order?.events && Array.isArray(order.events) && order.events.length > 0) {
+    resolvedRawEvents = order.events;
+  }
+  if (resolvedRawEvents.length === 0 && order?.notes_special_customizations) {
+    const fromOrderNotes = deserializeLeadEvents(order.notes_special_customizations).events;
+    if (Array.isArray(fromOrderNotes) && fromOrderNotes.length > 0) {
+      resolvedRawEvents = fromOrderNotes;
+    }
+  }
+
+  const rawEvents = resolvedRawEvents.length > 0
+    ? resolvedRawEvents
+    : [{ id: 'default_event', event_name: order?.event_name || lead?.event_name || order?.event_type || lead?.event_type || 'Main Event' }];
 
   const totalEvents = rawEvents.length;
   const targetLeadPkgs = leadPkgs.length > 0 ? leadPkgs : (lead?.lead_id ? leadPkgs.filter((lp: any) => lp.lead_id === lead.lead_id) : []);
-  const teamMembersConfig = extractTeamMembersConfig(lead, targetLeadPkgs);
+  const teamMembersConfig = extractTeamMembersConfig(lead || order, targetLeadPkgs);
 
   let totalRequired = 0;
   let totalAssigned = 0;
   let hasPending = false;
 
   rawEvents.forEach((ev: any, index: number) => {
-    const evId = ev.id || `EV-N/A-${index}`;
+    const evId = String(ev.id || ev.event_id || `ev_${index}`);
     const includedRoles = getEventRolesForEvent(ev, index, teamMembersConfig, totalEvents);
 
-    // Group required roles into task slots
+    // Group required roles case-insensitively into task slots (matching loadSalesEventRequirements)
     const tasksMap = new Map<string, { roleName: string; targetQty: number }>();
     includedRoles.forEach((roleStr: any) => {
       const { qty, text } = parseQtyAndText(roleStr);
-      const roleName = (text || (typeof roleStr === 'string' ? roleStr : '')).trim();
+      const roleName = cleanRole(text || (typeof roleStr === 'string' ? roleStr : (roleStr?.name || roleStr?.role || '')));
       if (!roleName) return;
-      if (tasksMap.has(roleName)) {
-        tasksMap.get(roleName)!.targetQty += (qty || 1);
+      const roleKey = roleName.toLowerCase();
+      if (tasksMap.has(roleKey)) {
+        tasksMap.get(roleKey)!.targetQty += (qty || 1);
       } else {
-        tasksMap.set(roleName, { roleName, targetQty: qty || 1 });
+        tasksMap.set(roleKey, { roleName, targetQty: qty || 1 });
       }
     });
 
@@ -3166,29 +3205,64 @@ export function calculateOrderAssignmentStats(params: {
     let validStaffForEvent: { staff_name: string; staff_role: string }[] = [];
 
     if (eventAllocations) {
-      const alloc = eventAllocations[evId] || (totalEvents === 1 ? (eventAllocations['default'] || Object.values(eventAllocations)[0]) : null);
+      const candidateKeys = [
+        evId,
+        ev.id ? String(ev.id) : '',
+        ev.event_id ? String(ev.event_id) : '',
+        `ev_${index}`,
+        `EV-N/A-${index}`,
+        `EVT-0${index + 1}`
+      ].filter(Boolean);
+
+      let alloc: { staff?: any[] } | null = null;
+      for (const k of candidateKeys) {
+        if (eventAllocations[k]) {
+          alloc = eventAllocations[k];
+          break;
+        }
+      }
+      if (!alloc && totalEvents === 1) {
+        alloc = eventAllocations['default_event'] || eventAllocations['default'] || Object.values(eventAllocations)[0] || null;
+      }
+
       if (alloc?.staff && Array.isArray(alloc.staff)) {
         validStaffForEvent = alloc.staff
-          .filter((s: any) => s.staff_name && s.staff_name.trim() !== '' && s.staff_name.toLowerCase() !== 'unassigned' && s.staff_name.toLowerCase() !== 'none' && s.staff_name.toLowerCase() !== 'pending')
-          .map((s: any) => ({ staff_name: s.staff_name.trim(), staff_role: (s.staff_role || '').trim() }));
+          .filter((s: any) => s && s.staff_name && s.staff_name.trim() !== '' && !['unassigned', 'none', 'pending'].includes(s.staff_name.trim().toLowerCase()))
+          .map((s: any) => ({ staff_name: s.staff_name.trim(), staff_role: cleanRole(s.staff_role) }));
       }
     } else if (staffAssignments) {
       const isMultiEv = totalEvents > 1;
       const orderIdToMatch = order?.order_id || lead?.lead_id;
+      const leadIdToMatch = lead?.lead_id || order?.lead_id;
       validStaffForEvent = staffAssignments
         .filter((sa: any) => {
-          if (sa.order_id !== orderIdToMatch) return false;
+          const matchesOrder = (orderIdToMatch && sa.order_id === orderIdToMatch) || (leadIdToMatch && (sa.lead_id === leadIdToMatch || sa.order_id === leadIdToMatch));
+          if (!matchesOrder) return false;
           if (sa.assignment_status === 'Cancelled') return false;
+          if (!sa.staff_name || !String(sa.staff_name).trim() || ['unassigned', 'none', 'pending'].includes(String(sa.staff_name).trim().toLowerCase())) return false;
           const saEvId = sa.event_id ? String(sa.event_id) : '';
           if (saEvId) {
-            return saEvId === evId || saEvId.includes(evId) || (ev.id && saEvId === String(ev.id));
+            return (
+              saEvId === evId ||
+              saEvId.includes(evId) ||
+              evId.includes(saEvId) ||
+              (ev.id && saEvId === String(ev.id)) ||
+              (ev.event_id && saEvId === String(ev.event_id)) ||
+              saEvId === `ev_${index}` ||
+              saEvId === `ev-${index + 1}` ||
+              (!isMultiEv && (saEvId === 'default_event' || saEvId === 'default' || saEvId === 'ev'))
+            );
           }
-          if (isMultiEv) return false;
-          return sa.event_name && (sa.event_name.toLowerCase() === (ev.event_name || '').toLowerCase() || sa.event_name.toLowerCase() === (ev.event_type || '').toLowerCase());
+          if (!isMultiEv) return true;
+          return Boolean(
+            sa.event_name &&
+            (sa.event_name.trim().toLowerCase() === String(ev.event_name || '').trim().toLowerCase() ||
+              sa.event_name.trim().toLowerCase() === String(ev.event_type || '').trim().toLowerCase())
+          );
         })
-        .map((sa: any) => ({ staff_name: sa.staff_name.trim(), staff_role: (sa.staff_role || '').trim() }));
+        .map((sa: any) => ({ staff_name: String(sa.staff_name).trim(), staff_role: cleanRole(sa.staff_role) }));
     } else if (ev.assigned_staff_names && ev.assigned_staff_names.trim()) {
-      const names = ev.assigned_staff_names.split(',').map((n: string) => n.trim()).filter((n: string) => n && n.toLowerCase() !== 'unassigned' && n.toLowerCase() !== 'none' && n.toLowerCase() !== 'pending');
+      const names = ev.assigned_staff_names.split(',').map((n: string) => n.trim()).filter((n: string) => n && !['unassigned', 'none', 'pending'].includes(n.toLowerCase()));
       validStaffForEvent = names.map((name: string) => ({ staff_name: name, staff_role: '' }));
     }
 
@@ -3196,7 +3270,8 @@ export function calculateOrderAssignmentStats(params: {
       // Required slots exist
       for (const task of Array.from(tasksMap.values())) {
         totalRequired += task.targetQty;
-        const matchingStaff = validStaffForEvent.filter(s => !s.staff_role || (s.staff_role || '').trim().toLowerCase() === (task.roleName || '').trim().toLowerCase());
+        const targetRoleLower = cleanRole(task.roleName).toLowerCase();
+        const matchingStaff = validStaffForEvent.filter(s => !s.staff_role || s.staff_role.toLowerCase() === targetRoleLower);
         const assignedCount = matchingStaff.length;
         const validCount = Math.min(assignedCount, task.targetQty);
         totalAssigned += validCount;
@@ -3205,10 +3280,10 @@ export function calculateOrderAssignmentStats(params: {
         }
       }
     } else {
-      // No tasks configured in package for this event
+      // No tasks configured in package for this specific event
       const directCount = validStaffForEvent.length;
       totalAssigned += directCount;
-      if (directCount === 0) {
+      if (totalEvents === 1 && directCount === 0) {
         hasPending = true;
       }
     }
@@ -4014,10 +4089,15 @@ export function generateWhatsAppAssignmentMessage(params: {
 
       // 3. Check finalAssignments for this event
       if (params.finalAssignments && params.finalAssignments.length > 0) {
+        const currentEventId = String(group.eventId || '').trim();
+        const rawEvId = group.rawEvent?.id ? String(group.rawEvent.id).trim() : '';
+        const rawEvEventId = group.rawEvent?.event_id ? String(group.rawEvent.event_id).trim() : '';
         const inFinal = params.finalAssignments.some((a: any) => {
-          const isEvMatch = a.event_id 
-            ? (a.event_id === group.eventId || a.event_id.includes(group.eventId) || (group.rawEvent?.id && a.event_id === String(group.rawEvent.id))) 
-            : (groups.length === 1 || (a.event_name && a.event_name.toLowerCase() === group.eventName.toLowerCase()));
+          if (a.assignment_status === 'Cancelled') return false;
+          const aEvId = a.event_id ? String(a.event_id).trim() : '';
+          const isEvMatch = aEvId && aEvId !== 'ev' && aEvId !== 'general'
+            ? (aEvId === currentEventId || (rawEvId && aEvId === rawEvId) || (rawEvEventId && aEvId === rawEvEventId))
+            : (groups.length === 1 || (a.event_name && a.event_name.trim().toLowerCase() === group.eventName.trim().toLowerCase()));
           return isEvMatch && (a.staff_name || a.name || '').trim().toLowerCase() === targetNameLower;
         });
         if (inFinal) return true;
@@ -4026,12 +4106,16 @@ export function generateWhatsAppAssignmentMessage(params: {
       // 4. Check staffAssignments from database
       if (params.staffAssignments && params.staffAssignments.length > 0) {
         const orderIdToMatch = order?.order_id || lead?.lead_id;
+        const currentEventId = String(group.eventId || '').trim();
+        const rawEvId = group.rawEvent?.id ? String(group.rawEvent.id).trim() : '';
+        const rawEvEventId = group.rawEvent?.event_id ? String(group.rawEvent.event_id).trim() : '';
         const inSa = params.staffAssignments.some((sa: any) => {
           if (sa.order_id !== orderIdToMatch && sa.order_id !== order?.order_id && sa.order_id !== lead?.lead_id) return false;
           if (sa.assignment_status === 'Cancelled') return false;
-          const isEvMatch = sa.event_id 
-            ? (sa.event_id === group.eventId || sa.event_id.includes(group.eventId) || (group.rawEvent?.id && sa.event_id === String(group.rawEvent.id))) 
-            : (groups.length === 1 || (sa.event_name && sa.event_name.toLowerCase() === group.eventName.toLowerCase()));
+          const saEvId = sa.event_id ? String(sa.event_id).trim() : '';
+          const isEvMatch = saEvId && saEvId !== 'ev' && saEvId !== 'general'
+            ? (saEvId === currentEventId || (rawEvId && saEvId === rawEvId) || (rawEvEventId && saEvId === rawEvEventId))
+            : (groups.length === 1 || (sa.event_name && sa.event_name.trim().toLowerCase() === group.eventName.trim().toLowerCase()));
           return isEvMatch && (sa.staff_name || '').trim().toLowerCase() === targetNameLower;
         });
         if (inSa) return true;
@@ -4059,6 +4143,18 @@ export function generateWhatsAppAssignmentMessage(params: {
   let msg = `*PHOTOCREW — EVENT ASSIGNMENT*\n\n`;
 
   const totalGroups = filteredGroups.length;
+  const altOrderId = order?.order_id ? String(order.order_id).trim() : '';
+  const altLeadId = (lead?.lead_id || order?.lead_id) ? String(lead?.lead_id || order?.lead_id).trim() : '';
+
+  const matchesCurrentOrder = (rec: any): boolean => {
+    if (!rec) return false;
+    const recOrderId = rec.order_id ? String(rec.order_id).trim() : '';
+    const recLeadId = rec.lead_id ? String(rec.lead_id).trim() : '';
+    if (altOrderId && recOrderId === altOrderId) return true;
+    if (altLeadId && recOrderId === altLeadId) return true;
+    if (!recOrderId && altLeadId && recLeadId === altLeadId) return true;
+    return false;
+  };
 
   filteredGroups.forEach((group, idx) => {
     // 1. Customer Details
@@ -4082,8 +4178,12 @@ export function generateWhatsAppAssignmentMessage(params: {
     if (formattedDate) {
       msg += `• Reporting Date: ${formattedDate}\n`;
     }
-    if (group.reportingTime && group.reportingTime !== 'N/A' && group.reportingTime.trim() !== '') {
-      msg += `• Reporting Time: ${group.reportingTime.trim()}\n`;
+    const formattedReportingTime = formatTime12Hour(group.reportingTime);
+    if (
+      formattedReportingTime &&
+      !['N/A', '—', '-', 'null', 'undefined'].includes(formattedReportingTime.trim())
+    ) {
+      msg += `• Reporting Time: ${formattedReportingTime.trim()}\n`;
     }
     if (group.location && group.location !== 'N/A' && group.location.trim() !== '') {
       msg += `• Event Location: ${group.location.trim()}\n`;
@@ -4094,74 +4194,107 @@ export function generateWhatsAppAssignmentMessage(params: {
     msg += `\n`;
 
     // 3. Assignment Details (Assigned Role, Equipment Assigned)
+    const currentEventId = String(group.eventId || '').trim();
+    const rawEvId = group.rawEvent?.id ? String(group.rawEvent.id).trim() : '';
+    const rawEvEventId = group.rawEvent?.event_id ? String(group.rawEvent.event_id).trim() : '';
+
+    const matchesCurrentEvent = (recEventId?: any, recEventName?: any): boolean => {
+      const saEvId = recEventId ? String(recEventId).trim() : '';
+      if (saEvId && saEvId !== 'ev' && saEvId !== 'general') {
+        if (saEvId === currentEventId) return true;
+        if (rawEvId && saEvId === rawEvId) return true;
+        if (rawEvEventId && saEvId === rawEvEventId) return true;
+        return false;
+      }
+      if (groups.length === 1) return true;
+      if (recEventName && typeof recEventName === 'string') {
+        const recNameLower = recEventName.trim().toLowerCase();
+        const grpNameLower = (group.eventName || '').trim().toLowerCase();
+        const grpTypeLower = (group.eventType || '').trim().toLowerCase();
+        if (recNameLower && (recNameLower === grpNameLower || recNameLower === grpTypeLower)) {
+          const sameNameCount = groups.filter(g =>
+            (g.eventName || '').trim().toLowerCase() === recNameLower ||
+            (g.eventType || '').trim().toLowerCase() === recNameLower
+          ).length;
+          return sameNameCount === 1;
+        }
+      }
+      return false;
+    };
+
+    const modalAlloc: any = params.modalEventAllocations
+      ? (
+          params.modalEventAllocations[currentEventId] ||
+          (rawEvId && params.modalEventAllocations[rawEvId]) ||
+          (rawEvEventId && params.modalEventAllocations[rawEvEventId]) ||
+          Object.entries(params.modalEventAllocations).find(([k]) => {
+            const kt = String(k).trim();
+            return kt === currentEventId || (rawEvId && kt === rawEvId) || (rawEvEventId && kt === rawEvEventId);
+          })?.[1]
+        )
+      : null;
+
+    const eventFinalAssignments = (params.finalAssignments || []).filter((a: any) =>
+      a && a.assignment_status !== 'Cancelled' && matchesCurrentEvent(a.event_id, a.event_name)
+    );
+
+    const hasLiveModalForEvent = Boolean(
+      modalAlloc || (params.finalAssignments && params.finalAssignments.length > 0)
+    );
+
+    const matchingDbAssignments = (params.staffAssignments || []).filter((sa: any) =>
+      sa &&
+      sa.assignment_status !== 'Cancelled' &&
+      matchesCurrentOrder(sa) &&
+      matchesCurrentEvent(sa.event_id, sa.event_name)
+    );
+
     const rolesSet = new Set<string>();
+    const addRole = (r: any) => {
+      if (r && typeof r === 'string') {
+        const cleaned = r.replace(/[\uFEFF]+/g, '').trim();
+        if (cleaned && !['unassigned', 'none', 'n/a', 'null', 'undefined'].includes(cleaned.toLowerCase())) {
+          rolesSet.add(cleaned);
+        }
+      }
+    };
+
     if (targetStaffName && targetStaffName.trim()) {
       const targetLower = targetStaffName.trim().toLowerCase();
-      const currentEventId = String(group.eventId || '').trim();
-      const rawEvId = (group.rawEvent?.id ? String(group.rawEvent.id) : (group.rawEvent?.event_id ? String(group.rawEvent.event_id) : '')).trim();
 
-      // 1. Check database staffAssignments for exact event match
-      if (params.staffAssignments) {
-        params.staffAssignments.forEach((sa: any) => {
-          if (sa.staff_name && sa.staff_name.trim().toLowerCase() === targetLower) {
-            if (sa.assignment_status === 'Cancelled') return;
-            const saEvId = sa.event_id ? String(sa.event_id).trim() : '';
-            const isEvMatch = saEvId 
-              ? (saEvId === currentEventId || saEvId.includes(currentEventId) || (rawEvId && saEvId === rawEvId)) 
-              : (filteredGroups.length === 1);
-            if (isEvMatch) {
-              const r = sa.staff_role || sa.role;
-              if (r && typeof r === 'string' && r.trim() && !['unassigned', 'none', 'n/a', 'null', 'undefined'].includes(r.trim().toLowerCase())) {
-                rolesSet.add(r.trim());
-              }
-            }
+      // 1. Live modal/save data takes strict precedence when available
+      if (hasLiveModalForEvent) {
+        eventFinalAssignments.forEach((a: any) => {
+          if ((a.staff_name || a.name || '').trim().toLowerCase() === targetLower) {
+            addRole(a.staff_role || a.role);
           }
         });
-      }
-
-      // 2. Check modalEventAllocations for this event
-      if (rolesSet.size === 0 && params.modalEventAllocations) {
-        const alloc = params.modalEventAllocations[currentEventId] || 
-          (rawEvId && params.modalEventAllocations[rawEvId]) ||
-          Object.entries(params.modalEventAllocations).find(([k]) => String(k).trim() === currentEventId || (rawEvId && String(k).trim() === rawEvId))?.[1];
-        if (alloc && Array.isArray((alloc as any).staff)) {
-          (alloc as any).staff.forEach((s: any) => {
-            if ((s.staff_name || s.name || '').trim().toLowerCase() === targetLower) {
-              const r = s.staff_role || s.role;
-              if (r && typeof r === 'string' && r.trim() && !['unassigned', 'none', 'n/a', 'null', 'undefined'].includes(r.trim().toLowerCase())) {
-                rolesSet.add(r.trim());
-              }
+        if (rolesSet.size === 0 && modalAlloc && Array.isArray(modalAlloc.staff)) {
+          modalAlloc.staff.forEach((s: any) => {
+            if (s.assignment_status !== 'Cancelled' && (s.staff_name || s.name || '').trim().toLowerCase() === targetLower) {
+              addRole(s.staff_role || s.role);
             }
           });
         }
       }
 
-      // 3. Check finalAssignments for this event
-      if (rolesSet.size === 0 && params.finalAssignments) {
-        params.finalAssignments.forEach((a: any) => {
-          if ((a.staff_name || a.name || '').trim().toLowerCase() === targetLower) {
-            const aEvId = a.event_id ? String(a.event_id).trim() : '';
-            const isEvMatch = aEvId 
-              ? (aEvId === currentEventId || aEvId.includes(currentEventId) || (rawEvId && aEvId === rawEvId)) 
-              : (filteredGroups.length === 1);
-            if (isEvMatch) {
-              const r = a.staff_role || a.role;
-              if (r && typeof r === 'string' && r.trim() && !['unassigned', 'none', 'n/a', 'null', 'undefined'].includes(r.trim().toLowerCase())) {
-                rolesSet.add(r.trim());
-              }
-            }
+      // 2. Database staffAssignments strictly scoped to this order & event
+      if (rolesSet.size === 0) {
+        matchingDbAssignments.forEach((sa: any) => {
+          if ((sa.staff_name || '').trim().toLowerCase() === targetLower) {
+            addRole(sa.staff_role || sa.role);
           }
         });
       }
 
-      // 4. Check group.mappings
+      // 3. Fallback to group.mappings
       if (rolesSet.size === 0) {
         group.mappings.forEach(m => {
           if (m.assignedStaffName && m.assignedStaffName.trim().toLowerCase() === targetLower) {
             if (m.assignedStaffRole && !['unassigned', 'none', 'n/a', 'null', 'undefined'].includes(m.assignedStaffRole.trim().toLowerCase())) {
-              rolesSet.add(m.assignedStaffRole.trim());
+              addRole(m.assignedStaffRole);
             } else if (m.teamMemberRole && !['unassigned', 'none', 'n/a', 'null', 'undefined'].includes(m.teamMemberRole.trim().toLowerCase())) {
-              rolesSet.add(m.teamMemberRole.trim());
+              addRole(m.teamMemberRole);
             }
           }
         });
@@ -4171,7 +4304,7 @@ export function generateWhatsAppAssignmentMessage(params: {
     if (rolesSet.size === 0) {
       group.mappings.forEach(m => {
         if (m.teamMemberRole && !['unassigned', 'none', 'n/a', 'null', 'undefined'].includes(m.teamMemberRole.trim().toLowerCase())) {
-          rolesSet.add(m.teamMemberRole.trim());
+          addRole(m.teamMemberRole);
         }
       });
     }
@@ -4186,9 +4319,31 @@ export function generateWhatsAppAssignmentMessage(params: {
         return;
       }
       if (typeof eqVal === 'string') {
-        eqVal.split(/[,;]|\s+[-•*]\s+/).forEach(e => {
+        const trimmedStr = eqVal.trim();
+        if (!trimmedStr) return;
+        if (trimmedStr.startsWith('[') && trimmedStr.endsWith(']')) {
+          try {
+            const parsed = JSON.parse(trimmedStr);
+            if (Array.isArray(parsed)) {
+              parsed.forEach(e => addEq(e));
+              return;
+            }
+          } catch {}
+        }
+        trimmedStr.split(/[,;]|\s+[-•*]\s+/).forEach(e => {
           const trimmed = e.trim();
-          if (trimmed && trimmed.toLowerCase() !== 'none' && trimmed.toLowerCase() !== 'n/a' && trimmed.toLowerCase() !== 'nil') {
+          const lower = trimmed.toLowerCase();
+          if (
+            trimmed &&
+            lower !== 'none' &&
+            lower !== 'n/a' &&
+            lower !== 'nil' &&
+            lower !== 'null' &&
+            lower !== 'undefined' &&
+            trimmed !== '[]' &&
+            trimmed !== '—' &&
+            trimmed !== '-'
+          ) {
             eqSet.add(trimmed);
           }
         });
@@ -4197,25 +4352,61 @@ export function generateWhatsAppAssignmentMessage(params: {
 
     if (targetStaffName && targetStaffName.trim()) {
       const targetLower = targetStaffName.trim().toLowerCase();
-      group.mappings.forEach(m => {
-        if (m.assignedStaffName && m.assignedStaffName.trim().toLowerCase() === targetLower) {
-          if (m.equipment) addEq(m.equipment);
+
+      if (hasLiveModalForEvent) {
+        const staffFinal = eventFinalAssignments.filter((a: any) =>
+          (a.staff_name || a.name || '').trim().toLowerCase() === targetLower
+        );
+        const staffModal = (modalAlloc && Array.isArray(modalAlloc.staff))
+          ? modalAlloc.staff.filter((s: any) =>
+              s.assignment_status !== 'Cancelled' &&
+              (s.staff_name || s.name || '').trim().toLowerCase() === targetLower
+            )
+          : [];
+
+        if (staffFinal.length > 0) {
+          staffFinal.forEach((a: any) => addEq(a.equipment));
+        } else if (staffModal.length > 0) {
+          staffModal.forEach((s: any) => addEq(s.equipment));
         }
-      });
-      if (params.staffAssignments) {
-        params.staffAssignments.forEach((sa: any) => {
-          if (sa.staff_name && sa.staff_name.trim().toLowerCase() === targetLower) {
-            const isEvMatch = sa.event_id 
-              ? (sa.event_id === group.eventId || sa.event_id.includes(group.eventId) || (group.rawEvent?.id && sa.event_id === String(group.rawEvent.id))) 
-              : true;
-            if (isEvMatch && sa.equipment) addEq(sa.equipment);
-          }
-        });
+      } else {
+        const staffDbRows = matchingDbAssignments.filter((sa: any) =>
+          (sa.staff_name || '').trim().toLowerCase() === targetLower
+        );
+        if (staffDbRows.length > 0) {
+          staffDbRows.forEach((sa: any) => {
+            const eqVal = (sa.equipment !== undefined && sa.equipment !== null) ? sa.equipment : sa.assigned_equipment;
+            addEq(eqVal);
+          });
+        } else {
+          group.mappings.forEach(m => {
+            if (m.assignedStaffName && m.assignedStaffName.trim().toLowerCase() === targetLower) {
+              if (m.equipment) addEq(m.equipment);
+            }
+          });
+        }
       }
     } else {
-      group.mappings.forEach(m => {
-        if (m.equipment) addEq(m.equipment);
-      });
+      if (hasLiveModalForEvent) {
+        if (eventFinalAssignments.length > 0) {
+          eventFinalAssignments.forEach((a: any) => addEq(a.equipment));
+        } else if (modalAlloc && Array.isArray(modalAlloc.staff)) {
+          modalAlloc.staff.forEach((s: any) => {
+            if (s.assignment_status !== 'Cancelled' && (s.staff_name || s.name || '').trim() !== '') {
+              addEq(s.equipment);
+            }
+          });
+        }
+      } else if (matchingDbAssignments.length > 0) {
+        matchingDbAssignments.forEach((sa: any) => {
+          const eqVal = (sa.equipment !== undefined && sa.equipment !== null) ? sa.equipment : sa.assigned_equipment;
+          addEq(eqVal);
+        });
+      } else {
+        group.mappings.forEach(m => {
+          if (m.equipment) addEq(m.equipment);
+        });
+      }
     }
 
     const assignedEquipmentStr = eqSet.size > 0 ? Array.from(eqSet).join(', ') : '';

@@ -10,20 +10,39 @@ import {
   CartesianGrid, Legend, BarChart, Bar, Cell, PieChart, Pie, LineChart, Line
 } from 'recharts';
 import { CameraLensStatsCard } from '../../CameraLensStatsCard';
+import {
+  isWithinInclusiveDateRange,
+  normalizeToYMD,
+  sortRecordsByUpcomingEventDate,
+} from '../../../utils/dateSortingAndFiltering';
 
 export const OwnerSalesDetailed: React.FC = () => {
-  const { leads, orders, quotations } = useRole();
+  const { leads, orders, globalDateRange } = useRole();
+
+  const filteredLeads = useMemo(() => {
+    const matched = leads.filter(l =>
+      isWithinInclusiveDateRange(l.created_date || l.created_at, globalDateRange.start, globalDateRange.end)
+    );
+    return sortRecordsByUpcomingEventDate(matched);
+  }, [leads, globalDateRange]);
+
+  const filteredOrders = useMemo(() => {
+    const matched = orders.filter(o =>
+      isWithinInclusiveDateRange(o.created_at || o.event_date, globalDateRange.start, globalDateRange.end)
+    );
+    return sortRecordsByUpcomingEventDate(matched);
+  }, [orders, globalDateRange]);
 
   const metrics = useMemo(() => {
-    const totalLeads = leads.length;
-    const qualifiedLeads = leads.filter(l => ['Contacted', 'Follow-up', 'Quotation Sent', 'Negotiation', 'Order Confirmed', 'Approved'].includes(l.status)).length;
-    const quotationsSent = leads.filter(l => l.status === 'Quotation Sent').length;
-    const confirmedOrders = orders.length;
-    const lostLeads = leads.filter(l => l.status === 'Lost').length;
-    const pendingFollowups = leads.filter(l => l.status === 'Follow-up').length;
-    const convertedLeads = orders.length;
+    const totalLeads = filteredLeads.length;
+    const qualifiedLeads = filteredLeads.filter(l => ['Contacted', 'Follow-up', 'Follow Up', 'Quotation Sent', 'Negotiation', 'Order Confirmed', 'Approved'].includes(l.status)).length;
+    const quotationsSent = filteredLeads.filter(l => l.status === 'Quotation Sent').length;
+    const confirmedOrders = filteredOrders.length;
+    const lostLeads = filteredLeads.filter(l => l.status === 'Lost' || l.status === 'Lost Lead' || l.status === 'Cancelled').length;
+    const pendingFollowups = filteredLeads.filter(l => l.status === 'Follow-up' || l.status === 'Follow Up' || l.status === 'Follow-up Pending').length;
+    const convertedLeads = filteredOrders.length;
     const conversionRate = totalLeads > 0 ? ((convertedLeads / totalLeads) * 100).toFixed(1) : '0';
-    const averageDealValue = confirmedOrders > 0 ? (orders.reduce((sum, o) => sum + (o.quotation_amount || 0), 0) / confirmedOrders) : 0;
+    const averageDealValue = confirmedOrders > 0 ? (filteredOrders.reduce((sum, o) => sum + (o.quotation_amount || 0), 0) / confirmedOrders) : 0;
 
     return {
       totalLeads,
@@ -36,55 +55,54 @@ export const OwnerSalesDetailed: React.FC = () => {
       conversionRate,
       averageDealValue
     };
-  }, [leads, orders]);
+  }, [filteredLeads, filteredOrders]);
 
   // Chart Data: Lead Source
   const leadSourceData = useMemo(() => {
     const sources: Record<string, number> = {};
-    leads.forEach(l => {
-      const source = l.source || 'Other';
+    filteredLeads.forEach(l => {
+      const source = l.source || l.lead_source || 'Other';
       sources[source] = (sources[source] || 0) + 1;
     });
     return Object.entries(sources).map(([name, value]) => ({ name, value }));
-  }, [leads]);
+  }, [filteredLeads]);
 
   // Chart Data: Lead Status
   const leadStatusData = useMemo(() => {
     const statuses: Record<string, number> = {};
-    leads.forEach(l => {
+    filteredLeads.forEach(l => {
       const status = l.status || 'New Lead';
       statuses[status] = (statuses[status] || 0) + 1;
     });
     return Object.entries(statuses).map(([name, value]) => ({ name, value }));
-  }, [leads]);
+  }, [filteredLeads]);
 
   // Monthly Lead Inflow
   const monthlyLeadsData = useMemo(() => {
     const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
     const data = months.map(m => ({ name: m, leads: 0 }));
-    leads.forEach(l => {
-      if (!l.created_date) return;
-      const date = new Date(l.created_date);
-      const year = date.getFullYear();
-      if (!isNaN(year) && year === new Date().getFullYear()) {
-        const monthIndex = date.getMonth();
-        if (!isNaN(monthIndex) && data[monthIndex]) {
-          data[monthIndex].leads++;
-        }
+    const activeYear = normalizeToYMD(globalDateRange.end || globalDateRange.start)?.slice(0, 4) || String(new Date().getFullYear());
+    filteredLeads.forEach(l => {
+      const ymd = normalizeToYMD(l.created_date || l.created_at);
+      if (!ymd) return;
+      if (!globalDateRange.start && !globalDateRange.end && ymd.slice(0, 4) !== activeYear) return;
+      const monthIndex = parseInt(ymd.slice(5, 7), 10) - 1;
+      if (monthIndex >= 0 && monthIndex < 12 && data[monthIndex]) {
+        data[monthIndex].leads++;
       }
     });
     return data;
-  }, [leads]);
+  }, [filteredLeads, globalDateRange]);
 
   // Revenue by Sales Person
   const revenueBySalesPerson = useMemo(() => {
     const persons: Record<string, number> = {};
-    orders.forEach(o => {
-      const person = o.assigned_to_name || 'Unassigned';
+    filteredOrders.forEach(o => {
+      const person = o.assigned_to_name || o.sales_person || 'Unassigned';
       persons[person] = (persons[person] || 0) + (o.quotation_amount || 0);
     });
     return Object.entries(persons).map(([name, value]) => ({ name, value })).sort((a, b) => b.value - a.value);
-  }, [orders]);
+  }, [filteredOrders]);
 
   const COLORS = ['#6366F1', '#10B981', '#F59E0B', '#EF4444', '#A78BFA', '#F472B6', '#2DD4BF', '#FACC15'];
 
@@ -270,24 +288,24 @@ export const OwnerSalesDetailed: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-zinc-900">
-              {leads.slice(0, 10).map((l, idx) => (
-                <tr key={idx} className="hover:bg-zinc-900/40 transition-colors">
+              {filteredLeads.slice(0, 10).map((l, idx) => (
+                <tr key={l.lead_id || idx} className="hover:bg-zinc-900/40 transition-colors">
                   <td className="p-4 text-zinc-400 font-mono">
-                    {l.created_date && !isNaN(new Date(l.created_date).getTime()) 
-                      ? formatDateDDMMYY(l.created_date) 
-                      : 'N/A'}
+                    {normalizeToYMD(l.created_date || l.created_at)
+                      ? formatDateDDMMYY(l.created_date || l.created_at)
+                      : '—'}
                   </td>
                   <td className="p-4 font-bold text-zinc-100">{l.customer_name}</td>
                   <td className="p-4 text-zinc-400 font-mono">
-                    {l.event_date && !isNaN(new Date(l.event_date).getTime()) 
-                      ? formatDateDDMMYY(l.event_date) 
-                      : 'N/A'}
+                    {normalizeToYMD(l.event_date)
+                      ? formatDateDDMMYY(l.event_date)
+                      : '—'}
                   </td>
-                  <td className="p-4 text-zinc-300 italic">{l.assigned_to_name || 'Unassigned'}</td>
+                  <td className="p-4 text-zinc-300 italic">{l.assigned_to_name || l.sales_person || 'Unassigned'}</td>
                   <td className="p-4">
                     <span className={`px-2 py-0.5 rounded text-[10px] font-bold ${
                       l.status === 'Order Confirmed' ? 'bg-emerald-500/10 text-emerald-500' :
-                      l.status === 'Lost' ? 'bg-rose-500/10 text-rose-500' :
+                      l.status === 'Lost' || l.status === 'Lost Lead' ? 'bg-rose-500/10 text-rose-500' :
                       'bg-indigo-500/10 text-indigo-500'
                     }`}>
                       {l.status}
@@ -296,6 +314,11 @@ export const OwnerSalesDetailed: React.FC = () => {
                   <td className="p-4 text-zinc-200 font-mono">{formatINR(l.budget || 0)}</td>
                 </tr>
               ))}
+              {filteredLeads.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="p-8 text-center text-zinc-500 italic">No leads found for the selected date range.</td>
+                </tr>
+              )}
             </tbody>
           </table>
         </div>

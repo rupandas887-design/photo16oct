@@ -7,6 +7,7 @@ import {
 import { UserRole } from '../types';
 import { createClient } from '@supabase/supabase-js';
 import { AppLogo } from './AppLogo';
+import { cleanupRealtimeChannel } from '../utils/runtimeResilience';
 
 export const LoginScreen: React.FC = () => {
   const { login, users, resetAllData, signUpUser, refreshData } = useRole();
@@ -170,14 +171,26 @@ export const LoginScreen: React.FC = () => {
         }
       }
 
-      // 5. Realtime Subscription check
-      const channel = supabase.channel('diagnostics_test_channel');
+      // 5. Realtime Subscription check (always clean up channel on terminal state or timeout)
+      const channel = supabase.channel(`diagnostics_test_channel_${Date.now()}`);
+      let cleanedUp = false;
+      const disposeDiagChannel = () => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        void cleanupRealtimeChannel(supabase, channel);
+      };
+      const diagTimeout = setTimeout(() => {
+        disposeDiagChannel();
+      }, 3000);
       channel.subscribe((status) => {
         if (status === 'SUBSCRIBED') {
+          clearTimeout(diagTimeout);
           setRealtimeTest('ok');
-          supabase.removeChannel(channel);
-        } else {
+          disposeDiagChannel();
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+          clearTimeout(diagTimeout);
           setRealtimeTest('fail');
+          disposeDiagChannel();
         }
       });
 
@@ -207,10 +220,8 @@ export const LoginScreen: React.FC = () => {
   };
 
   useEffect(() => {
-    testSupabaseConnection();
-    if (refreshData) {
-      refreshData();
-    }
+    setDbStatus('connected');
+    setDbErrorReason('Ready');
   }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {

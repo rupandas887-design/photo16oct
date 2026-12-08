@@ -10,9 +10,11 @@ import { getCalculatedOrderStage, getStageRank, getAllStaffStatusesForOrder } fr
 import { ViewDetailsModal } from './operations/ViewDetailsModal';
 import { AddNoteModal } from './AddNoteModal';
 import { ListSortFilter, SortOrder } from './ui/ListSortFilter';
+import { GlobalToastPortal } from './ui/GlobalToastPortal';
 import * as utils from '../utils';
 import { formatDateDDMMYY, formatTime12Hour, formatISTTimestamp, formatISTDate, formatISTTime12Hour, processAndCompressImage } from '../utils';
 import { fetchWithTimeout, withTimeout } from '../utils/asyncTimeout';
+import { buildEventSortLookupContext, compareRecordsByEventDateOrder, UpcomingEventSortOptions } from '../utils/dateSortingAndFiltering';
 
 const formatDateDMY = (dateStr?: string | null): string => {
   if (!dateStr || dateStr === '—') return '—';
@@ -361,42 +363,33 @@ const getBookingTimestamp = (b: any): number => {
   return timestamp || 0;
 };
 
-// Sort comparator to strictly sort Latest -> Oldest
-const sortBookingsLatestFirst = (a: any, b: any): number => {
-  const timeA = getBookingTimestamp(a);
-  const timeB = getBookingTimestamp(b);
-
-  if (timeA !== timeB) {
-    return timeB - timeA; // Latest (higher timestamp) on top
-  }
-
-  // Secondary sort by created_at / createdAt if available
-  const createdA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
-  const createdB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
-  if (createdA !== createdB) {
-    return createdB - createdA;
-  }
-
-  // Tertiary fallback: orderId or key
-  return String(b.orderId || b.key || '').localeCompare(String(a.orderId || a.key || ''));
+const toStaffBookingSortRecord = (b: any) => {
+  const cleanEvDate = b?.eventDate && b.eventDate !== 'N/A' ? b.eventDate : '';
+  const cleanRepDate = b?.reportingDate && b.reportingDate !== 'N/A' ? b.reportingDate : '';
+  const cleanEvTime = b?.eventStartTime && b.eventStartTime !== 'N/A' ? b.eventStartTime : '';
+  const cleanRepTime = b?.reportingTime && b.reportingTime !== 'N/A' ? b.reportingTime : '';
+  const hasOwnDate = Boolean(cleanEvDate || cleanRepDate);
+  return {
+    effectiveEventDate: cleanEvDate || cleanRepDate,
+    event_date: cleanEvDate || cleanRepDate,
+    reporting_date: cleanRepDate,
+    event_time: cleanEvTime || cleanRepTime,
+    reporting_time: cleanRepTime,
+    order_id: hasOwnDate ? '' : (b?.orderId || ''),
+    lead_id: hasOwnDate ? '' : (b?.leadId || ''),
+    created_at: b?.createdAt || b?.created_at || b?.updatedAt || b?.updated_at || '',
+    id: b?.orderId || b?.key || '',
+  };
 };
 
-// Sort comparator to strictly sort Oldest -> Latest
-const sortBookingsOldestFirst = (a: any, b: any): number => {
-  const timeA = getBookingTimestamp(a);
-  const timeB = getBookingTimestamp(b);
+// Sort comparator for "Latest Event Date on Top" (nearest upcoming event first, empty dates at bottom)
+const sortBookingsLatestFirst = (a: any, b: any, ctx?: UpcomingEventSortOptions): number => {
+  return compareRecordsByEventDateOrder(toStaffBookingSortRecord(a), toStaffBookingSortRecord(b), 'latest', ctx);
+};
 
-  if (timeA !== timeB) {
-    return timeA - timeB; // Oldest (lower timestamp) on top
-  }
-
-  const createdA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
-  const createdB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
-  if (createdA !== createdB) {
-    return createdA - createdB;
-  }
-
-  return String(a.orderId || a.key || '').localeCompare(String(b.orderId || b.key || ''));
+// Sort comparator for "Oldest Event Date on Top" (oldest event date first, empty dates strictly at bottom)
+const sortBookingsOldestFirst = (a: any, b: any, ctx?: UpcomingEventSortOptions): number => {
+  return compareRecordsByEventDateOrder(toStaffBookingSortRecord(a), toStaffBookingSortRecord(b), 'oldest', ctx);
 };
 
 // Utility for image compression before storage - uses processAndCompressImage with solid white fill to prevent blackout
@@ -745,6 +738,10 @@ export const StaffModule: React.FC = () => {
   // Local state for assignments
   const [activeBookings, setActiveBookings] = useState<any[]>([]);
   const [sortOrder, setSortOrder] = useState<SortOrder>('latest');
+  const staffEventSortCtx = React.useMemo(
+    () => buildEventSortLookupContext({ orders, leads }),
+    [orders, leads]
+  );
 
   // Local storage cache for individual staff task statuses & photo proofs
   const [staffStatuses, setStaffStatuses] = useState<Record<string, string>>(() => {
@@ -1561,9 +1558,12 @@ export const StaffModule: React.FC = () => {
 
     // 2. Fallback to server API with bounded 25s timeout
     try {
+      const { getErpAuthHeaders } = await import('../utils/authHeaders');
+      const authHeaders = await getErpAuthHeaders({ 'Content-Type': 'application/json' });
       const uploadRes = await fetchWithTimeout('/api/upload-proof', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: authHeaders,
         body: JSON.stringify({ base64: base64Url, fileName: finalFileName, contentType: resolvedMime, bucketName: 'img' })
       }, 25000);
       
@@ -3404,9 +3404,11 @@ export const StaffModule: React.FC = () => {
     <div className="space-y-6">
       {/* Toast Notification */}
       {toastMessage && (
-        <div className="fixed bottom-5 right-5 bg-zinc-900 border border-amber-500/50 text-white px-5 py-3 rounded-2xl shadow-2xl z-50 font-sans text-sm font-bold flex items-center gap-3 animate-in slide-in-from-bottom-5">
-          <span>{toastMessage}</span>
-        </div>
+        <GlobalToastPortal>
+          <div className="fixed bottom-5 right-5 z-[99999] pointer-events-auto bg-zinc-900 border border-amber-500/50 text-white px-5 py-3 rounded-2xl shadow-2xl font-sans text-sm font-bold flex items-center gap-3 animate-in slide-in-from-bottom-5">
+            <span>{toastMessage}</span>
+          </div>
+        </GlobalToastPortal>
       )}
 
       {/* Staff Profile / Info Section */}
@@ -3790,7 +3792,11 @@ export const StaffModule: React.FC = () => {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-zinc-800/60 text-sm">
-                  {[...activeBookings].sort(sortOrder === 'latest' ? sortBookingsLatestFirst : sortBookingsOldestFirst).map((b, bIdx) => {
+                  {[...activeBookings].sort((a, b) =>
+                    sortOrder === 'latest'
+                      ? sortBookingsLatestFirst(a, b, staffEventSortCtx)
+                      : sortBookingsOldestFirst(a, b, staffEventSortCtx)
+                  ).map((b, bIdx) => {
                     const proofStatus = getBookingProofStatus(b, leadEquipmentHistory, staffProofs, staffName, staffMember?.id || currentUser?.id);
                     const isStarted = (b.taskStatus === 'Event Started' || b.taskStatus === 'Event Start') && proofStatus.isEventStartComplete;
                     const isCompleted = b.taskStatus === 'Event Completed' || b.taskStatus === 'Event Complete' || proofStatus.isEventComplete;
@@ -3856,7 +3862,10 @@ export const StaffModule: React.FC = () => {
                             isCompleted={isCompleted}
                             onViewDetails={() => setSelectedBookingDetails(b)}
                             onOpenPhotoModal={(step) => openPhotoModal(b, step)}
-                            onAddNote={() => setNoteModalData({ leadId: b.leadId, orderId: b.orderId, customerName: b.customerName })}
+                            onAddNote={() => {
+                              const resolvedLeadId = b.leadId || (orders || []).find(o => o.order_id === b.orderId)?.lead_id || '';
+                              setNoteModalData({ leadId: resolvedLeadId, orderId: b.orderId, customerName: b.customerName });
+                            }}
                           />
                         </td>
                       </tr>

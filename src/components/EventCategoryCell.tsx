@@ -1,6 +1,7 @@
 import React from 'react';
 import { Lead } from '../types';
 import { deserializeLeadEvents, formatDateDDMMYY } from '../utils';
+import { normalizeToYMD } from '../utils/dateSortingAndFiltering';
 
 export interface EventCategoryCellProps {
   lead?: Lead | any;
@@ -68,30 +69,12 @@ export const cleanText = (str?: any): string => {
 export const getEventCategoryDateTimeTimestamp = (dateStr: string, timeStr?: string): number => {
   const cleanDate = cleanText(dateStr);
   if (!cleanDate) return 0;
-  const s = cleanDate;
-  let year = 1970;
-  let month = 0;
-  let day = 1;
-
-  if (/^\d{1,2}[-/.]\d{1,2}[-/.](\d{2}|\d{4})$/.test(s)) {
-    const parts = s.split(/[-/.]/);
-    day = parseInt(parts[0], 10);
-    month = parseInt(parts[1], 10) - 1;
-    year = parseInt(parts[2], 10);
-    if (year < 100) year += 2000;
-  } else if (/^\d{4}[-/.]\d{1,2}[-/.]\d{1,2}$/.test(s)) {
-    const parts = s.split(/[-/.]/);
-    year = parseInt(parts[0], 10);
-    month = parseInt(parts[1], 10) - 1;
-    day = parseInt(parts[2], 10);
-  } else {
-    const d = new Date(s);
-    if (!isNaN(d.getTime())) {
-      year = d.getFullYear();
-      month = d.getMonth();
-      day = d.getDate();
-    }
-  }
+  const ymd = normalizeToYMD(cleanDate);
+  if (!ymd) return 0;
+  const [yStr, mStr, dStr] = ymd.split('-');
+  const year = parseInt(yStr, 10);
+  const month = parseInt(mStr, 10) - 1;
+  const day = parseInt(dStr, 10);
 
   let hours = 0;
   let minutes = 0;

@@ -12,7 +12,8 @@ import { CustomPackageMaster } from './CustomPackageMaster';
 import { AnimatedSalesGreeting } from './sales/AnimatedSalesGreeting';
 import { DashboardGreetingHeader } from './DashboardGreetingHeader';
 import { useRole } from './RoleContext';
-import { Plus, AlertTriangle, RefreshCw, FileText, Calendar, Users, Layers, Sparkles } from 'lucide-react';
+import { GlobalToastPortal } from './ui/GlobalToastPortal';
+import { Plus, AlertTriangle, RefreshCw, FileText, Calendar, Users, Layers, Sparkles, X } from 'lucide-react';
 
 interface ErrorBoundaryProps {
   children: ReactNode;
@@ -148,6 +149,34 @@ export const SalesDashboardModule: React.FC<SalesModuleProps> = ({
   return (
     <SalesErrorBoundary>
       <div id="sales_module" className="space-y-6">
+        {state.crmToast && (
+          <GlobalToastPortal>
+            <div className="fixed top-4 right-4 z-[99999] pointer-events-none max-w-md w-[calc(100vw-2rem)] flex justify-end">
+              <div
+                id="crm-toast-container"
+                className={`pointer-events-auto p-3.5 rounded-xl shadow-2xl flex items-start gap-2.5 animate-in fade-in slide-in-from-top-2 duration-200 border backdrop-blur-md ${
+                  state.crmToast.type === 'success'
+                    ? 'bg-emerald-950/95 border-emerald-500/35 text-emerald-300'
+                    : 'bg-red-950/95 border-red-500/35 text-red-300'
+                }`}
+              >
+                <span className="shrink-0 mt-0.5">{state.crmToast.type === 'success' ? '⚡' : '⚠️'}</span>
+                <span className="text-xs font-mono font-bold whitespace-pre-wrap flex-1">{state.crmToast.message}</span>
+                {typeof state.setCrmToast === 'function' && (
+                  <button
+                    type="button"
+                    onClick={() => state.setCrmToast(null)}
+                    className="p-0.5 rounded hover:bg-white/10 text-current opacity-70 hover:opacity-100 cursor-pointer shrink-0"
+                    aria-label="Dismiss notification"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            </div>
+          </GlobalToastPortal>
+        )}
+
         {/* Schema / Integrity Exception Modal */}
         {state.statusError && (
           <div className="fixed inset-0 bg-slate-955/90 backdrop-blur-md z-[9999] flex items-center justify-center p-4">

@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useEffect, useRef, useCallback, useDeferredValue } from 'react';
 import { createPortal } from 'react-dom';
 import { useRole } from '../RoleContext';
+import { GlobalToastPortal } from '../ui/GlobalToastPortal';
 import { 
   DollarSign, 
   Search, 
@@ -33,7 +34,16 @@ import { compareAlphanumeric } from '../ui/ListSortFilter';
 import { PaymentHistoryModal } from '../PaymentHistoryModal';
 import { UpdatePaymentModal } from './UpdatePaymentModal';
 import { supabaseClient } from '../../supabaseClient';
+import { scheduleObjectUrlRevoke } from '../../utils/runtimeResilience';
 import { DateFilterInput } from '../ui/DateFilterInput';
+import {
+  compareByEventDateColumnMode,
+  compareByUpcomingEventDate,
+  getLocalTodayYMD,
+  isWithinInclusiveDateRange,
+  normalizeDateRangeBounds,
+  normalizeToYMD,
+} from '../../utils/dateSortingAndFiltering';
 
 export const PendingPaymentsReport: React.FC = () => {
   const { leads, orders, payments, currentUserName, recordPayment, refreshData, paymentHistory: contextPaymentHistory } = useRole();
@@ -157,11 +167,11 @@ export const PendingPaymentsReport: React.FC = () => {
   const [currentPage, setCurrentPage] = useState(1);
   const [pageSize, setPageSize] = useState<number>(25);
 
-  // 3-State Column Header Sorting: Days Overdue, Pending Amount, Paid Amount, Total Amount, Order ID, Overdue Since
-  const [sortColumn, setSortColumn] = useState<'days_overdue' | 'pending_amount' | 'paid_amount' | 'total_amount' | 'order_id' | 'overdue_since' | null>(null);
+  // 3-State Column Header Sorting: Event Date, Days Overdue, Pending Amount, Paid Amount, Total Amount, Order ID, Overdue Since
+  const [sortColumn, setSortColumn] = useState<'event_date' | 'days_overdue' | 'pending_amount' | 'paid_amount' | 'total_amount' | 'order_id' | 'overdue_since' | null>(null);
   const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('asc');
 
-  const handleColumnSort = (column: 'days_overdue' | 'pending_amount' | 'paid_amount' | 'total_amount' | 'order_id' | 'overdue_since') => {
+  const handleColumnSort = (column: 'event_date' | 'days_overdue' | 'pending_amount' | 'paid_amount' | 'total_amount' | 'order_id' | 'overdue_since') => {
     if (sortColumn !== column) {
       // 1st click -> Ascending
       setSortColumn(column);
@@ -170,7 +180,7 @@ export const PendingPaymentsReport: React.FC = () => {
       // 2nd click -> Descending
       setSortDirection('desc');
     } else {
-      // 3rd click -> Reset / Original order
+      // 3rd click -> Reset / Default upcoming event date order
       setSortColumn(null);
       setSortDirection('asc');
     }
@@ -224,33 +234,9 @@ export const PendingPaymentsReport: React.FC = () => {
     }
   }, [showDetailsModal]);
 
-  // Normalize date string to standard YYYY-MM-DD
+  // Normalize date string to canonical YYYY-MM-DD across all formats without UTC shifts
   const normalizeToYYYYMMDD = (dStr?: string): string => {
-    if (!dStr) return '';
-    const s = String(dStr).split('T')[0].trim();
-    if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
-    const dmyMatch = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
-    if (dmyMatch) {
-      const day = dmyMatch[1].padStart(2, '0');
-      const month = dmyMatch[2].padStart(2, '0');
-      const year = dmyMatch[3];
-      return `${year}-${month}-${day}`;
-    }
-    const ymdSlashMatch = s.match(/^(\d{4})\/(\d{1,2})\/(\d{1,2})$/);
-    if (ymdSlashMatch) {
-      const year = ymdSlashMatch[1];
-      const month = ymdSlashMatch[2].padStart(2, '0');
-      const day = ymdSlashMatch[3].padStart(2, '0');
-      return `${year}-${month}-${day}`;
-    }
-    const parsed = new Date(s);
-    if (!isNaN(parsed.getTime())) {
-      const y = parsed.getFullYear();
-      const m = String(parsed.getMonth() + 1).padStart(2, '0');
-      const d = String(parsed.getDate()).padStart(2, '0');
-      return `${y}-${m}-${d}`;
-    }
-    return s;
+    return normalizeToYMD(dStr) || '';
   };
 
   // Helper to extract sequential number from Order ID (e.g. "OR063" -> 63, "OR057" -> 57, "OR030" -> 30)
@@ -312,21 +298,21 @@ export const PendingPaymentsReport: React.FC = () => {
     return formatReportDate(dateStr) || dateStr;
   };
   
-  // Start date default: 3 months ago to 1 year ahead
+  // Start date default: 6 months ago to 1 year ahead (local calendar time)
   const defaultStartDate = useMemo(() => {
     const d = new Date();
     d.setMonth(d.getMonth() - 6);
-    return d.toISOString().split('T')[0];
+    return getLocalTodayYMD(d);
   }, []);
 
   const defaultEndDate = useMemo(() => {
     const d = new Date();
     d.setMonth(d.getMonth() + 12);
-    return d.toISOString().split('T')[0];
+    return getLocalTodayYMD(d);
   }, []);
 
-  const [startDate, setStartDate] = useState(defaultStartDate);
-  const [endDate, setEndDate] = useState(defaultEndDate);
+  const [startDate, setStartDate] = useState('');
+  const [endDate, setEndDate] = useState('');
   const [showFilters, setShowFilters] = useState(false);
 
   // Card click active selector
@@ -438,7 +424,7 @@ export const PendingPaymentsReport: React.FC = () => {
 
   // Compile real-time pending payment records using saved Order records as the PRIMARY record source
   const allPendingRecords = useMemo(() => {
-    const TODAY_STR = new Date().toISOString().split('T')[0];
+    const TODAY_STR = getLocalTodayYMD();
 
     // O(1) lookup tables for leads and payments
     const leadByLeadId = new Map<string, any>();
@@ -579,20 +565,10 @@ export const PendingPaymentsReport: React.FC = () => {
         }];
       }
 
-      // Sort events: newest event date first
-      const sortedEvents = [...orderEvents].sort((a: any, b: any) => {
-        const da = a.event_date || '';
-        const db = b.event_date || '';
-        if (da && db && da !== db) {
-          return db.localeCompare(da);
-        }
-        if (da && !db) return -1;
-        if (!da && db) return 1;
-        const timeA = new Date(a?.created_at || a?.createdAt || 0).getTime();
-        const timeB = new Date(b?.created_at || b?.createdAt || 0).getTime();
-        if (timeA && timeB && timeA !== timeB) return timeB - timeA;
-        return String(b.id || '').localeCompare(String(a.id || ''));
-      });
+      // Sort events so earliest upcoming event date appears first (then most recent past, then null/empty at bottom)
+      const sortedEvents = [...orderEvents].sort((a: any, b: any) =>
+        compareByUpcomingEventDate(a, b, { todayYMD: TODAY_STR })
+      );
 
       const primaryEvent = sortedEvents[0] || null;
       const primaryEventDate = primaryEvent?.event_date || normalizeToYYYYMMDD(order?.event_date || lead?.event_date || '');
@@ -711,8 +687,8 @@ export const PendingPaymentsReport: React.FC = () => {
       if (rec) records.push(rec);
     });
 
-    // Sort: Newest Order ID first using actual system's latest Order ID / order creation sequence
-    return records.sort(compareOrderRecords);
+    // Sort Order rows so earliest upcoming event date appears at the top and null/empty event dates at the bottom
+    return records.sort((a, b) => compareByUpcomingEventDate(a, b, { todayYMD: TODAY_STR }));
   }, [orders, leads, payments, historiesByOrderId]);
 
   // Dynamically retrieve the real-time record to keep modal updated
@@ -724,10 +700,9 @@ export const PendingPaymentsReport: React.FC = () => {
   // Compute metrics for the Pending Payment Analytics Cards in a single efficient O(N) pass
   const stats = useMemo(() => {
     const today = new Date();
-    const todayStr = today.toISOString().split('T')[0];
-    const endOfWeek = new Date();
-    endOfWeek.setDate(today.getDate() + (7 - today.getDay()));
-    const endOfWeekStr = endOfWeek.toISOString().split('T')[0];
+    const todayStr = getLocalTodayYMD(today);
+    const endOfWeek = new Date(today.getFullYear(), today.getMonth(), today.getDate() + (7 - today.getDay()));
+    const endOfWeekStr = getLocalTodayYMD(endOfWeek);
 
     let totalPendingOrders = 0;
     let fullyPaidOrders = 0;
@@ -823,46 +798,62 @@ export const PendingPaymentsReport: React.FC = () => {
     }
 
     if (dateFilterOption === 'Custom Date Range') {
+      const bounds = normalizeDateRangeBounds(customStartDate, customEndDate);
       return {
-        start: customStartDate ? normalizeToYYYYMMDD(customStartDate) : '',
-        end: customEndDate ? normalizeToYYYYMMDD(customEndDate) : ''
+        start: bounds.start || '',
+        end: bounds.end || ''
       };
     }
 
     return { start: '', end: '' };
   }, [dateFilterOption, customStartDate, customEndDate]);
 
-  // Apply filters and date ranges strictly using actual saved Event Date
+  const handleResetAllPaymentFilters = useCallback(() => {
+    setGlobalSearch('');
+    setSearchTerm('');
+    setSearchOrderId('');
+    setEventTypeFilter('All');
+    setPaymentStatusFilter('All');
+    setActiveCardFilter('All');
+    setDateFilterOption('All Time');
+    setCustomStartDate('');
+    setCustomEndDate('');
+    setStartDate('');
+    setEndDate('');
+    setSortColumn(null);
+    setSortDirection('asc');
+  }, []);
+
+  const hasActivePaymentFilters = Boolean(
+    globalSearch.trim() ||
+    searchTerm.trim() ||
+    searchOrderId.trim() ||
+    eventTypeFilter !== 'All' ||
+    paymentStatusFilter !== 'All' ||
+    activeCardFilter !== 'All' ||
+    dateFilterOption !== 'All Time'
+  );
+
+  // Apply inclusive filters and date ranges strictly using actual saved Event Date
   const filteredRecords = useMemo(() => {
     const today = new Date();
-    const todayStr = today.toISOString().split('T')[0];
-    const endOfWeek = new Date();
-    endOfWeek.setDate(today.getDate() + (7 - today.getDay()));
-    const endOfWeekStr = endOfWeek.toISOString().split('T')[0];
+    const todayStr = getLocalTodayYMD(today);
+    const endOfWeek = new Date(today.getFullYear(), today.getMonth(), today.getDate() + (7 - today.getDay()));
+    const endOfWeekStr = getLocalTodayYMD(endOfWeek);
 
     const result = allPendingRecords.map(rec => {
-      // 1. FILTER BY SAVED EVENT DATE (Case-tested across single and multi-event orders)
+      // 1. INCLUSIVE FILTER BY SAVED EVENT DATE (supporting old & new date ranges across single and multi-event orders)
       const { start: dateStart, end: dateEnd } = activeEventDateRange;
       let matchingEvents: any[] = [];
       let isDateMatch = true;
 
       if (dateStart || dateEnd) {
-        const isDateWithinRange = (dStr?: string) => {
-          if (!dStr) return false;
-          const clean = normalizeToYYYYMMDD(dStr);
-          if (!clean) return false;
-          if (dateStart && clean < dateStart) return false;
-          if (dateEnd && clean > dateEnd) return false;
-          return true;
-        };
-
-        // For multi-event orders, treat each event independently using exact event ID & exact saved event_date
         if (rec.events && Array.isArray(rec.events) && rec.events.length > 0) {
           matchingEvents = rec.events.filter((ev: any) => {
             const d = ev.event_date || ev.event_start_date;
-            return isDateWithinRange(d);
+            return isWithinInclusiveDateRange(d, dateStart, dateEnd);
           });
-        } else if (isDateWithinRange(rec.eventDate)) {
+        } else if (isWithinInclusiveDateRange(rec.eventDate, dateStart, dateEnd)) {
           matchingEvents = [{
             id: rec.lead.lead_id,
             event_name: rec.eventType,
@@ -931,12 +922,17 @@ export const PendingPaymentsReport: React.FC = () => {
       };
     }).filter(Boolean) as any[];
 
-    // 3-State Column Sorting for: Days Overdue, Pending Amount, Paid Amount, Total Amount, Order ID, Overdue Since
+    // Default sort: Earliest upcoming event date at top, null/empty event dates strictly at bottom
     if (!sortColumn) {
-      return result.sort(compareOrderRecords);
+      return result.sort((a, b) => compareByUpcomingEventDate(a, b, { todayYMD: todayStr }));
     }
 
     return result.sort((a, b) => {
+      // 0. Event Date (chronological asc / desc, keeping null/empty event dates strictly at bottom)
+      if (sortColumn === 'event_date') {
+        return compareByEventDateColumnMode(a, b, sortDirection, { todayYMD: todayStr });
+      }
+
       // 1. Days Overdue (Numeric)
       if (sortColumn === 'days_overdue') {
         const effA = a.effectiveEventDate || a.eventDate;
@@ -946,7 +942,7 @@ export const PendingPaymentsReport: React.FC = () => {
         if (daysA !== daysB) {
           return sortDirection === 'asc' ? daysA - daysB : daysB - daysA;
         }
-        return compareOrderRecords(a, b);
+        return compareByUpcomingEventDate(a, b, { todayYMD: todayStr });
       }
 
       // 2. Pending Amount (Numeric)
@@ -956,7 +952,7 @@ export const PendingPaymentsReport: React.FC = () => {
         if (pendA !== pendB) {
           return sortDirection === 'asc' ? pendA - pendB : pendB - pendA;
         }
-        return compareOrderRecords(a, b);
+        return compareByUpcomingEventDate(a, b, { todayYMD: todayStr });
       }
 
       // 3. Paid Amount (Numeric)
@@ -966,7 +962,7 @@ export const PendingPaymentsReport: React.FC = () => {
         if (paidA !== paidB) {
           return sortDirection === 'asc' ? paidA - paidB : paidB - paidA;
         }
-        return compareOrderRecords(a, b);
+        return compareByUpcomingEventDate(a, b, { todayYMD: todayStr });
       }
 
       // 4. Total Amount (Numeric)
@@ -976,7 +972,7 @@ export const PendingPaymentsReport: React.FC = () => {
         if (totA !== totB) {
           return sortDirection === 'asc' ? totA - totB : totB - totA;
         }
-        return compareOrderRecords(a, b);
+        return compareByUpcomingEventDate(a, b, { todayYMD: todayStr });
       }
 
       // 5. Order ID (Alphanumeric sequence)
@@ -993,24 +989,22 @@ export const PendingPaymentsReport: React.FC = () => {
         } else if (idB) {
           return sortDirection === 'asc' ? 1 : -1;
         }
-        return compareOrderRecords(a, b);
+        return compareByUpcomingEventDate(a, b, { todayYMD: todayStr });
       }
 
-      // 6. Overdue Since (Actual saved date)
+      // 6. Overdue Since (Actual saved date; null/empty strictly at bottom)
       if (sortColumn === 'overdue_since') {
-        const dStrA = a.paymentStatus === 'Fully Paid' ? '' : (a.effectiveEventDate || a.eventDate || '');
-        const dStrB = b.paymentStatus === 'Fully Paid' ? '' : (b.effectiveEventDate || b.eventDate || '');
-        const tsA = dStrA ? (Date.parse(normalizeToYYYYMMDD(dStrA)) || 0) : 0;
-        const tsB = dStrB ? (Date.parse(normalizeToYYYYMMDD(dStrB)) || 0) : 0;
-        if (tsA > 0 && tsB > 0 && tsA !== tsB) {
-          return sortDirection === 'asc' ? tsA - tsB : tsB - tsA;
+        const dStrA = a.paymentStatus === 'Fully Paid' ? '' : normalizeToYYYYMMDD(a.effectiveEventDate || a.eventDate || '');
+        const dStrB = b.paymentStatus === 'Fully Paid' ? '' : normalizeToYYYYMMDD(b.effectiveEventDate || b.eventDate || '');
+        if (dStrA && dStrB && dStrA !== dStrB) {
+          return sortDirection === 'asc' ? dStrA.localeCompare(dStrB) : dStrB.localeCompare(dStrA);
         }
-        if (tsA > 0) return -1;
-        if (tsB > 0) return 1;
-        return compareOrderRecords(a, b);
+        if (dStrA && !dStrB) return -1;
+        if (!dStrA && dStrB) return 1;
+        return compareByUpcomingEventDate(a, b, { todayYMD: todayStr });
       }
 
-      return compareOrderRecords(a, b);
+      return compareByUpcomingEventDate(a, b, { todayYMD: todayStr });
     });
   }, [allPendingRecords, activeEventDateRange, deferredGlobalSearch, deferredSearchTerm, deferredSearchOrderId, eventTypeFilter, paymentStatusFilter, activeCardFilter, sortColumn, sortDirection]);
 
@@ -1099,6 +1093,7 @@ export const PendingPaymentsReport: React.FC = () => {
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    scheduleObjectUrlRevoke(url);
   };
 
   const downloadPDFReport = () => {
@@ -1281,14 +1276,18 @@ export const PendingPaymentsReport: React.FC = () => {
       </div>
 
       {updateSuccessMsg && (
-        <div className="bg-emerald-950/40 border border-emerald-500/50 text-emerald-400 p-3 rounded-xl flex items-center justify-between animate-in fade-in slide-in-from-top-2">
-          <div className="flex items-center gap-2">
-            <span className="text-sm font-semibold">{updateSuccessMsg}</span>
+        <GlobalToastPortal>
+          <div className="fixed top-4 right-4 z-[99999] pointer-events-none max-w-md w-[calc(100vw-2rem)] flex justify-end">
+            <div className="pointer-events-auto bg-emerald-950/95 border border-emerald-500/50 text-emerald-300 px-4 py-3 rounded-xl shadow-2xl flex items-center justify-between gap-3 backdrop-blur-md animate-in fade-in slide-in-from-top-2">
+              <div className="flex items-center gap-2">
+                <span className="text-sm font-semibold">{updateSuccessMsg}</span>
+              </div>
+              <button onClick={() => setUpdateSuccessMsg('')} className="text-emerald-400 hover:text-emerald-200 transition-colors cursor-pointer">
+                ✕
+              </button>
+            </div>
           </div>
-          <button onClick={() => setUpdateSuccessMsg('')} className="text-emerald-500 hover:text-emerald-300 transition-colors">
-            ✕
-          </button>
-        </div>
+        </GlobalToastPortal>
       )}
 
       {/* Pending Payment Analytics Cards (Photocrew Lens-Inspired layout) */}
@@ -1518,32 +1517,142 @@ export const PendingPaymentsReport: React.FC = () => {
           </div>
         )}
 
-        {/* Filter Summary Status */}
-        <div className="flex items-center justify-between text-[11px] text-zinc-400 font-mono pt-1">
-          <div className="flex items-center gap-2">
+        {/* Active Filter Badges & Reset Summary Bar */}
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400 font-mono pt-1">
+          <div className="flex flex-wrap items-center gap-2">
             <span>
               Showing <strong className="text-white">{filteredRecords.length}</strong> of{' '}
               <strong className="text-zinc-300">{allPendingRecords.length}</strong> records
             </span>
-            {activeEventDateRange.start && activeEventDateRange.end && (
-              <span className="text-[10px] bg-zinc-800 px-2 py-0.5 rounded text-amber-400 border border-zinc-700">
-                {dateFilterOption === 'Custom Date Range' ? 'Custom Range' : dateFilterOption}: {formatDateDDMMYY(activeEventDateRange.start)} – {formatDateDDMMYY(activeEventDateRange.end)}
+
+            {dateFilterOption !== 'All Time' && (activeEventDateRange.start || activeEventDateRange.end) && (
+              <span className="inline-flex items-center gap-1.5 text-[10px] bg-amber-500/10 px-2.5 py-0.5 rounded-lg text-amber-300 border border-amber-500/30">
+                <span>
+                  {dateFilterOption === 'Custom Date Range' ? 'Custom Range' : dateFilterOption}:{' '}
+                  {activeEventDateRange.start ? formatDateDDMMYY(activeEventDateRange.start) : 'Any'} –{' '}
+                  {activeEventDateRange.end ? formatDateDDMMYY(activeEventDateRange.end) : 'Any'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDateFilterOption('All Time');
+                    setCustomStartDate('');
+                    setCustomEndDate('');
+                    setStartDate('');
+                    setEndDate('');
+                  }}
+                  className="hover:text-white cursor-pointer"
+                  title="Clear date filter"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </span>
+            )}
+
+            {globalSearch.trim() && (
+              <span className="inline-flex items-center gap-1.5 text-[10px] bg-emerald-500/10 px-2.5 py-0.5 rounded-lg text-emerald-300 border border-emerald-500/30">
+                <span>Search: &ldquo;{globalSearch.trim()}&rdquo;</span>
+                <button
+                  type="button"
+                  onClick={() => setGlobalSearch('')}
+                  className="hover:text-white cursor-pointer"
+                  title="Clear global search"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </span>
+            )}
+
+            {searchTerm.trim() && (
+              <span className="inline-flex items-center gap-1.5 text-[10px] bg-emerald-500/10 px-2.5 py-0.5 rounded-lg text-emerald-300 border border-emerald-500/30">
+                <span>Customer: &ldquo;{searchTerm.trim()}&rdquo;</span>
+                <button
+                  type="button"
+                  onClick={() => setSearchTerm('')}
+                  className="hover:text-white cursor-pointer"
+                  title="Clear customer search"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </span>
+            )}
+
+            {searchOrderId.trim() && (
+              <span className="inline-flex items-center gap-1.5 text-[10px] bg-cyan-500/10 px-2.5 py-0.5 rounded-lg text-cyan-300 border border-cyan-500/30">
+                <span>Order ID: &ldquo;{searchOrderId.trim()}&rdquo;</span>
+                <button
+                  type="button"
+                  onClick={() => setSearchOrderId('')}
+                  className="hover:text-white cursor-pointer"
+                  title="Clear Order ID search"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </span>
+            )}
+
+            {eventTypeFilter !== 'All' && (
+              <span className="inline-flex items-center gap-1.5 text-[10px] bg-indigo-500/10 px-2.5 py-0.5 rounded-lg text-indigo-300 border border-indigo-500/30">
+                <span>Event: {eventTypeFilter}</span>
+                <button
+                  type="button"
+                  onClick={() => setEventTypeFilter('All')}
+                  className="hover:text-white cursor-pointer"
+                  title="Clear event type filter"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </span>
+            )}
+
+            {paymentStatusFilter !== 'All' && (
+              <span className="inline-flex items-center gap-1.5 text-[10px] bg-purple-500/10 px-2.5 py-0.5 rounded-lg text-purple-300 border border-purple-500/30">
+                <span>Status: {paymentStatusFilter}</span>
+                <button
+                  type="button"
+                  onClick={() => setPaymentStatusFilter('All')}
+                  className="hover:text-white cursor-pointer"
+                  title="Clear payment status filter"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </span>
+            )}
+
+            {activeCardFilter !== 'All' && (
+              <span className="inline-flex items-center gap-1.5 text-[10px] bg-rose-500/10 px-2.5 py-0.5 rounded-lg text-rose-300 border border-rose-500/30">
+                <span>
+                  Card:{' '}
+                  {activeCardFilter === 'TotalPending'
+                    ? 'Total Pending Amount'
+                    : activeCardFilter === 'Overdue'
+                    ? 'Overdue Amount'
+                    : activeCardFilter === 'DueToday'
+                    ? 'Due Today'
+                    : activeCardFilter === 'DueThisWeek'
+                    ? 'Due This Week'
+                    : activeCardFilter}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActiveCardFilter('All')}
+                  className="hover:text-white cursor-pointer"
+                  title="Clear metric card filter"
+                >
+                  <X className="w-3 h-3" />
+                </button>
               </span>
             )}
           </div>
-          {(globalSearch || dateFilterOption !== 'This Month') && (
+
+          {hasActivePaymentFilters && (
             <button
               type="button"
-              onClick={() => {
-                setGlobalSearch('');
-                setSearchTerm('');
-                setDateFilterOption('This Month');
-                setCustomStartDate('');
-                setCustomEndDate('');
-              }}
-              className="text-amber-400 hover:text-amber-300 underline cursor-pointer"
+              onClick={handleResetAllPaymentFilters}
+              className="inline-flex items-center gap-1 text-amber-400 hover:text-amber-300 font-bold underline cursor-pointer"
             >
-              Reset Filters
+              <RefreshCw className="w-3 h-3" />
+              <span>Reset Filters</span>
             </button>
           )}
         </div>
@@ -1615,8 +1724,16 @@ export const PendingPaymentsReport: React.FC = () => {
             <label className="block text-[10px] uppercase font-mono font-bold tracking-wider text-zinc-400 mb-1.5">Start Date</label>
             <div className="relative">
               <DateFilterInput 
-                value={startDate}
-                onChange={setStartDate}
+                value={customStartDate || startDate}
+                onChange={(val) => {
+                  setStartDate(val);
+                  setCustomStartDate(val);
+                  if (val || customEndDate) {
+                    setDateFilterOption('Custom Date Range');
+                  } else {
+                    setDateFilterOption('All Time');
+                  }
+                }}
                 className="w-full bg-zinc-950 border border-zinc-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-500 font-mono cursor-pointer"
               />
             </div>
@@ -1626,8 +1743,16 @@ export const PendingPaymentsReport: React.FC = () => {
             <label className="block text-[10px] uppercase font-mono font-bold tracking-wider text-zinc-400 mb-1.5">End Date</label>
             <div className="relative">
               <DateFilterInput 
-                value={endDate}
-                onChange={setEndDate}
+                value={customEndDate || endDate}
+                onChange={(val) => {
+                  setEndDate(val);
+                  setCustomEndDate(val);
+                  if (val || customStartDate) {
+                    setDateFilterOption('Custom Date Range');
+                  } else {
+                    setDateFilterOption('All Time');
+                  }
+                }}
                 className="w-full bg-zinc-950 border border-zinc-800 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus:border-amber-500 font-mono cursor-pointer"
               />
             </div>
@@ -1756,7 +1881,28 @@ export const PendingPaymentsReport: React.FC = () => {
                 <th className="px-4 py-3.5 text-[10px] uppercase font-black tracking-wider text-zinc-400 font-mono text-left">Event Details</th>
 
                 {/* 4. Event Date */}
-                <th className="px-4 py-3.5 text-[10px] uppercase font-black tracking-wider text-zinc-400 font-mono text-center">Event Date</th>
+                <th className="px-4 py-3.5 text-center">
+                  <button
+                    type="button"
+                    onClick={() => handleColumnSort('event_date')}
+                    className="inline-flex items-center justify-center gap-1.5 uppercase font-mono tracking-wider text-[10px] font-black text-zinc-400 hover:text-white transition-colors cursor-pointer select-none group w-full"
+                    title={
+                      sortColumn === 'event_date'
+                        ? sortDirection === 'asc'
+                          ? 'Event Date: Chronological Earliest First (Click for Latest First)'
+                          : 'Event Date: Chronological Latest First (Click for Default Upcoming First)'
+                        : 'Event Date: Earliest Upcoming First (Click for Chronological Earliest First)'
+                    }
+                  >
+                    <span>Event Date</span>
+                    <ArrowUpDown className={`w-3 h-3 transition-colors ${sortColumn === 'event_date' ? (sortDirection === 'asc' ? 'text-sky-400' : 'text-amber-400') : 'text-emerald-400 group-hover:text-emerald-300'}`} />
+                    {sortColumn === 'event_date' && (
+                      <span className={`text-[10px] font-bold font-mono ${sortDirection === 'asc' ? 'text-sky-400' : 'text-amber-400'}`}>
+                        {sortDirection === 'asc' ? '▲' : '▼'}
+                      </span>
+                    )}
+                  </button>
+                </th>
 
                 {/* 5. Total Amount */}
                 <th className="px-4 py-3.5 text-right">

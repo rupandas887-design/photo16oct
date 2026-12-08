@@ -6,6 +6,7 @@ import {
 import { User, UserRole } from '../types';
 import { formatDateDDMMYY, formatStaffErrorMessage } from '../utils';
 import { supabaseClient, currentDiagnosticReport, updateDiagnosticMetric } from '../supabaseClient';
+import { cleanupRealtimeChannel } from '../utils/runtimeResilience';
 
 export const UserManagementModule: React.FC = () => {
   const { users, currentUser, addUser, editUser, toggleUserStatus, resetUserPassword } = useRole();
@@ -92,14 +93,26 @@ export const UserManagementModule: React.FC = () => {
         }
       }
 
-      // 3. Realtime check
-      const channel = supabaseClient.channel('mgmt_diag_channel');
+      // 3. Realtime check (always clean up channel on terminal status or timeout)
+      const channel = supabaseClient.channel(`mgmt_diag_channel_${Date.now()}`);
+      let cleanedUp = false;
+      const disposeDiagChannel = () => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        void cleanupRealtimeChannel(supabaseClient, channel);
+      };
+      const diagTimeout = setTimeout(() => {
+        disposeDiagChannel();
+      }, 3000);
       channel.subscribe((status) => {
         if (status === 'SUBSCRIBED') {
+          clearTimeout(diagTimeout);
           updateDiagnosticMetric('realtime', 'ok');
-          supabaseClient.removeChannel(channel);
-        } else {
+          disposeDiagChannel();
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+          clearTimeout(diagTimeout);
           updateDiagnosticMetric('realtime', 'fail');
+          disposeDiagChannel();
         }
         updateDiagnosticMetric('connection', 'connected');
         setLocalReport({ ...currentDiagnosticReport });

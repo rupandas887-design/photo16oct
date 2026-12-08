@@ -2,6 +2,8 @@ import React, { useState, useRef, useEffect, useId } from 'react';
 import { createPortal } from 'react-dom';
 import { Calendar, Clock, X, Layers } from 'lucide-react';
 import { Lead } from '../types';
+import { deserializeLeadEvents } from '../utils';
+import { normalizeToYMD } from '../utils/dateSortingAndFiltering';
 import { broadcastDropdownOpen } from './ui/useDropdownCoordinator';
 
 export interface EventCellProps {
@@ -21,29 +23,12 @@ export interface DetailedEventItem {
 
 export const getEventDateTimeTimestamp = (dateStr: string, timeStr?: string): number => {
   if (!dateStr || !dateStr.trim()) return 0;
-  const s = dateStr.trim();
-  let year = 1970;
-  let month = 0;
-  let day = 1;
-
-  if (/^\d{1,2}[-/]\d{1,2}[-/]\d{4}$/.test(s)) {
-    const parts = s.split(/[-/]/);
-    day = parseInt(parts[0], 10);
-    month = parseInt(parts[1], 10) - 1;
-    year = parseInt(parts[2], 10);
-  } else if (/^\d{4}[-/]\d{1,2}[-/]\d{1,2}$/.test(s)) {
-    const parts = s.split(/[-/]/);
-    year = parseInt(parts[0], 10);
-    month = parseInt(parts[1], 10) - 1;
-    day = parseInt(parts[2], 10);
-  } else {
-    const d = new Date(s);
-    if (!isNaN(d.getTime())) {
-      year = d.getFullYear();
-      month = d.getMonth();
-      day = d.getDate();
-    }
-  }
+  const ymd = normalizeToYMD(dateStr);
+  if (!ymd) return 0;
+  const [yStr, mStr, dStr] = ymd.split('-');
+  const year = parseInt(yStr, 10);
+  const month = parseInt(mStr, 10) - 1;
+  const day = parseInt(dStr, 10);
 
   let hours = 0;
   let minutes = 0;
@@ -123,11 +108,18 @@ export const getSortedEventsForOrder = (lead: Lead, orders?: any[]): DetailedEve
     ((lead as any).orders && (o.order_id === (lead as any).orders || o.lead_id === (lead as any).orders))
   );
 
-  const rawEventsList = (lead?.events && Array.isArray(lead.events) && lead.events.length > 0)
+  let rawEventsList = (lead?.events && Array.isArray(lead.events) && lead.events.length > 0)
     ? lead.events
     : (linkedOrder?.events && Array.isArray(linkedOrder.events) && linkedOrder.events.length > 0)
       ? linkedOrder.events
       : [];
+
+  if (rawEventsList.length === 0 && lead?.notes_special_customizations) {
+    rawEventsList = deserializeLeadEvents(lead.notes_special_customizations).events || [];
+  }
+  if (rawEventsList.length === 0 && linkedOrder?.notes_special_customizations) {
+    rawEventsList = deserializeLeadEvents(linkedOrder.notes_special_customizations).events || [];
+  }
 
   if (rawEventsList.length > 0) {
     const list: DetailedEventItem[] = rawEventsList.map((ev: any, idx: number) => {
@@ -455,7 +447,7 @@ export const EventCell: React.FC<EventCellProps> = ({ lead, orders, filterEventD
 
           {/* Footer */}
           <div className="px-3 py-1.5 bg-zinc-950/40 border-t border-zinc-850/60 text-[10px] text-zinc-500 font-mono text-center">
-            {events.length} Event{events.length > 1 ? 's' : ''} (Latest First)
+            {events.length} Event{events.length > 1 ? 's' : ''} (Chronological)
           </div>
         </div>,
         document.body

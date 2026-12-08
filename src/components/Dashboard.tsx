@@ -12,6 +12,12 @@ import { ProjectDetailModal } from './ProjectDetailModal';
 import { AppLogo } from './AppLogo';
 import { BusinessOwnerCalendar } from './BusinessOwnerCalendar';
 import { CameraLensStatsCard, CameraLensTheme } from './CameraLensStatsCard';
+import {
+  buildEventSortLookupContext,
+  compareByUpcomingEventDate,
+  getLocalTodayYMD,
+  normalizeToYMD
+} from '../utils/dateSortingAndFiltering';
 
 export const Dashboard: React.FC = () => {
   const { leads, orders, production, payments, logs, operations, rawFootage, currentUserName, updateOrderStage, updateProduction, logActivity } = useRole();
@@ -20,6 +26,11 @@ export const Dashboard: React.FC = () => {
   const [isDetailModalOpen, setIsDetailModalOpen] = useState(false);
   const [kpiFilter, setKpiFilter] = useState<string>('All');
   const [approvalFeedback, setApprovalFeedback] = useState<string | null>(null);
+
+  const dashboardSortCtx = useMemo(
+    () => buildEventSortLookupContext({ leads, orders }),
+    [leads, orders]
+  );
 
   const reviewQueueOrders = useMemo(() => {
     const validStages = [
@@ -33,17 +44,19 @@ export const Dashboard: React.FC = () => {
       'Project Delivered'
     ];
 
-    return orders.filter(order => {
-      if (order.current_stage === 'Order Closed' || order.current_stage === 'Closed') return false;
+    return orders
+      .filter(order => {
+        if (order.current_stage === 'Order Closed' || order.current_stage === 'Closed') return false;
 
-      const prod = production.find(p => p.tracking_id === order.lead_id || p.order_id === order.lead_id || p.tracking_id === order.order_id);
-      
-      const orderStageMatch = validStages.includes(order.current_stage);
-      const prodStageMatch = prod && validStages.includes(prod.editing_status);
+        const prod = production.find(p => p.tracking_id === order.lead_id || p.order_id === order.lead_id || p.tracking_id === order.order_id);
+        
+        const orderStageMatch = validStages.includes(order.current_stage);
+        const prodStageMatch = prod && validStages.includes(prod.editing_status);
 
-      return orderStageMatch || prodStageMatch;
-    });
-  }, [orders, production]);
+        return orderStageMatch || prodStageMatch;
+      })
+      .sort((a, b) => compareByUpcomingEventDate(a, b, dashboardSortCtx));
+  }, [orders, production, dashboardSortCtx]);
 
   const handleBusinessOwnerFinalApproval = async (order: any) => {
     const lead = leads.find(l => l.lead_id === order.lead_id);
@@ -86,45 +99,50 @@ export const Dashboard: React.FC = () => {
     return () => window.removeEventListener('close-all-popups', handleClose);
   }, []);
 
+  const todayIso = getLocalTodayYMD();
+  const thisMonthStr = todayIso.substring(0, 7);
+
   const filteredOrders = useMemo(() => {
-    return orders.filter(order => {
-      if (kpiFilter === 'All') return true;
-      if (kpiFilter === 'Total Leads') return true;
-      if (kpiFilter === "Today's Inflow") return true;
-      if (kpiFilter === 'This Month Leads') {
-        const thisMonthStr = new Date().toISOString().substring(0, 7);
-        return order.event_date.startsWith(thisMonthStr);
-      }
-      if (kpiFilter === 'Signed Orders') {
-        return order.order_status === 'Confirmed' || order.current_stage === 'Order Confirmed';
-      }
-      if (kpiFilter === 'Pending Shoots') {
-        return order.current_stage !== 'Closed';
-      }
-      if (kpiFilter === 'Events Prepped') {
-        return order.current_stage === 'Operations Assigned' || order.current_stage === 'Event Scheduled';
-      }
-      if (kpiFilter === 'Editing Suite') {
-        const footage = rawFootage?.find(f => f.order_id === order.order_id);
-        const prd = footage ? production.find(p => p.tracking_id === footage.tracking_id) : null;
-        return prd && prd.editing_status !== 'Delivered' && prd.editing_status !== 'Approved';
-      }
-      if (kpiFilter === 'Delivered Reels') {
-        const footage = rawFootage?.find(f => f.order_id === order.order_id);
-        const prd = footage ? production.find(p => p.tracking_id === footage.tracking_id) : null;
-        return prd && prd.editing_status === 'Delivered';
-      }
-      if (kpiFilter === 'Settled Ledger Balance') {
-        const payment = payments.find(p => p.order_id === order.order_id);
-        return payment && (payment.advance_received + payment.final_payment_received) > 0;
-      }
-      if (kpiFilter === 'Receivables') {
-        const payment = payments.find(p => p.order_id === order.order_id);
-        return payment && payment.balance_due > 0;
-      }
-      return true;
-    });
-  }, [orders, kpiFilter, rawFootage, production, payments]);
+    return orders
+      .filter(order => {
+        if (kpiFilter === 'All') return true;
+        if (kpiFilter === 'Total Leads') return true;
+        if (kpiFilter === "Today's Inflow") return true;
+        if (kpiFilter === 'This Month Leads') {
+          const normEventDate = normalizeToYMD(order.event_date);
+          return Boolean(normEventDate && normEventDate.startsWith(thisMonthStr));
+        }
+        if (kpiFilter === 'Signed Orders') {
+          return order.order_status === 'Confirmed' || order.current_stage === 'Order Confirmed';
+        }
+        if (kpiFilter === 'Pending Shoots') {
+          return order.current_stage !== 'Closed';
+        }
+        if (kpiFilter === 'Events Prepped') {
+          return order.current_stage === 'Operations Assigned' || order.current_stage === 'Event Scheduled';
+        }
+        if (kpiFilter === 'Editing Suite') {
+          const footage = rawFootage?.find(f => f.order_id === order.order_id);
+          const prd = footage ? production.find(p => p.tracking_id === footage.tracking_id) : null;
+          return prd && prd.editing_status !== 'Delivered' && prd.editing_status !== 'Approved';
+        }
+        if (kpiFilter === 'Delivered Reels') {
+          const footage = rawFootage?.find(f => f.order_id === order.order_id);
+          const prd = footage ? production.find(p => p.tracking_id === footage.tracking_id) : null;
+          return prd && prd.editing_status === 'Delivered';
+        }
+        if (kpiFilter === 'Settled Ledger Balance') {
+          const payment = payments.find(p => p.order_id === order.order_id);
+          return payment && (payment.advance_received + payment.final_payment_received) > 0;
+        }
+        if (kpiFilter === 'Receivables') {
+          const payment = payments.find(p => p.order_id === order.order_id);
+          return payment && payment.balance_due > 0;
+        }
+        return true;
+      })
+      .sort((a, b) => compareByUpcomingEventDate(a, b, dashboardSortCtx));
+  }, [orders, kpiFilter, rawFootage, production, payments, thisMonthStr, dashboardSortCtx]);
 
   const handleOpenDetailModal = (orderId: string) => {
     setSelectedProjectId(orderId);
@@ -135,12 +153,10 @@ export const Dashboard: React.FC = () => {
   const totalLeads = leads.length;
 
   // 2. Today's Leads
-  const todayIso = new Date().toISOString().split('T')[0];
-  const todaysLeads = leads.filter(l => l.created_date === todayIso).length;
+  const todaysLeads = leads.filter(l => normalizeToYMD(l.created_date) === todayIso).length;
 
   // 3. This Month Leads
-  const thisMonthStr = todayIso.substring(0, 7);
-  const thisMonthLeads = leads.filter(l => l.created_date.startsWith(thisMonthStr)).length;
+  const thisMonthLeads = leads.filter(l => (normalizeToYMD(l.created_date) || '').startsWith(thisMonthStr)).length;
 
   // 4. Confirmed Orders (All orders are confirmed orders in this company)
   const confirmedOrdersNum = orders.length;

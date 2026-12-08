@@ -6,7 +6,7 @@ import {
 import { formatINR, triggerAutoScrollAndFocus } from '../utils';
 
 export const PaymentsModule: React.FC = () => {
-  const { currentRole, payments, orders, recordPayment, deletePayment } = useRole();
+  const { currentRole, payments, orders, paymentHistory, recordPayment, deletePayment } = useRole();
 
   // Role permissions gate
   const canEdit = currentRole === 'Sales Team' || currentRole === 'Business Owner';
@@ -43,6 +43,26 @@ export const PaymentsModule: React.FC = () => {
     if (!payAmount || Number(payAmount) <= 0) {
       alert('Amount must be positive.');
       return;
+    }
+
+    const linkedOrder = orders.find((o) => o.order_id === selectedOrderId);
+    const existingPayment = payments.find((p) => p.order_id === selectedOrderId);
+    const finalQuotationAmount = Math.max(0, Number(linkedOrder?.quotation_amount ?? existingPayment?.quotation_amount ?? 0));
+    if (finalQuotationAmount > 0) {
+      const matchIds = new Set([selectedOrderId, linkedOrder?.order_id, linkedOrder?.lead_id].filter(Boolean));
+      const totalPaid = (paymentHistory || [])
+        .filter((h: any) => {
+          if (!matchIds.has(String(h.order_id || '').trim())) return false;
+          const isRejected = h.approval_status === 'Rejected' ||
+            (typeof h.notes === 'string' && (h.notes.includes('Rejected') || h.notes.includes('[REJECTED]') || h.notes.toLowerCase().includes('rejected by business owner')));
+          return !isRejected;
+        })
+        .reduce((sum: number, h: any) => sum + (Number(h.amount) || 0), 0);
+      const remainingBalance = Math.max(0, finalQuotationAmount - totalPaid);
+      if (Number(payAmount) > remainingBalance + 0.01) {
+        alert(`Payment exceeds the remaining quotation amount. Maximum payable amount is ₹${remainingBalance.toLocaleString('en-IN')}.`);
+        return;
+      }
     }
 
     isSavingRef.current = true;

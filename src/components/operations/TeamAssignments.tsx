@@ -4,19 +4,26 @@ import {
   Users, Shield, Calendar, AlertTriangle, CheckCircle, RefreshCw, Briefcase, Sparkles, Phone, Clock
 } from 'lucide-react';
 import { formatDateDDMMYY, formatTime12Hour } from '../../utils';
+import { buildEventSortLookupContext, compareByUpcomingEventDate } from '../../utils/dateSortingAndFiltering';
 
 export const TeamAssignments: React.FC = () => {
-  const { currentRole, orders, operations, staff, staffAssignments } = useRole();
+  const { currentRole, orders, leads, operations, staff, staffAssignments } = useRole();
 
   // Find assigned details if any
   const getOpDetails = (orderId: string) => {
     return operations.find((o) => o.order_id === orderId);
   };
 
+  const sortCtx = useMemo(
+    () => buildEventSortLookupContext({ orders, leads }),
+    [orders, leads]
+  );
+
   // Consolidated Roster rows
   const consolidatedRoster = useMemo(() => {
     const list: {
       id: string;
+      orderId?: string;
       role: string;
       name: string;
       mobile: string;
@@ -37,6 +44,7 @@ export const TeamAssignments: React.FC = () => {
         const mobile = staffMember?.phone || staffMember?.mobile || '—';
         list.push({
           id: `${op.order_id}-${role}`,
+          orderId: op.order_id,
           role,
           name,
           mobile,
@@ -66,6 +74,7 @@ export const TeamAssignments: React.FC = () => {
       
       list.push({
         id: itemKey,
+        orderId: sa.order_id,
         role: sa.staff_role,
         name: sa.staff_name,
         mobile: staffMember?.phone || staffMember?.mobile || '—',
@@ -76,12 +85,28 @@ export const TeamAssignments: React.FC = () => {
       });
     });
 
-    // Sort by event date
-    return list.sort((a, b) => b.eventDate.localeCompare(a.eventDate));
-  }, [operations, orders, staff, staffAssignments]);
+    // Sort nearest upcoming event date first (Today -> Tomorrow -> Future ASC, Past DESC, empty at bottom)
+    return list.sort((a, b) =>
+      compareByUpcomingEventDate(
+        { order_id: a.orderId, event_date: a.eventDate, event_time: a.reportingTime },
+        { order_id: b.orderId, event_date: b.eventDate, event_time: b.reportingTime },
+        sortCtx
+      )
+    );
+  }, [operations, orders, staff, staffAssignments, sortCtx]);
 
-  // Extract all active operations projects
-  const activeOps = operations.filter(op => op.event_status !== 'Completed');
+  // Extract all active operations projects sorted nearest-upcoming-first
+  const activeOps = useMemo(() => {
+    return operations
+      .filter(op => op.event_status !== 'Completed')
+      .sort((a, b) =>
+        compareByUpcomingEventDate(
+          { order_id: a.order_id, event_time: a.reporting_time },
+          { order_id: b.order_id, event_time: b.reporting_time },
+          sortCtx
+        )
+      );
+  }, [operations, sortCtx]);
 
   // Let's check for visual booking overlaps or double bookings!
   // Same operator, same date

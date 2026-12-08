@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useRole } from './RoleContext';
 import { supabaseClient, currentDiagnosticReport, updateDiagnosticMetric, DiagnosticReport } from '../supabaseClient';
+import { cleanupRealtimeChannel } from '../utils/runtimeResilience';
 import { 
   Server, Database, Shield, Key, RefreshCw, PlayCircle, CheckCircle2, XCircle, AlertTriangle, Terminal, Activity, Wifi, UserCheck, CircleDot, Table, FileCode, Check, AlertCircle, Info, Lock
 } from 'lucide-react';
@@ -149,30 +150,36 @@ export const DatabaseHealthModule: React.FC = () => {
 
       // 5. Realtime Channel Subscription
       addLog('📡 5. Testing WebSocket PostgreSQL Realtime channel...');
-      const channel = supabaseClient.channel('health_test_channel_rx');
-      
-      const subPromise = new Promise<'ok' | 'fail'>((resolve) => {
-        channel.subscribe((status) => {
-          if (status === 'SUBSCRIBED') {
-            resolve('ok');
-          } else {
-            resolve('fail');
-          }
+      const channel = supabaseClient.channel(`health_test_channel_rx_${Date.now()}`);
+      let diagTimer: ReturnType<typeof setTimeout> | null = null;
+      try {
+        const subPromise = new Promise<'ok' | 'fail'>((resolve) => {
+          channel.subscribe((status) => {
+            if (status === 'SUBSCRIBED') {
+              resolve('ok');
+            } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+              resolve('fail');
+            }
+          });
         });
-      });
 
-      const subResult = await Promise.race([
-        subPromise,
-        new Promise<'fail'>((r) => setTimeout(() => r('fail'), 2500))
-      ]);
+        const subResult = await Promise.race([
+          subPromise,
+          new Promise<'fail'>((r) => {
+            diagTimer = setTimeout(() => r('fail'), 2500);
+          })
+        ]);
 
-      if (subResult === 'ok') {
-        addLog('✅ Realtime websocket connected! Successfully subscribed to public.postgres_changes stream.');
-        updateDiagnosticMetric('realtime', 'ok');
-        supabaseClient.removeChannel(channel);
-      } else {
-        addLog('❌ Realtime websocket subscription timed out or disconnected.');
-        updateDiagnosticMetric('realtime', 'fail');
+        if (subResult === 'ok') {
+          addLog('✅ Realtime websocket connected! Successfully subscribed to public.postgres_changes stream.');
+          updateDiagnosticMetric('realtime', 'ok');
+        } else {
+          addLog('❌ Realtime websocket subscription timed out or disconnected.');
+          updateDiagnosticMetric('realtime', 'fail');
+        }
+      } finally {
+        if (diagTimer) clearTimeout(diagTimer);
+        await cleanupRealtimeChannel(supabaseClient, channel);
       }
 
       // 6. RLS Policies Check

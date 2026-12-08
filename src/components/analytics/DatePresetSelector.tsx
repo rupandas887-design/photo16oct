@@ -1,7 +1,9 @@
-import React, { useState } from 'react';
-import { DatePreset, DateRange, getPresetDateRange } from './DateFilterHelper';
-import { Calendar, Filter } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { DatePreset, DateRange } from './DateFilterHelper';
+import { Filter, RefreshCw, X } from 'lucide-react';
 import { DateFilterInput } from '../ui/DateFilterInput';
+import { normalizeDateRangeBounds } from '../../utils/dateSortingAndFiltering';
+import { formatDateToDDMMYYYY } from '../../utils';
 
 interface DatePresetSelectorProps {
   selectedPreset: DatePreset;
@@ -18,6 +20,7 @@ const PRESETS: DatePreset[] = [
   'This Month',
   'Last Month',
   'This Year',
+  'All Time',
   'Custom Range'
 ];
 
@@ -30,13 +33,32 @@ export const DatePresetSelector: React.FC<DatePresetSelectorProps> = ({
   const [internalStart, setInternalStart] = useState(customRange.start);
   const [internalEnd, setInternalEnd] = useState(customRange.end);
 
+  useEffect(() => {
+    setInternalStart(customRange.start);
+    setInternalEnd(customRange.end);
+  }, [customRange.start, customRange.end]);
+
   const handlePresetClick = (preset: DatePreset) => {
     onPresetChange(preset);
   };
 
   const handleApplyCustom = () => {
-    onCustomRangeChange({ start: internalStart, end: internalEnd });
+    const bounds = normalizeDateRangeBounds(internalStart, internalEnd);
+    const nextStart = bounds.start || '';
+    const nextEnd = bounds.end || '';
+    setInternalStart(nextStart);
+    setInternalEnd(nextEnd);
+    onCustomRangeChange({ start: nextStart, end: nextEnd });
   };
+
+  const handleReset = () => {
+    setInternalStart('');
+    setInternalEnd('');
+    onPresetChange('All Time');
+    onCustomRangeChange({ start: '', end: '' });
+  };
+
+  const hasActiveFilter = selectedPreset !== 'All Time' || Boolean(customRange.start || customRange.end);
 
   return (
     <div className="bg-zinc-900/60 border border-zinc-850 p-4 rounded-2xl flex flex-col gap-3.5 shadow-md">
@@ -50,7 +72,7 @@ export const DatePresetSelector: React.FC<DatePresetSelectorProps> = ({
               Temporal Bound Filters
             </h4>
             <p className="text-[10px] text-zinc-500 font-sans">
-              Apply a global time range filter to refresh core analytics counters.
+              Apply an inclusive date range filter across historical and upcoming records.
             </p>
           </div>
         </div>
@@ -62,10 +84,11 @@ export const DatePresetSelector: React.FC<DatePresetSelectorProps> = ({
             return (
               <button
                 key={preset}
+                type="button"
                 onClick={() => handlePresetClick(preset)}
                 className={`px-3 py-1.5 text-[10px] font-mono rounded-lg border transition-all cursor-pointer ${
                   isSelected
-                    ? 'bg-gradient-to-r from-indigo-500/15 to-purple-500/15 text-indigo-455 border-indigo-500/40 font-bold shadow-sm'
+                    ? 'bg-gradient-to-r from-indigo-500/15 to-purple-500/15 text-indigo-400 border-indigo-500/40 font-bold shadow-sm'
                     : 'bg-zinc-950/40 border-zinc-900 text-zinc-400 hover:bg-zinc-900/50 hover:text-zinc-200 hover:border-zinc-800'
                 }`}
               >
@@ -100,10 +123,47 @@ export const DatePresetSelector: React.FC<DatePresetSelectorProps> = ({
             </div>
           </div>
           <button
+            type="button"
             onClick={handleApplyCustom}
             className="px-3.5 py-1 text-[10px] uppercase font-mono font-bold rounded-lg border border-indigo-500/30 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-400 transition-colors cursor-pointer"
           >
             Apply Range
+          </button>
+        </div>
+      )}
+
+      {/* Active Filter Badge & Reset */}
+      {hasActiveFilter && (
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-zinc-850/60">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[10px] font-mono font-bold uppercase text-indigo-400">Active Filter:</span>
+            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-mono font-bold bg-indigo-500/10 text-indigo-300 border border-indigo-500/30">
+              <span>
+                {selectedPreset}
+                {(customRange.start || customRange.end) && (
+                  <>
+                    {' '}({customRange.start ? (formatDateToDDMMYYYY(customRange.start) || customRange.start) : 'Any'} →{' '}
+                    {customRange.end ? (formatDateToDDMMYYYY(customRange.end) || customRange.end) : 'Any'})
+                  </>
+                )}
+              </span>
+              <button
+                type="button"
+                onClick={handleReset}
+                className="text-zinc-400 hover:text-rose-400 transition-colors cursor-pointer"
+                title="Clear date filter"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={handleReset}
+            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-[10px] font-mono font-bold uppercase bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/30 transition-colors cursor-pointer"
+          >
+            <RefreshCw className="w-3 h-3" />
+            <span>Reset Filter</span>
           </button>
         </div>
       )}

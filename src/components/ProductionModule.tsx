@@ -16,12 +16,13 @@ import { Production, EditingStatus, Staff } from '../types';
 import { performBusinessOwnerReview } from '../utils/businessOwnerReview';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, Legend } from 'recharts';
 import { ProjectDetailModal } from './ProjectDetailModal';
-import { formatINR, extractEventsList, triggerAutoScrollAndFocus, convertTo12Hour, formatQtyItem, parseQtyAndText, parseDeliverablesWithQty, uploadProofToStorage, resolveStorageUrl, parseCustomerProof, ParsedCustomerProof, formatDateDDMMYY, checkGlobalStaffUniqueness, formatStaffErrorMessage, verifyStaffDatabaseUniqueness, scrollToFirstError, deserializeLeadEvents } from '../utils';
+import { formatINR, extractEventsList, triggerAutoScrollAndFocus, convertTo12Hour, formatTime12Hour, formatQtyItem, parseQtyAndText, parseDeliverablesWithQty, uploadProofToStorage, resolveStorageUrl, parseCustomerProof, ParsedCustomerProof, formatDateDDMMYY, checkGlobalStaffUniqueness, formatStaffErrorMessage, verifyStaffDatabaseUniqueness, scrollToFirstError, deserializeLeadEvents } from '../utils';
 import { withTimeout } from '../utils/asyncTimeout';
 import { AppLogo } from './AppLogo';
 import { AddNoteModal } from './AddNoteModal';
 import { SafeProofImage } from './ui/SafeProofImage';
 import { StatusText } from './ui/StatusText';
+import { GlobalToastPortal } from './ui/GlobalToastPortal';
 import { EventDropdownCell } from './EventDropdownCell';
 import { UnifiedEventDropdownCell } from './UnifiedEventDropdownCell';
 import { DashboardGreetingHeader } from './DashboardGreetingHeader';
@@ -37,6 +38,8 @@ import { ListSortFilter, SortOrder, compareRecordsByDate, compareAlphanumeric } 
 import { isEditorAssignmentStarted } from '../services/operationsAssignmentService';
 import { DateFilterInput } from './ui/DateFilterInput';
 import { broadcastDropdownOpen } from './ui/useDropdownCoordinator';
+import { isProductionEditingOverdue } from '../utils/businessOverviewSync';
+import { buildEventSortLookupContext } from '../utils/dateSortingAndFiltering';
 
 function getIndividualDeliverables(description: string): string[] {
   if (!description) return [];
@@ -1011,7 +1014,9 @@ export const ProductionModule: React.FC<ProductionModuleProps> = ({ activeSubTab
     const notes = whatsappShareData?.notes || 'No special notes.';
     const globalDeadline = whatsappShareData?.global_deadline ? (formatDateDDMMYY(whatsappShareData.global_deadline) || whatsappShareData.global_deadline) : '—';
     const reportingDate = whatsappShareData?.reporting_date && whatsappShareData.reporting_date !== '—' ? (formatDateDDMMYY(whatsappShareData.reporting_date) || whatsappShareData.reporting_date) : null;
-    const reportingTime = whatsappShareData?.reporting_time && whatsappShareData.reporting_time !== '—' ? whatsappShareData.reporting_time : null;
+    const rawReportingTime = whatsappShareData?.reporting_time && whatsappShareData.reporting_time !== '—' ? whatsappShareData.reporting_time : null;
+    const formattedReportingTime = rawReportingTime ? formatTime12Hour(rawReportingTime) : null;
+    const reportingTime = formattedReportingTime && !['N/A', '—', '-', 'null', 'undefined'].includes(formattedReportingTime.trim()) ? formattedReportingTime.trim() : null;
     const assignedEquipment = whatsappShareData?.assigned_equipment && whatsappShareData.assigned_equipment !== '—' ? whatsappShareData.assigned_equipment : null;
 
     const deliverableLines = (Array.isArray(deliverables) ? deliverables : []).map((d: any, index: number) => {
@@ -1089,7 +1094,7 @@ ${coordinatorName}`;
       'Footage Handover'
     ];
 
-    // Build map of candidates keyed by primary order_id/lead_id/tracking_id
+    // Build map of candidates keyed by primary order_id/lead_id/tracking_id with O(1) alias index
     const candidatesMap = new Map<string, {
       key: string;
       lead?: any;
@@ -1098,20 +1103,116 @@ ${coordinatorName}`;
       rawFootage?: any;
       assignments?: any[];
     }>();
+    const candidateAliasIndex = new Map<string, any>();
+
+    const registerCandidateAliases = (cand: any) => {
+      if (!cand) return;
+      const keys: any[] = [
+        cand.key,
+        cand.order?.order_id,
+        cand.order?.lead_id,
+        cand.lead?.lead_id,
+        cand.lead?.order_id,
+        cand.prod?.production_id,
+        cand.prod?.tracking_id,
+        cand.prod?.order_id,
+        cand.prod?.lead_id,
+        cand.rawFootage?.tracking_id,
+        cand.rawFootage?.order_id,
+        cand.rawFootage?.lead_id,
+      ];
+      for (const k of keys) {
+        if (k && !candidateAliasIndex.has(k)) {
+          candidateAliasIndex.set(k, cand);
+        }
+      }
+    };
+
+    const ordersByOrderId = new Map<string, any>();
+    const ordersByLeadId = new Map<string, any>();
+    for (const o of (orders || [])) {
+      if (o?.order_id && !ordersByOrderId.has(o.order_id)) ordersByOrderId.set(o.order_id, o);
+      if (o?.lead_id && !ordersByLeadId.has(o.lead_id)) ordersByLeadId.set(o.lead_id, o);
+    }
+
+    const leadsByLeadId = new Map<string, any>();
+    const leadsByOrderId = new Map<string, any>();
+    for (const l of (leadsData || [])) {
+      if (l?.lead_id && !leadsByLeadId.has(l.lead_id)) leadsByLeadId.set(l.lead_id, l);
+      if (l?.order_id && !leadsByOrderId.has(l.order_id)) leadsByOrderId.set(l.order_id, l);
+    }
+
+    const rfByTrackingId = new Map<string, any>();
+    const rfByOrderId = new Map<string, any>();
+    const rfByLeadId = new Map<string, any>();
+    for (const rf of (rawFootage || [])) {
+      if (rf?.tracking_id && !rfByTrackingId.has(rf.tracking_id)) rfByTrackingId.set(rf.tracking_id, rf);
+      if (rf?.order_id && !rfByOrderId.has(rf.order_id)) rfByOrderId.set(rf.order_id, rf);
+      if (rf?.lead_id && !rfByLeadId.has(rf.lead_id)) rfByLeadId.set(rf.lead_id, rf);
+    }
+
+    const prodByProdId = new Map<string, any>();
+    const prodByTrackingId = new Map<string, any>();
+    const prodByOrderId = new Map<string, any>();
+    const prodByLeadId = new Map<string, any>();
+    for (const p of (production || [])) {
+      if (p?.production_id && !prodByProdId.has(p.production_id)) prodByProdId.set(p.production_id, p);
+      if (p?.tracking_id && !prodByTrackingId.has(p.tracking_id)) prodByTrackingId.set(p.tracking_id, p);
+      if (p?.order_id && !prodByOrderId.has(p.order_id)) prodByOrderId.set(p.order_id, p);
+      if (p?.lead_id && !prodByLeadId.has(p.lead_id)) prodByLeadId.set(p.lead_id, p);
+    }
+
+    const assignmentsByKey = new Map<string, Set<any>>();
+    for (const ea of (editorAssignments || [])) {
+      if (ea?.order_id) {
+        let s = assignmentsByKey.get(ea.order_id);
+        if (!s) { s = new Set(); assignmentsByKey.set(ea.order_id, s); }
+        s.add(ea);
+      }
+      if (ea?.production_id) {
+        let s = assignmentsByKey.get(ea.production_id);
+        if (!s) { s = new Set(); assignmentsByKey.set(ea.production_id, s); }
+        s.add(ea);
+      }
+    }
+
+    const opsByOrderId = new Map<string, any>();
+    for (const op of (operations || [])) {
+      if (op?.order_id && !opsByOrderId.has(op.order_id)) opsByOrderId.set(op.order_id, op);
+    }
+
+    const prodStagesSet = new Set([
+      'verified footage', 'footage handover verified', 'raw footage received', 'raw footage uploaded',
+      'assigned editor', 'editor assigned', 'editing started', 'editing in progress',
+      'internal qc review', 'customer review', 'client review sent', 'revision required',
+      'revision in progress', 'editing completed', 'final approval', 'client acceptance',
+      'approved', 'project delivered', 'completed', 'order closed', 'closed'
+    ]);
+    const statusHistoryByKey = new Map<string, any[]>();
+    if (statusHistory && Array.isArray(statusHistory)) {
+      for (const h of statusHistory) {
+        const st = String(h?.new_status || '').trim().toLowerCase();
+        if (!prodStagesSet.has(st)) continue;
+        if (h?.order_id) {
+          const arr = statusHistoryByKey.get(h.order_id) || [];
+          arr.push(h);
+          statusHistoryByKey.set(h.order_id, arr);
+        }
+        if (h?.lead_id && h.lead_id !== h.order_id) {
+          const arr = statusHistoryByKey.get(h.lead_id) || [];
+          arr.push(h);
+          statusHistoryByKey.set(h.lead_id, arr);
+        }
+      }
+    }
 
     const getOrCreateCandidate = (key: string) => {
       if (!key) return null;
-      let existing = candidatesMap.get(key);
+      let existing = candidatesMap.get(key) || candidateAliasIndex.get(key);
       if (!existing) {
-        for (const [k, c] of candidatesMap.entries()) {
-          if ((c.order && (c.order?.order_id === key || c.order?.lead_id === key)) ||
-              (c.lead && c.lead.lead_id === key) ||
-              (c.prod && (c.prod.production_id === key || c.prod.tracking_id === key || c.prod.order_id === key || c.prod.lead_id === key))) {
-            return c;
-          }
-        }
         existing = { key };
         candidatesMap.set(key, existing);
+        candidateAliasIndex.set(key, existing);
       }
       return existing;
     };
@@ -1121,7 +1222,10 @@ ${coordinatorName}`;
       const key = order?.order_id || order?.lead_id;
       if (!key) return;
       const cand = getOrCreateCandidate(key);
-      if (cand) cand.order = order;
+      if (cand) {
+        cand.order = order;
+        registerCandidateAliases(cand);
+      }
     });
 
     // 2. Process rawFootage
@@ -1132,29 +1236,37 @@ ${coordinatorName}`;
       if (cand) {
         cand.rawFootage = rf;
         if (rf.order_id && !cand.order) {
-          cand.order = (orders || []).find(o => o.order_id === rf.order_id);
+          cand.order = ordersByOrderId.get(rf.order_id);
         }
+        registerCandidateAliases(cand);
       }
     });
 
     // 3. Process production records
     (production || []).forEach(p => {
-      const matchingRf = (rawFootage || []).find(rf => 
-        (p.tracking_id && (rf.tracking_id === p.tracking_id || rf.order_id === p.tracking_id)) ||
-        (p.order_id && (rf.order_id === p.order_id || rf.tracking_id === p.order_id)) ||
-        (p.production_id && (rf.tracking_id === p.production_id || rf.order_id === p.production_id))
-      );
-      const matchingOrder = (orders || []).find(o => 
-        (p.order_id && o.order_id === p.order_id) ||
-        (p.tracking_id && (o.order_id === p.tracking_id || o.lead_id === p.tracking_id)) ||
-        (matchingRf && (o.order_id === matchingRf.order_id || o.lead_id === matchingRf.lead_id)) ||
-        (p.production_id && (o.order_id === p.production_id || o.lead_id === p.production_id || `PRD-${o.lead_id}` === p.production_id || `PRD-${o.order_id}` === p.production_id))
-      );
-      const matchingLead = (leadsData || []).find(l => 
-        (matchingOrder && (l.lead_id === matchingOrder.lead_id || l.order_id === matchingOrder.order_id)) ||
-        (p.lead_id && (l.lead_id === p.lead_id || l.order_id === p.lead_id)) ||
-        (p.tracking_id && (l.lead_id === p.tracking_id || l.order_id === p.tracking_id))
-      );
+      const matchingRf =
+        (p.tracking_id && (rfByTrackingId.get(p.tracking_id) || rfByOrderId.get(p.tracking_id))) ||
+        (p.order_id && (rfByOrderId.get(p.order_id) || rfByTrackingId.get(p.order_id))) ||
+        (p.production_id && (rfByTrackingId.get(p.production_id) || rfByOrderId.get(p.production_id))) ||
+        undefined;
+
+      const prodStripId = p.production_id && p.production_id.startsWith('PRD-') ? p.production_id.slice(4) : '';
+      const matchingOrder =
+        (p.order_id && ordersByOrderId.get(p.order_id)) ||
+        (p.tracking_id && (ordersByOrderId.get(p.tracking_id) || ordersByLeadId.get(p.tracking_id))) ||
+        (matchingRf && (ordersByOrderId.get(matchingRf.order_id) || ordersByLeadId.get(matchingRf.lead_id))) ||
+        (p.production_id && (
+          ordersByOrderId.get(p.production_id) ||
+          ordersByLeadId.get(p.production_id) ||
+          (prodStripId ? (ordersByLeadId.get(prodStripId) || ordersByOrderId.get(prodStripId)) : undefined)
+        )) ||
+        undefined;
+
+      const matchingLead =
+        (matchingOrder && (leadsByLeadId.get(matchingOrder.lead_id) || leadsByOrderId.get(matchingOrder.order_id))) ||
+        (p.lead_id && (leadsByLeadId.get(p.lead_id) || leadsByOrderId.get(p.lead_id))) ||
+        (p.tracking_id && (leadsByLeadId.get(p.tracking_id) || leadsByOrderId.get(p.tracking_id))) ||
+        undefined;
 
       const key = matchingOrder?.order_id || matchingLead?.lead_id || p.order_id || matchingRf?.order_id || p.tracking_id || p.production_id;
       if (!key) return;
@@ -1203,6 +1315,7 @@ ${coordinatorName}`;
         if (matchingOrder && !cand.order) cand.order = matchingOrder;
         if (matchingRf && !cand.rawFootage) cand.rawFootage = matchingRf;
         if (matchingLead && !cand.lead) cand.lead = matchingLead;
+        registerCandidateAliases(cand);
       }
     });
 
@@ -1222,65 +1335,127 @@ ${coordinatorName}`;
       const key = l.lead_id;
       if (!key) return;
       const cand = getOrCreateCandidate(key);
-      if (cand) cand.lead = l;
+      if (cand) {
+        cand.lead = l;
+        registerCandidateAliases(cand);
+      }
     });
 
     const candidatesList: any[] = [];
+    const candidatesByOrderIdIdx = new Map<string, any>();
+    const candidatesByTrackingIdIdx = new Map<string, any>();
 
     for (const cand of candidatesMap.values()) {
       // 1. Cross-link rawFootage
       if (!cand.rawFootage) {
-        cand.rawFootage = (rawFootage || []).find(rf => 
-          (cand.order && (rf.order_id === cand.order.order_id || rf.tracking_id === cand.order.order_id || (cand.order.lead_id && rf.lead_id === cand.order.lead_id))) ||
-          (cand.prod && (rf.tracking_id === cand.prod.tracking_id || rf.order_id === cand.prod.tracking_id || rf.order_id === cand.prod.order_id)) ||
-          (cand.lead && (rf.lead_id === cand.lead.lead_id || (cand.lead.order_id && rf.order_id === cand.lead.order_id))) ||
-          (cand.key && (rf.tracking_id === cand.key || rf.order_id === cand.key || rf.lead_id === cand.key))
-        );
+        cand.rawFootage =
+          (cand.order && (
+            rfByOrderId.get(cand.order.order_id) ||
+            rfByTrackingId.get(cand.order.order_id) ||
+            (cand.order.lead_id && rfByLeadId.get(cand.order.lead_id))
+          )) ||
+          (cand.prod && (
+            rfByTrackingId.get(cand.prod.tracking_id) ||
+            rfByOrderId.get(cand.prod.tracking_id) ||
+            rfByOrderId.get(cand.prod.order_id)
+          )) ||
+          (cand.lead && (
+            rfByLeadId.get(cand.lead.lead_id) ||
+            (cand.lead.order_id && rfByOrderId.get(cand.lead.order_id))
+          )) ||
+          (cand.key && (
+            rfByTrackingId.get(cand.key) ||
+            rfByOrderId.get(cand.key) ||
+            rfByLeadId.get(cand.key)
+          )) ||
+          undefined;
       }
 
       // 2. Cross-link order
       if (!cand.order) {
-        cand.order = (orders || []).find(o => 
-          (cand.lead && (o.lead_id === cand.lead.lead_id || o.order_id === cand.lead.lead_id || (cand.lead.order_id && o.order_id === cand.lead.order_id))) ||
-          (cand.rawFootage && (o.order_id === cand.rawFootage.order_id || (cand.rawFootage.lead_id && o.lead_id === cand.rawFootage.lead_id))) ||
-          (cand.prod && (o.order_id === cand.prod.order_id || o.order_id === cand.prod.tracking_id || (cand.prod.lead_id && o.lead_id === cand.prod.lead_id))) ||
-          (cand.key && (o.order_id === cand.key || o.lead_id === cand.key))
-        );
+        cand.order =
+          (cand.lead && (
+            ordersByLeadId.get(cand.lead.lead_id) ||
+            ordersByOrderId.get(cand.lead.lead_id) ||
+            (cand.lead.order_id && (ordersByOrderId.get(cand.lead.order_id) || ordersByLeadId.get(cand.lead.order_id)))
+          )) ||
+          (cand.rawFootage && (
+            ordersByOrderId.get(cand.rawFootage.order_id) ||
+            (cand.rawFootage.lead_id && ordersByLeadId.get(cand.rawFootage.lead_id))
+          )) ||
+          (cand.prod && (
+            ordersByOrderId.get(cand.prod.order_id) ||
+            ordersByOrderId.get(cand.prod.tracking_id) ||
+            (cand.prod.lead_id && ordersByLeadId.get(cand.prod.lead_id))
+          )) ||
+          (cand.key && (ordersByOrderId.get(cand.key) || ordersByLeadId.get(cand.key))) ||
+          undefined;
       }
 
       // 3. Cross-link lead
       if (!cand.lead) {
-        cand.lead = (leadsData || []).find(l => 
-          (cand.order && (l.lead_id === cand.order.lead_id || l.order_id === cand.order.order_id || (cand.order.order_id && l.lead_id === cand.order.order_id))) ||
-          (cand.rawFootage && (l.lead_id === cand.rawFootage.lead_id || (cand.rawFootage.order_id && (l.order_id === cand.rawFootage.order_id || l.lead_id === cand.rawFootage.order_id)))) ||
-          (cand.prod && (l.lead_id === cand.prod.lead_id || l.lead_id === cand.prod.tracking_id || (cand.prod.order_id && l.order_id === cand.prod.order_id))) ||
-          (cand.key && (l.lead_id === cand.key || l.order_id === cand.key))
-        );
+        cand.lead =
+          (cand.order && (
+            leadsByLeadId.get(cand.order.lead_id) ||
+            leadsByOrderId.get(cand.order.order_id) ||
+            (cand.order.order_id && leadsByLeadId.get(cand.order.order_id))
+          )) ||
+          (cand.rawFootage && (
+            leadsByLeadId.get(cand.rawFootage.lead_id) ||
+            (cand.rawFootage.order_id && (leadsByOrderId.get(cand.rawFootage.order_id) || leadsByLeadId.get(cand.rawFootage.order_id)))
+          )) ||
+          (cand.prod && (
+            leadsByLeadId.get(cand.prod.lead_id) ||
+            leadsByLeadId.get(cand.prod.tracking_id) ||
+            (cand.prod.order_id && leadsByOrderId.get(cand.prod.order_id))
+          )) ||
+          (cand.key && (leadsByLeadId.get(cand.key) || leadsByOrderId.get(cand.key))) ||
+          undefined;
       }
 
       // 4. If order was missing but lead was just found, retry finding order from lead
       if (!cand.order && cand.lead) {
-        cand.order = (orders || []).find(o => 
-          (cand.lead.lead_id && (o.lead_id === cand.lead.lead_id || o.order_id === cand.lead.lead_id)) ||
-          (cand.lead.order_id && (o.order_id === cand.lead.order_id || o.lead_id === cand.lead.order_id))
-        );
+        cand.order =
+          (cand.lead.lead_id && (ordersByLeadId.get(cand.lead.lead_id) || ordersByOrderId.get(cand.lead.lead_id))) ||
+          (cand.lead.order_id && (ordersByOrderId.get(cand.lead.order_id) || ordersByLeadId.get(cand.lead.order_id))) ||
+          undefined;
       }
 
       // 5. Cross-link prod if not set
       if (!cand.prod) {
-        cand.prod = (production || []).find(p => 
-          (cand.rawFootage && (p.tracking_id === cand.rawFootage.tracking_id || p.order_id === cand.rawFootage.order_id || p.tracking_id === cand.rawFootage.order_id)) ||
-          (cand.order && (p.order_id === cand.order.order_id || p.tracking_id === cand.order.order_id || p.production_id === cand.order.order_id || (cand.order.lead_id && p.lead_id === cand.order.lead_id) || p.production_id === `PRD-${cand.order.order_id}`)) ||
-          (cand.lead && (p.tracking_id === cand.lead.lead_id || p.lead_id === cand.lead.lead_id || p.production_id === `PRD-${cand.lead.lead_id}`))
-        );
+        cand.prod =
+          (cand.rawFootage && (
+            prodByTrackingId.get(cand.rawFootage.tracking_id) ||
+            prodByOrderId.get(cand.rawFootage.order_id) ||
+            prodByTrackingId.get(cand.rawFootage.order_id)
+          )) ||
+          (cand.order && (
+            prodByOrderId.get(cand.order.order_id) ||
+            prodByTrackingId.get(cand.order.order_id) ||
+            prodByProdId.get(cand.order.order_id) ||
+            (cand.order.lead_id && prodByLeadId.get(cand.order.lead_id)) ||
+            prodByProdId.get(`PRD-${cand.order.order_id}`)
+          )) ||
+          (cand.lead && (
+            prodByTrackingId.get(cand.lead.lead_id) ||
+            prodByLeadId.get(cand.lead.lead_id) ||
+            prodByProdId.get(`PRD-${cand.lead.lead_id}`)
+          )) ||
+          undefined;
       }
       if (!cand.assignments || cand.assignments.length === 0) {
         const orderId = cand.order?.order_id || cand.prod?.order_id || cand.prod?.tracking_id;
         const prodId = cand.prod?.production_id;
-        cand.assignments = (editorAssignments || []).filter(ea => 
-          (orderId && (ea.order_id === orderId || ea.production_id === orderId)) ||
-          (prodId && (ea.production_id === prodId || ea.order_id === prodId))
-        );
+        const combined = new Set<any>();
+        if (orderId) {
+          const s = assignmentsByKey.get(orderId);
+          if (s) s.forEach(item => combined.add(item));
+        }
+        if (prodId) {
+          const s = assignmentsByKey.get(prodId);
+          if (s) s.forEach(item => combined.add(item));
+        }
+        cand.assignments = Array.from(combined);
       }
 
       // Check whether this candidate has entered Production workflow
@@ -1358,8 +1533,6 @@ ${coordinatorName}`;
         ? (matchedEvt.event_time || matchedEvt.event_start_time || '') 
         : (hasMultipleEvents ? 'Multiple Times' : (primaryEvent ? (primaryEvent.event_time || primaryEvent.event_start_time || '') : (order?.event_time || l?.event_time || '')));
 
-      const defaultTargetDate = '';
-
       let computedTargetDate = '';
       if (cand.assignments && cand.assignments.length > 0 && cand.assignments[0].target_finish_date) {
         computedTargetDate = cand.assignments[0].target_finish_date;
@@ -1405,23 +1578,16 @@ ${coordinatorName}`;
       const candidateTimestamps: number[] = [];
 
       // 1. Status transition history to Verified Footage / Production stages
-      if (statusHistory && Array.isArray(statusHistory) && statusHistory.length > 0) {
-        const prodStages = [
-          'verified footage', 'footage handover verified', 'raw footage received', 'raw footage uploaded',
-          'assigned editor', 'editor assigned', 'editing started', 'editing in progress',
-          'internal qc review', 'customer review', 'client review sent', 'revision required',
-          'revision in progress', 'editing completed', 'final approval', 'client acceptance',
-          'approved', 'project delivered', 'completed', 'order closed', 'closed'
-        ];
-        const matchingHistory = statusHistory.filter((h: any) => {
-          const mKey = (targetOrdId && (h.order_id === targetOrdId || h.lead_id === targetOrdId)) ||
-                       (targetLdId && (h.lead_id === targetLdId || h.order_id === targetLdId));
-          if (!mKey) return false;
-          if (evtId && evtId !== 'MULTIPLE' && h.event_id && String(h.event_id) !== String(evtId)) return false;
-          const st = String(h.new_status || '').trim().toLowerCase();
-          return prodStages.includes(st);
-        });
-        matchingHistory.forEach((h: any) => {
+      if (statusHistoryByKey.size > 0) {
+        const seenHist = new Set<any>();
+        if (targetOrdId) {
+          for (const h of (statusHistoryByKey.get(targetOrdId) || [])) seenHist.add(h);
+        }
+        if (targetLdId) {
+          for (const h of (statusHistoryByKey.get(targetLdId) || [])) seenHist.add(h);
+        }
+        seenHist.forEach((h: any) => {
+          if (evtId && evtId !== 'MULTIPLE' && h.event_id && String(h.event_id) !== String(evtId)) return;
           if (h.created_at) {
             const t = new Date(h.created_at).getTime();
             if (!isNaN(t) && t > 0) candidateTimestamps.push(t);
@@ -1466,7 +1632,7 @@ ${coordinatorName}`;
       }
 
       // 6. Operations updated_at
-      const op = (operations || []).find((o: any) => (targetOrdId && o.order_id === targetOrdId));
+      const op = targetOrdId ? opsByOrderId.get(targetOrdId) : undefined;
       if (op?.updated_at) {
         const t = new Date(op.updated_at).getTime();
         if (!isNaN(t) && t > 0) candidateTimestamps.push(t);
@@ -1510,14 +1676,12 @@ ${coordinatorName}`;
         updated_at: prod?.updated_at || (transferTimestamp > 0 ? new Date(transferTimestamp).toISOString() : order?.updated_at || l?.updated_at || new Date().toISOString())
       };
 
-      const existingOrderIdx = candidatesList.findIndex(c => 
-        (candidateObj.order_id && c.order_id === candidateObj.order_id) ||
-        (candidateObj.tracking_id && c.tracking_id === candidateObj.tracking_id)
-      );
+      const existing =
+        (candidateObj.order_id && candidatesByOrderIdIdx.get(candidateObj.order_id)) ||
+        (candidateObj.tracking_id && candidatesByTrackingIdIdx.get(candidateObj.tracking_id));
 
-      if (existingOrderIdx >= 0) {
+      if (existing) {
         // Merge attributes into existing canonical order entry to eliminate duplicate order rows
-        const existing = candidatesList[existingOrderIdx];
         if (candidateObj.events && candidateObj.events.length > (existing.events?.length || 0)) {
           existing.events = candidateObj.events;
         }
@@ -1529,6 +1693,12 @@ ${coordinatorName}`;
         }
       } else {
         candidatesList.push(candidateObj);
+        if (candidateObj.order_id && !candidatesByOrderIdIdx.has(candidateObj.order_id)) {
+          candidatesByOrderIdIdx.set(candidateObj.order_id, candidateObj);
+        }
+        if (candidateObj.tracking_id && !candidatesByTrackingIdIdx.has(candidateObj.tracking_id)) {
+          candidatesByTrackingIdIdx.set(candidateObj.tracking_id, candidateObj);
+        }
       }
     }
 
@@ -1557,6 +1727,7 @@ ${coordinatorName}`;
   const [isSaving, setIsSaving] = useState(false);
   const isSavingRef = useRef(false);
   const isSavingProgressRef = useRef(false);
+  const inFlightAutoSaveQueueRef = useRef<Map<string, Promise<void>>>(new Map());
   const resendTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [editingStaffMember, setEditingStaffMember] = useState<Staff | null>(null);
   const [viewingStaffMember, setViewingStaffMember] = useState<Staff | null>(null);
@@ -2213,6 +2384,22 @@ ${coordinatorName}`;
   // Target Delivery Date column sort state
   const [targetDateSort, setTargetDateSort] = useState<'none' | 'asc' | 'desc'>('none');
 
+  const prodEventSortCtx = useMemo(
+    () => buildEventSortLookupContext({ orders, leads: leadsData }),
+    [orders, leadsData]
+  );
+
+  const compareProductionRecords = (a: any, b: any, order: SortOrder) => {
+    const resA = resolveOrderAndLead(a);
+    const resB = resolveOrderAndLead(b);
+    return compareRecordsByDate(
+      { ...a, orderObj: resA.order, leadObj: resA.lead },
+      { ...b, orderObj: resB.order, leadObj: resB.lead },
+      order,
+      prodEventSortCtx
+    );
+  };
+
   // Delivery Status column filter state
   const [deliveryStatusFilter, setDeliveryStatusFilter] = useState<string>('All');
   const [isDeliveryStatusMenuOpen, setIsDeliveryStatusMenuOpen] = useState(false);
@@ -2309,7 +2496,7 @@ ${coordinatorName}`;
   const [appliedEndDate, setAppliedEndDate] = useState('');
 
   // Active Analytics card click filter (All | Card types)
-  const [activeCardFilter, setActiveCardFilter] = useState<'All' | 'new_projects_received' | 'editing_started' | 'customer_review' | 'editing_completed' | 'client_acceptance'>('All');
+  const [activeCardFilter, setActiveCardFilter] = useState<'All' | 'new_projects_received' | 'editing_started' | 'customer_review' | 'editing_completed' | 'project_overdue'>('All');
 
   // Dynamic Editor assignment selection mode: Single vs Multiple
   const [assignmentMode, setAssignmentMode] = useState<'single' | 'multiple'>('single');
@@ -3473,12 +3660,49 @@ Production Team`;
     });
   }, [leads, orders, rawFootage, leadsData, appliedStartDate, appliedEndDate, appliedCustName, appliedOrdId]);
 
-  // Computed counts for the five distinct analytics cards
-  const countNewProjects = useMemo(() => filteredLeadsList.filter(isNewProject).length, [filteredLeadsList]);
-  const countEditingStarted = useMemo(() => filteredLeadsList.filter(isEditingStarted).length, [filteredLeadsList]);
-  const countCustomerReview = useMemo(() => filteredLeadsList.filter(isCustomerReview).length, [filteredLeadsList]);
-  const countEditingCompleted = useMemo(() => filteredLeadsList.filter(isEditingCompleted).length, [filteredLeadsList]);
-  const countClientAcceptance = useMemo(() => filteredLeadsList.filter(isClientAcceptance).length, [filteredLeadsList]);
+  const isProjectOverdue = (prod: Production): boolean => {
+    if (isClientAcceptance(prod) || isEditingCompleted(prod)) return false;
+    const { order, lead } = resolveOrderAndLead(prod);
+    return isProductionEditingOverdue({
+      prod,
+      order,
+      lead,
+      displayStatus: getAutomatedProductionStatus(prod),
+      productionStatus: getProductionStatus(prod),
+      targetDeliveryDate: getTargetDeliveryDateFromAssignments(prod),
+    });
+  };
+
+  // Computed counts for the five distinct analytics cards in a single pass
+  const {
+    countNewProjects,
+    countEditingStarted,
+    countCustomerReview,
+    countEditingCompleted,
+    countProjectOverdue
+  } = useMemo(() => {
+    let newProjects = 0;
+    let editingStarted = 0;
+    let customerReview = 0;
+    let editingCompleted = 0;
+    let projectOverdue = 0;
+
+    for (const prod of filteredLeadsList) {
+      if (isNewProject(prod)) newProjects++;
+      if (isEditingStarted(prod)) editingStarted++;
+      if (isCustomerReview(prod)) customerReview++;
+      if (isEditingCompleted(prod)) editingCompleted++;
+      if (isProjectOverdue(prod)) projectOverdue++;
+    }
+
+    return {
+      countNewProjects: newProjects,
+      countEditingStarted: editingStarted,
+      countCustomerReview: customerReview,
+      countEditingCompleted: editingCompleted,
+      countProjectOverdue: projectOverdue
+    };
+  }, [filteredLeadsList, orders, leadsData, editorAssignments]);
 
   // Report download utilities
   const downloadCSVReport = () => {
@@ -4544,144 +4768,178 @@ _Please acknowledge receipt of this task assignment._`;
     targetDate: string
   ) => {
     if (!activeWorkflowProd) return;
-    try {
-      const { order, lead } = resolveOrderAndLead(activeWorkflowProd);
-      const orderId = order?.order_id || activeWorkflowProd?.tracking_id || activeWorkflowProd?.production_id;
-      const eventId = activeWorkflowProd?.event_id || lead?.events?.[0]?.id || 'EVT-01';
+    const lockKey = `${activeWorkflowProd.production_id}::${activeWorkflowProd.event_id || ''}`;
+    const prevLock = inFlightAutoSaveQueueRef.current.get(lockKey) || Promise.resolve();
 
-      // 1. Fetch latest DB state to re-validate locking
-      let fetchQuery = supabaseClient
-        .from('editor_assignments')
-        .select('*')
-        .eq('production_id', activeWorkflowProd.production_id);
-      
-      if (activeWorkflowProd.event_id) {
-        fetchQuery = fetchQuery.eq('event_id', activeWorkflowProd.event_id);
-      }
-      const { data: latestDbAssignments, error: fetchErr } = await fetchQuery;
-      if (fetchErr) throw fetchErr;
+    const executeSave = async () => {
+      try {
+        const { order, lead } = resolveOrderAndLead(activeWorkflowProd);
+        const orderId = order?.order_id || activeWorkflowProd?.tracking_id || activeWorkflowProd?.production_id;
+        const eventId = activeWorkflowProd?.event_id || lead?.events?.[0]?.id || 'EVT-01';
 
-      const startedAssignments = (latestDbAssignments || []).filter(a => isEditorAssignmentStarted(a));
-
-      // Validate that no started assignment is modified, removed, or reassigned to a different staff
-      for (const started of startedAssignments) {
-        const deliverableName = started.speciality || started.deliverable_id;
-        const currentRows = currentRowsMap[deliverableName] || [];
-        const matchingRow = currentRows.find(r => r.staffId === started.staff_id);
-        if (!matchingRow) {
-          throw new Error("This task has already started and cannot be reassigned.");
-        }
-      }
-
-      // 2. Delete ONLY unstarted assignments for this production/event
-      const unstartedAssignments = (latestDbAssignments || []).filter(a => !isEditorAssignmentStarted(a));
-      const unstartedIds = unstartedAssignments.map(a => a.assignment_id || a.id).filter(Boolean);
-      if (unstartedIds.length > 0) {
-        const { error: deleteError } = await supabaseClient
+        // 1. Fetch latest DB state to re-validate locking
+        let fetchQuery = supabaseClient
           .from('editor_assignments')
-          .delete()
-          .in('assignment_id', unstartedIds);
-        if (deleteError) throw deleteError;
-      }
-
-      // 3. Prepare and insert new assignments (excluding existing started ones)
-      const newAssignments = [];
-      const activeStaffList = (productionStaff || []).filter(s => s.status === 'Active');
-      const currentDeliverablesList = Object.keys(currentRowsMap);
-
-      for (const d of currentDeliverablesList) {
-        const rows = currentRowsMap[d] || [];
+          .select('*')
+          .eq('production_id', activeWorkflowProd.production_id);
         
-        // Prevent duplicate assignments of same staff to same deliverable
-        const seenStaffIds = new Set<string>();
+        if (activeWorkflowProd.event_id) {
+          fetchQuery = fetchQuery.eq('event_id', activeWorkflowProd.event_id);
+        }
+        const { data: latestDbAssignments, error: fetchErr } = await fetchQuery;
+        if (fetchErr) throw fetchErr;
 
-        for (const row of rows) {
-          if (!row.staffId) continue;
-          if (seenStaffIds.has(row.staffId)) continue;
-          seenStaffIds.add(row.staffId);
-          
-          // If this staff assignment already exists in startedAssignments, it is preserved intact
-          const alreadyStarted = startedAssignments.find(s => 
-            (s.speciality === d || s.deliverable_id === d) && s.staff_id === row.staffId
-          );
-          if (alreadyStarted) {
-            continue;
-          }
+        const startedAssignments = (latestDbAssignments || []).filter(a => isEditorAssignmentStarted(a));
 
-          const staffMem = activeStaffList.find(s => s.staff_id === row.staffId);
-          if (staffMem) {
-            const id = `EDR-${crypto.randomUUID()}`;
-            newAssignments.push({
-              assignment_id: id,
-              production_id: activeWorkflowProd.production_id,
-              order_id: orderId,
-              event_id: eventId,
-              staff_id: staffMem.staff_id,
-              staff_name: staffMem.name,
-              speciality: d, // Deliverable Name
-              assigned_date: new Date().toISOString().split('T')[0],
-              target_finish_date: targetDate || '', 
-              status: 'Assigned',
-              created_at: new Date().toISOString()
-            });
+        // Validate that no started assignment is modified, removed, or reassigned to a different staff
+        for (const started of startedAssignments) {
+          const deliverableName = started.speciality || started.deliverable_id;
+          const currentRows = currentRowsMap[deliverableName] || [];
+          const matchingRow = currentRows.find(r => r.staffId === started.staff_id);
+          if (!matchingRow) {
+            throw new Error("This task has already started and cannot be reassigned.");
           }
         }
+
+        // Prepare desired unstarted assignments and check diff against DB before deleting/reinserting
+        const unstartedAssignments = (latestDbAssignments || []).filter(a => !isEditorAssignmentStarted(a));
+        const newAssignments: any[] = [];
+        const activeStaffList = (productionStaff || []).filter(s => s.status === 'Active');
+        const activeStaffById = new Map(activeStaffList.map(s => [s.staff_id, s]));
+        const currentDeliverablesList = Object.keys(currentRowsMap);
+
+        for (const d of currentDeliverablesList) {
+          const rows = currentRowsMap[d] || [];
+          const seenStaffIds = new Set<string>();
+
+          for (const row of rows) {
+            if (!row.staffId) continue;
+            if (seenStaffIds.has(row.staffId)) continue;
+            seenStaffIds.add(row.staffId);
+            
+            const alreadyStarted = startedAssignments.find(s => 
+              (s.speciality === d || s.deliverable_id === d) && s.staff_id === row.staffId
+            );
+            if (alreadyStarted) {
+              continue;
+            }
+
+            const staffMem = activeStaffById.get(row.staffId);
+            if (staffMem) {
+              const id = `EDR-${crypto.randomUUID()}`;
+              newAssignments.push({
+                assignment_id: id,
+                production_id: activeWorkflowProd.production_id,
+                order_id: orderId,
+                event_id: eventId,
+                staff_id: staffMem.staff_id,
+                staff_name: staffMem.name,
+                speciality: d,
+                assigned_date: new Date().toISOString().split('T')[0],
+                target_finish_date: targetDate || '', 
+                status: 'Assigned',
+                created_at: new Date().toISOString()
+              });
+            }
+          }
+        }
+
+        const existingSig = unstartedAssignments
+          .map(a => `${a.speciality || a.deliverable_id || ''}::${a.staff_id || ''}::${a.target_finish_date || ''}`)
+          .sort()
+          .join('|');
+        const desiredSig = newAssignments
+          .map(a => `${a.speciality || ''}::${a.staff_id || ''}::${a.target_finish_date || ''}`)
+          .sort()
+          .join('|');
+
+        const isAssignmentsUnchanged = existingSig === desiredSig;
+
+        if (!isAssignmentsUnchanged) {
+          // 2. Delete ONLY unstarted assignments for this production/event
+          const unstartedIds = unstartedAssignments.map(a => a.assignment_id || a.id).filter(Boolean);
+          if (unstartedIds.length > 0) {
+            const { error: deleteError } = await supabaseClient
+              .from('editor_assignments')
+              .delete()
+              .in('assignment_id', unstartedIds);
+            if (deleteError) throw deleteError;
+          }
+
+          // 3. Insert changed assignments
+          if (newAssignments.length > 0) {
+            const { error: insertError } = await supabaseClient
+              .from('editor_assignments')
+              .insert(newAssignments);
+
+            if (insertError) throw insertError;
+          }
+        }
+
+        // 4. Update production table with primary assigned editors details and target delivery date
+        const allActiveStaffNames = Array.from(new Set([
+          ...startedAssignments.map(a => a.staff_name),
+          ...newAssignments.map(a => a.staff_name)
+        ].filter(Boolean)));
+        const primaryEditor = allActiveStaffNames[0] || 'Unassigned';
+        const assignedStaffJoined = allActiveStaffNames.join(', ');
+        
+        const assignedRoles = Array.from(new Set([
+          ...startedAssignments.map(a => {
+            const staffMem = activeStaffList.find(s => s.staff_name === a.staff_name || s.staff_id === a.staff_id);
+            return staffMem?.role || 'Editor';
+          }),
+          ...newAssignments.map(a => {
+            const staffMem = activeStaffList.find(s => s.staff_name === a.staff_name || s.staff_id === a.staff_id);
+            return staffMem?.role || 'Editor';
+          })
+        ]));
+        const rolesJoined = assignedRoles.join(', ') || 'Editor';
+
+        const isMissingAssignments = currentDeliverablesList.some(d => {
+          const rows = currentRowsMap[d] || [];
+          return !rows.some(r => r.staffId && r.staffId.trim() !== '');
+        });
+
+        const nextStatus = isMissingAssignments ? activeWorkflowProd.editing_status : 'Editor Assigned';
+
+        const isProdMetadataUnchanged =
+          (activeWorkflowProd.editor_assigned || 'Unassigned') === primaryEditor &&
+          (activeWorkflowProd.assigned_staff || '') === assignedStaffJoined &&
+          activeWorkflowProd.editing_status === nextStatus &&
+          (activeWorkflowProd.target_delivery_date || '') === (targetDate || '');
+
+        if (isAssignmentsUnchanged && isProdMetadataUnchanged) {
+          return;
+        }
+
+        await updateProduction(activeWorkflowProd.production_id, {
+          editor_assigned: primaryEditor,
+          assigned_staff: assignedStaffJoined,
+          editing_status: nextStatus,
+          production_status: nextStatus,
+          production_role: rolesJoined,
+          assigned_role: rolesJoined,
+          target_delivery_date: targetDate
+        } as any);
+
+        if (typeof refreshData === 'function') {
+          refreshData(false);
+        }
+      } catch (err: any) {
+        console.error("Failed to auto-save assignments:", err);
+        throw err;
       }
+    };
 
-      if (newAssignments.length > 0) {
-        const dbPayload = newAssignments;
-        const { error: insertError } = await supabaseClient
-          .from('editor_assignments')
-          .insert(dbPayload);
-
-        if (insertError) throw insertError;
+    const nextLock = prevLock.catch(() => {}).then(executeSave);
+    inFlightAutoSaveQueueRef.current.set(lockKey, nextLock);
+    try {
+      await nextLock;
+    } finally {
+      if (inFlightAutoSaveQueueRef.current.get(lockKey) === nextLock) {
+        inFlightAutoSaveQueueRef.current.delete(lockKey);
       }
-
-      // 4. Update production table with primary assigned editors details and target delivery date
-      const allActiveStaffNames = Array.from(new Set([
-        ...startedAssignments.map(a => a.staff_name),
-        ...newAssignments.map(a => a.staff_name)
-      ].filter(Boolean)));
-      const primaryEditor = allActiveStaffNames[0] || 'Unassigned';
-      const assignedStaffJoined = allActiveStaffNames.join(', ');
-      
-      const assignedRoles = Array.from(new Set([
-        ...startedAssignments.map(a => {
-          const staffMem = activeStaffList.find(s => s.staff_name === a.staff_name || s.staff_id === a.staff_id);
-          return staffMem?.role || 'Editor';
-        }),
-        ...newAssignments.map(a => {
-          const staffMem = activeStaffList.find(s => s.staff_name === a.staff_name || s.staff_id === a.staff_id);
-          return staffMem?.role || 'Editor';
-        })
-      ]));
-      const rolesJoined = assignedRoles.join(', ') || 'Editor';
-
-      // Check if ANY required deliverable is missing a staff assignment
-      const isMissingAssignments = currentDeliverablesList.some(d => {
-        const rows = currentRowsMap[d] || [];
-        return !rows.some(r => r.staffId && r.staffId.trim() !== '');
-      });
-
-      const nextStatus = isMissingAssignments ? activeWorkflowProd.editing_status : 'Editor Assigned';
-
-      await updateProduction(activeWorkflowProd.production_id, {
-        editor_assigned: primaryEditor,
-        assigned_staff: assignedStaffJoined,
-        editing_status: nextStatus,
-        production_status: nextStatus,
-        production_role: rolesJoined,
-        assigned_role: rolesJoined,
-        target_delivery_date: targetDate
-      } as any);
-
-      // Refresh page data
-      if (typeof refreshData === 'function') {
-        refreshData();
-      }
-    } catch (err: any) {
-      console.error("Failed to auto-save assignments:", err);
-      throw err;
     }
   };
 
@@ -5111,19 +5369,23 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
   return (
     <div id="production_module" className="w-full h-full overflow-y-auto overflow-x-hidden touch-pan-y overscroll-y-auto space-y-6 animate-fade-in font-sans relative">
       {slowOperationReason && (
-        <div className="sticky top-0 z-[99999] w-full bg-amber-500 text-zinc-950 px-4 py-2.5 text-xs font-mono font-bold tracking-wide shadow-2xl flex items-center justify-between gap-3 animate-pulse border-b-2 border-amber-600">
-          <div className="flex items-center gap-2">
-            <span className="text-base">⏳</span>
-            <span>Slow loading detected (&gt;5s): {slowOperationReason}</span>
+        <GlobalToastPortal>
+          <div className="fixed top-12 inset-x-0 z-[99999] pointer-events-none flex justify-center px-4">
+            <div className="pointer-events-auto max-w-3xl w-full bg-amber-500 text-zinc-950 px-4 py-2.5 rounded-xl text-xs font-mono font-bold tracking-wide shadow-2xl flex items-center justify-between gap-3 animate-pulse border-2 border-amber-600">
+              <div className="flex items-center gap-2">
+                <span className="text-base">⏳</span>
+                <span>Slow loading detected (&gt;5s): {slowOperationReason}</span>
+              </div>
+              <button 
+                type="button" 
+                onClick={() => setSlowOperationReason(null)}
+                className="text-[10px] bg-zinc-950 text-amber-300 px-2 py-1 rounded hover:bg-zinc-900 cursor-pointer font-bold shrink-0"
+              >
+                Dismiss
+              </button>
+            </div>
           </div>
-          <button 
-            type="button" 
-            onClick={() => setSlowOperationReason(null)}
-            className="text-[10px] bg-zinc-950 text-amber-300 px-2 py-1 rounded hover:bg-zinc-900 cursor-pointer font-bold"
-          >
-            Dismiss
-          </button>
-        </div>
+        </GlobalToastPortal>
       )}
       
       {/* Production Dashboard Header / User Info */}
@@ -5241,16 +5503,16 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
             />
             {currentRole !== 'Production Staff' && (
               <CameraLensStatsCard
-                label="Client Acceptance"
-                val={countClientAcceptance}
-                theme="cyan"
-                trendText="Delivered Vault"
+                label="Project Overdue"
+                val={countProjectOverdue}
+                theme="red"
+                trendText="Delayed Editing"
                 subText="AF focus"
-                chartPoints={[12, 18, 15, 26, 22, 34, countClientAcceptance || 5]}
+                chartPoints={[2, 4, 3, 6, 5, 8, countProjectOverdue]}
                 activeFilterValue={activeCardFilter}
-                currentFilterValue="client_acceptance"
-                onClick={() => setActiveCardFilter(activeCardFilter === 'client_acceptance' ? 'All' : 'client_acceptance')}
-                lensLabel="C-GLASS 70"
+                currentFilterValue="project_overdue"
+                onClick={() => setActiveCardFilter(activeCardFilter === 'project_overdue' ? 'All' : 'project_overdue')}
+                lensLabel="OVERDUE"
               />
             )}
           </div>
@@ -5264,7 +5526,13 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
             >
               <span>[ FILTER ]</span>
             </button>
-            <ListSortFilter value={sortOrder} onChange={setSortOrder} />
+            <ListSortFilter
+              value={sortOrder}
+              onChange={(nextOrder) => {
+                setSortOrder(nextOrder);
+                setTargetDateSort('none');
+              }}
+            />
           </div>
 
           {/* Advanced Search & Filter Center */}
@@ -5289,7 +5557,7 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                     activeCardFilter === 'editing_started' ? 'Editing Started Only' :
                     activeCardFilter === 'customer_review' ? 'Customer Review Only' :
                     activeCardFilter === 'editing_completed' ? 'Editing Completed Only' :
-                    'Client Acceptance Only'
+                    'Project Overdue Only'
                   }</strong></span>
                   <button 
                     onClick={() => setActiveCardFilter('All')} 
@@ -5759,7 +6027,7 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                         if (activeCardFilter === 'editing_started' && !isEditingStarted(prod)) return false;
                         if (activeCardFilter === 'customer_review' && !isCustomerReview(prod)) return false;
                         if (activeCardFilter === 'editing_completed' && !isEditingCompleted(prod)) return false;
-                        if (activeCardFilter === 'client_acceptance' && !isClientAcceptance(prod)) return false;
+                        if (activeCardFilter === 'project_overdue' && !isProjectOverdue(prod)) return false;
                       }
 
                       // Delivery Status filtration
@@ -5814,7 +6082,7 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                         } else if (timeB > 0) {
                           return 1;
                         }
-                        return compareRecordsByDate(a, b, sortOrder);
+                        return compareProductionRecords(a, b, sortOrder);
                       }
                       if (targetDateSort === 'desc') {
                         const timeA = parseTargetDeliveryDateToTimestamp(getTargetDeliveryDateFromAssignments(a));
@@ -5826,9 +6094,9 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                         } else if (timeB > 0) {
                           return 1;
                         }
-                        return compareRecordsByDate(a, b, sortOrder);
+                        return compareProductionRecords(a, b, sortOrder);
                       }
-                      return compareRecordsByDate(a, b, sortOrder);
+                      return compareProductionRecords(a, b, sortOrder);
                     }).map((prod, idx) => {
                       const order = getRowOrderDetails(prod);
                       const foundOrder = order.foundOrder;
@@ -6470,23 +6738,24 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
           )}
 
           {/* Non-blocking error notification for missing/invalid customer WhatsApp number */}
-          {whatsappCompletionError && typeof document !== 'undefined' && createPortal(
-            <div className="fixed top-5 right-5 z-[100001] max-w-md w-[calc(100vw-2.5rem)] bg-zinc-950 border border-rose-500/40 text-rose-200 rounded-xl shadow-2xl p-3.5 flex items-start gap-3 animate-in fade-in slide-in-from-top-2 duration-150 font-sans">
-              <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
-              <div className="flex-1 text-xs leading-relaxed">
-                <p className="font-bold text-rose-300 mb-0.5">Unable to Open WhatsApp</p>
-                <p className="text-zinc-300">{whatsappCompletionError}</p>
+          {whatsappCompletionError && (
+            <GlobalToastPortal>
+              <div className="fixed top-5 right-5 z-[99999] pointer-events-auto max-w-md w-[calc(100vw-2.5rem)] bg-zinc-950 border border-rose-500/40 text-rose-200 rounded-xl shadow-2xl p-3.5 flex items-start gap-3 animate-in fade-in slide-in-from-top-2 duration-150 font-sans">
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                <div className="flex-1 text-xs leading-relaxed">
+                  <p className="font-bold text-rose-300 mb-0.5">Unable to Open WhatsApp</p>
+                  <p className="text-zinc-300">{whatsappCompletionError}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setWhatsappCompletionError(null)}
+                  className="text-zinc-400 hover:text-white p-0.5 cursor-pointer shrink-0"
+                  aria-label="Close error message"
+                >
+                  <X className="w-4 h-4" />
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => setWhatsappCompletionError(null)}
-                className="text-zinc-400 hover:text-white p-0.5 cursor-pointer shrink-0"
-                aria-label="Close error message"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>,
-            document.body
+            </GlobalToastPortal>
           )}
         </div>
       )}

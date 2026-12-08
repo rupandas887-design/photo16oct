@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { useRole } from '../RoleContext';
+import { GlobalToastPortal } from '../ui/GlobalToastPortal';
 import { 
   Camera, Package, PlusCircle, Wrench, Edit3, Calendar, 
   ClipboardList, Search, Filter, X, ChevronLeft, ChevronRight, 
@@ -19,6 +20,7 @@ import {
   updateStoredEquipmentCategory,
   scrollToFirstError
 } from '../../utils';
+import { fetchWriteWithRetry } from '../../utils/asyncTimeout';
 
 const toCalendarDateString = (dateVal?: string | null | Date): string | null => {
   if (!dateVal && (dateVal as any) !== 0) return null;
@@ -200,7 +202,7 @@ export const EquipmentManagement: React.FC = () => {
     orders,
     leads
   } = useRole();
-  const canEdit = currentRole === 'Operations Team' || currentRole === 'Business Owner';
+  const canEdit = currentRole === 'Operations Team' || currentRole === 'Business Owner' || currentRole === 'Super Admin';
 
   // Core management states
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -262,9 +264,12 @@ export const EquipmentManagement: React.FC = () => {
   // Load existing category records and IDs from Supabase equipment_categories table
   const fetchDbCategories = async () => {
     try {
+      const { getErpAuthHeaders } = await import('../../utils/authHeaders');
+      const authHeaders = await getErpAuthHeaders({ 'Content-Type': 'application/json' });
       const res = await fetch('/api/db/select', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: authHeaders,
         body: JSON.stringify({ table: 'equipment_categories' })
       });
       if (res.ok) {
@@ -331,27 +336,54 @@ export const EquipmentManagement: React.FC = () => {
 
   // Background scroll lock is managed centrally by modalViewportHandler
 
+  const resolveDefaultFormCategory = () => {
+    const rawDefaults = ['Camera', 'Lens', 'Drone', 'Gimbal', 'Tripod', 'Lighting', 'Light', 'Memory Cards', 'Batteries', 'Other'];
+    const mappedDefaults = rawDefaults.map(d => categoryRenames[d.toLowerCase()] || d);
+    const fromEq = equipment.map(e => getEquipmentCategory(e)).filter(Boolean);
+    const availableCats = Array.from(new Set([...mappedDefaults, ...fromEq, ...customCategories])).filter(Boolean);
+    if (selectedCategoryView) {
+      const matched = availableCats.find(c => c.toLowerCase() === selectedCategoryView.toLowerCase());
+      if (matched) return matched;
+      return selectedCategoryView;
+    }
+    return availableCats[0] || 'Camera';
+  };
+
   // Handle selecting an item for editing
   const handleSelectEdit = (eq: Equipment, e?: React.MouseEvent) => {
     if (e) e.stopPropagation();
+    setFormErrors([]);
     setEditingId(eq.equipment_id);
     const mappedStatus = ['Active', 'Available', 'Assigned', 'In Use'].includes(eq.status) ? 'Active' : 'Inactive';
     setForm({
-      equipment_name: eq.equipment_name,
+      equipment_name: eq.equipment_name || '',
       brand: eq.brand || '',
-      equipment_type: eq.equipment_type || 'Camera',
+      equipment_type: getEquipmentCategory(eq) || resolveDefaultFormCategory(),
       status: mappedStatus
+    });
+    setShowGearForm(true);
+  };
+
+  const handleOpenNewGearModal = () => {
+    setEditingId(null);
+    setFormErrors([]);
+    setForm({
+      equipment_name: '',
+      brand: '',
+      equipment_type: resolveDefaultFormCategory(),
+      status: 'Active'
     });
     setShowGearForm(true);
   };
 
   const handleCancelEdit = () => {
     setEditingId(null);
+    setFormErrors([]);
     setShowGearForm(false);
     setForm({
       equipment_name: '',
       brand: '',
-      equipment_type: 'Camera',
+      equipment_type: resolveDefaultFormCategory(),
       status: 'Active'
     });
   };
@@ -375,11 +407,16 @@ export const EquipmentManagement: React.FC = () => {
       return;
     }
 
+    const trimmedName = (form.equipment_name || '').trim();
+    const trimmedBrand = (form.brand || '').trim();
+    const trimmedType = (form.equipment_type || '').trim();
+    const trimmedStatus = (form.status || '').trim();
+
     const errors: string[] = [];
-    if (!form.equipment_name) errors.push('equipment_name');
-    if (!form.brand) errors.push('brand');
-    if (!form.equipment_type) errors.push('equipment_type');
-    if (!form.status) errors.push('status');
+    if (!trimmedName) errors.push('equipment_name');
+    if (!trimmedBrand) errors.push('brand');
+    if (!trimmedType) errors.push('equipment_type');
+    if (!trimmedStatus) errors.push('status');
 
     setFormErrors(errors);
 
@@ -393,11 +430,11 @@ export const EquipmentManagement: React.FC = () => {
       return;
     }
 
-    // Check for duplicate equipment
-    const isDuplicate = equipment.some(eq => 
-      eq.equipment_name.toLowerCase() === form.equipment_name.toLowerCase() && 
-      eq.brand.toLowerCase() === form.brand.toLowerCase() &&
-      eq.equipment_id !== editingId
+    // Null-safe check for duplicate equipment
+    const isDuplicate = equipment.some(eq =>
+      (eq?.equipment_name || '').trim().toLowerCase() === trimmedName.toLowerCase() &&
+      (eq?.brand || '').trim().toLowerCase() === trimmedBrand.toLowerCase() &&
+      eq?.equipment_id !== editingId
     );
 
     if (isDuplicate) {
@@ -411,10 +448,10 @@ export const EquipmentManagement: React.FC = () => {
       if (editingId) {
         // Editing: Only allow updating the 4 fields!
         const payload = {
-          equipment_name: form.equipment_name,
-          brand: form.brand,
-          equipment_type: form.equipment_type,
-          status: form.status,
+          equipment_name: trimmedName,
+          brand: trimmedBrand,
+          equipment_type: trimmedType,
+          status: trimmedStatus,
         };
         await updateEquipment(editingId, payload);
         showToast('success', 'Equipment details updated successfully.');
@@ -422,14 +459,51 @@ export const EquipmentManagement: React.FC = () => {
       } else {
         // Registering new via optimistic addEquipment context helper
         await addEquipment({
-          equipment_name: form.equipment_name,
-          brand: form.brand,
-          equipment_type: form.equipment_type,
-          status: form.status as any,
+          equipment_name: trimmedName,
+          brand: trimmedBrand,
+          equipment_type: trimmedType,
+          status: trimmedStatus as any,
           model: '',
+          serial_number: '',
+          purchase_date: '',
           quantity: 1,
           available_quantity: 1,
-        } as any);
+        });
+
+        if (!customCategories.some(c => c.toLowerCase() === trimmedType.toLowerCase())) {
+          setCustomCategories(prev => (prev.some(c => c.toLowerCase() === trimmedType.toLowerCase()) ? prev : [...prev, trimmedType]));
+        }
+
+        // Ensure active category/filter state immediately reveals the newly added equipment
+        if (selectedCategoryView && selectedCategoryView.toLowerCase() !== trimmedType.toLowerCase()) {
+          setSelectedCategoryView(trimmedType);
+          setFilters(prev => ({
+            ...prev,
+            type: trimmedType,
+            brand: prev.brand !== 'All' && prev.brand.toLowerCase() !== trimmedBrand.toLowerCase() ? 'All' : prev.brand,
+            status: 'All'
+          }));
+        } else {
+          setFilters(prev => ({
+            ...prev,
+            type: selectedCategoryView
+              ? selectedCategoryView
+              : (prev.type !== 'All' && prev.type.toLowerCase() !== trimmedType.toLowerCase() ? 'All' : prev.type),
+            brand: prev.brand !== 'All' && prev.brand.toLowerCase() !== trimmedBrand.toLowerCase() ? 'All' : prev.brand,
+            status: prev.status !== 'All' ? 'All' : prev.status
+          }));
+        }
+        if (searchQuery.trim()) {
+          const q = searchQuery.trim().toLowerCase();
+          const matchesQuery =
+            trimmedName.toLowerCase().includes(q) ||
+            trimmedBrand.toLowerCase().includes(q) ||
+            trimmedType.toLowerCase().includes(q);
+          if (!matchesQuery) {
+            setSearchQuery('');
+          }
+        }
+        setCurrentPage(1);
 
         showToast('success', '✅ Equipment added successfully.');
         handleCancelEdit();
@@ -488,9 +562,11 @@ export const EquipmentManagement: React.FC = () => {
 
       // Also persist in Supabase equipment_categories table
       try {
-        const insRes = await fetch('/api/db/insert', {
+        const { getErpAuthHeaders } = await import('../../utils/authHeaders');
+        const insRes = await fetchWriteWithRetry('/api/db/insert', async () => ({
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          headers: await getErpAuthHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({
             table: 'equipment_categories',
             record: {
@@ -499,7 +575,7 @@ export const EquipmentManagement: React.FC = () => {
               created_by: currentUserName || 'Operations Team'
             }
           })
-        });
+        }));
         const insJson = await insRes.json().catch(() => null);
         if (insJson?.data?.[0]?.id) {
           setDbCategoryMap(prev => ({
@@ -610,9 +686,11 @@ export const EquipmentManagement: React.FC = () => {
 
     try {
       // 1. UPDATE or MERGE existing database record using its permanent unique UUID or category name
-      const updateRes = await fetch('/api/db/update', {
+      const { getErpAuthHeaders } = await import('../../utils/authHeaders');
+      const updateRes = await fetchWriteWithRetry('/api/db/update', async () => ({
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: await getErpAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           table: 'equipment_categories',
           matchColumn: effectiveId ? 'id' : 'category_name',
@@ -623,7 +701,7 @@ export const EquipmentManagement: React.FC = () => {
             updated_at: now
           }
         })
-      });
+      }));
       const updateJson = await updateRes.json().catch(() => null);
       if (!updateJson || !updateJson.success) {
         console.warn('Equipment category update response:', updateJson?.error);
@@ -1645,17 +1723,19 @@ export const EquipmentManagement: React.FC = () => {
       
       {/* Dynamic Toast Notice */}
       {toast && (
-        <div className={`fixed top-4 right-4 z-50 flex items-center gap-3 px-4 py-3 rounded-xl border shadow-2xl animate-in slide-in-from-top duration-300 ${
-          toast.type === 'success' 
-            ? 'bg-emerald-950/90 border-emerald-500/35 text-emerald-400' 
-            : 'bg-rose-950/90 border-rose-500/35 text-rose-400'
-        }`}>
-          {toast.type === 'success' ? <CheckCircle2 className="w-5 h-5 shrink-0 text-emerald-400" /> : <AlertTriangle className="w-5 h-5 shrink-0 text-rose-400" />}
-          <span className="text-xs font-mono font-bold tracking-wide">{toast.message}</span>
-          <button onClick={() => setToast(null)} className="p-1 hover:bg-white/10 rounded-lg">
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
+        <GlobalToastPortal>
+          <div className={`fixed top-4 right-4 z-[99999] pointer-events-auto flex items-center gap-3 px-4 py-3 rounded-xl border shadow-2xl animate-in slide-in-from-top duration-300 ${
+            toast.type === 'success' 
+              ? 'bg-emerald-950/95 border-emerald-500/35 text-emerald-400' 
+              : 'bg-rose-950/95 border-rose-500/35 text-rose-400'
+          }`}>
+            {toast.type === 'success' ? <CheckCircle2 className="w-5 h-5 shrink-0 text-emerald-400" /> : <AlertTriangle className="w-5 h-5 shrink-0 text-rose-400" />}
+            <span className="text-xs font-mono font-bold tracking-wide">{toast.message}</span>
+            <button onClick={() => setToast(null)} className="p-1 hover:bg-white/10 rounded-lg">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </GlobalToastPortal>
       )}
 
       {/* Dashboard Metrics Header with Date Filter */}
@@ -1797,7 +1877,7 @@ export const EquipmentManagement: React.FC = () => {
             </div>
             <button
               type="button"
-              onClick={() => { setEditingId(null); setShowGearForm(true); }}
+              onClick={handleOpenNewGearModal}
               className="px-3.5 py-2.5 rounded-xl border text-[10px] sm:text-xs font-bold font-mono flex items-center justify-center gap-2 transition-all cursor-pointer bg-amber-500 hover:bg-amber-600 text-black shrink-0 w-full sm:w-auto"
             >
               + Register New Studio Gear
@@ -2116,7 +2196,7 @@ export const EquipmentManagement: React.FC = () => {
                 </h3>
                 <button 
                   type="button"
-                  onClick={() => { setEditingId(null); setShowGearForm(false); }} 
+                  onClick={handleCancelEdit} 
                   className="text-zinc-400 hover:text-white p-1 rounded-full bg-zinc-800/50 hover:bg-zinc-800 transition-colors cursor-pointer"
                   title="Close"
                 >

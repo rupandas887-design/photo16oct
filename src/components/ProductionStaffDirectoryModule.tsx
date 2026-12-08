@@ -12,6 +12,7 @@ import jsPDF from 'jspdf';
 import * as XLSX from 'xlsx';
 import { formatDateDDMMYY, checkGlobalStaffUniqueness, formatStaffErrorMessage, verifyStaffDatabaseUniqueness, scrollToFirstError } from '../utils';
 import { withTimeout } from '../utils/asyncTimeout';
+import { GlobalToastPortal } from './ui/GlobalToastPortal';
 
 export const ProductionStaffDirectoryModule: React.FC = () => {
   const { 
@@ -516,22 +517,24 @@ export const ProductionStaffDirectoryModule: React.FC = () => {
   return (
     <div className="space-y-6 animate-fade-in text-zinc-150">
       {/* TOAST MESSAGE */}
-      <AnimatePresence>
-        {toastMessage && (
-          <motion.div
-            initial={{ opacity: 0, y: -20 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -20 }}
-            className={`fixed top-6 right-6 z-[999] px-6 py-3 rounded-xl shadow-2xl border flex items-center gap-3 font-mono text-xs font-bold uppercase tracking-wider ${
-              toastMessage.type === 'success' 
-                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400' 
-                : 'bg-rose-500/10 border-rose-500/30 text-rose-400'
-            }`}
-          >
-            {toastMessage.text}
-          </motion.div>
-        )}
-      </AnimatePresence>
+      <GlobalToastPortal>
+        <AnimatePresence>
+          {toastMessage && (
+            <motion.div
+              initial={{ opacity: 0, y: -20 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -20 }}
+              className={`fixed top-6 right-6 z-[99999] pointer-events-auto px-6 py-3 rounded-xl shadow-2xl border flex items-center gap-3 font-mono text-xs font-bold uppercase tracking-wider backdrop-blur-md ${
+                toastMessage.type === 'success' 
+                  ? 'bg-emerald-950/95 border-emerald-500/40 text-emerald-300' 
+                  : 'bg-rose-950/95 border-rose-500/40 text-rose-300'
+              }`}
+            >
+              {toastMessage.text}
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </GlobalToastPortal>
       
       {/* Header Banner */}
       <div className="relative overflow-hidden bg-zinc-950 border border-zinc-900 rounded-2xl p-6 shadow-2xl">

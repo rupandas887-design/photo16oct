@@ -95,11 +95,15 @@ export const SalesStaffManagementModule: React.FC = () => {
       } catch (e) {}
     }
 
+    const { getErpAuthHeaders } = await import('../utils/authHeaders');
+    const authHeaders = await getErpAuthHeaders({ 'Content-Type': 'application/json' });
+
     // 4. Server proxy query by ID
     try {
       const res = await fetch('/api/db/select', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: authHeaders,
         body: JSON.stringify({
           table: 'users',
           matchColumn: 'id',
@@ -119,7 +123,8 @@ export const SalesStaffManagementModule: React.FC = () => {
       try {
         const res = await fetch('/api/db/select', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          headers: authHeaders,
           body: JSON.stringify({
             table: 'users',
             matchColumn: 'email',
@@ -138,7 +143,8 @@ export const SalesStaffManagementModule: React.FC = () => {
       try {
         const res = await fetch('/api/db/select', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          headers: authHeaders,
           body: JSON.stringify({
             table: 'users',
             matchColumn: 'mobile',

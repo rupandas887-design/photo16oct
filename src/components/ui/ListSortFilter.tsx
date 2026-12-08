@@ -1,7 +1,11 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useState, useRef, useEffect, useCallback, useId } from 'react';
 import { createPortal } from 'react-dom';
 import { Filter, Check, ChevronDown, ArrowUpDown } from 'lucide-react';
 import { useDropdownAutoClose } from './useDropdownCoordinator';
+import {
+  compareRecordsByEventDateOrder,
+  UpcomingEventSortOptions,
+} from '../../utils/dateSortingAndFiltering';
 
 export type SortOrder = 'latest' | 'oldest';
 
@@ -39,6 +43,8 @@ export function parseDateTimeToTimestamp(dStr?: string, tStr?: string): number {
       year = d.getFullYear();
       month = d.getMonth();
       day = d.getDate();
+    } else {
+      return 0;
     }
   }
 
@@ -79,26 +85,6 @@ export function compareAlphanumeric(valA: any, valB: any): number {
 export function getRecordDateTimestamp(item: any): number {
   if (!item) return 0;
 
-  // 0. Explicit production entry / transfer timestamp (most recent transfer into Production)
-  if (item.production_entry_timestamp !== undefined && item.production_entry_timestamp !== null) {
-    const ts = typeof item.production_entry_timestamp === 'number'
-      ? item.production_entry_timestamp
-      : new Date(item.production_entry_timestamp).getTime();
-    if (!isNaN(ts) && ts > 0) return ts;
-  }
-
-  // 0b. For production workflow objects, prioritize production creation/update database timestamps over event dates
-  if (item.production_id || item.editing_status || item.editor_assigned) {
-    if (item.created_at) {
-      const t = new Date(item.created_at).getTime();
-      if (!isNaN(t) && t > 0) return t;
-    }
-    if (item.updated_at) {
-      const t = new Date(item.updated_at).getTime();
-      if (!isNaN(t) && t > 0) return t;
-    }
-  }
-
   // 1. Direct or nested event_date + event_time
   const eventDateStr = item.event_date || item.eventDate || item.orderObj?.event_date || item.leadObj?.event_date || item.date;
   const eventTimeStr = item.event_time || item.eventStartTime || item.event_start_time || item.start_time || item.time || item.orderObj?.event_time || item.leadObj?.event_time;
@@ -107,22 +93,40 @@ export function getRecordDateTimestamp(item: any): number {
     if (t > 0) return t;
   }
 
-  // 2. Direct or nested Target Delivery Date / Expected Delivery Date
+  // 2. Direct or nested Reporting Date + Reporting Time
+  const reportingDateStr = item.reporting_date || item.reportingDate || item.Reporting_date || item.orderObj?.Reporting_date || item.orderObj?.reporting_date;
+  const reportingTimeStr = item.reporting_time || item.reportingTime || item.orderObj?.reporting_time;
+  if (reportingDateStr) {
+    const t = parseDateTimeToTimestamp(String(reportingDateStr), reportingTimeStr ? String(reportingTimeStr) : undefined);
+    if (t > 0) return t;
+  }
+
+  // 3. Direct or nested Target Delivery Date / Expected Delivery Date
   const targetDelivDateStr = item.targetDeliveryDate || item.target_delivery_date || item.expected_delivery_date || item.targetFinishDate || item.delivery_date;
   if (targetDelivDateStr) {
     const t = parseDateTimeToTimestamp(String(targetDelivDateStr));
     if (t > 0) return t;
   }
 
-  // 3. Direct or nested Reporting Date + Reporting Time
-  const reportingDateStr = item.reporting_date || item.reportingDate || item.Reporting_date;
-  const reportingTimeStr = item.reporting_time || item.reportingTime;
-  if (reportingDateStr) {
-    const t = parseDateTimeToTimestamp(String(reportingDateStr), reportingTimeStr ? String(reportingTimeStr) : undefined);
-    if (t > 0) return t;
+  // 4. Specific request / assignment dates
+  if (item.request_date || item.requested_at) {
+    const t = new Date(item.request_date || item.requested_at).getTime();
+    if (!isNaN(t) && t > 0) return t;
+  }
+  if (item.assignment_date || item.assigned_at) {
+    const t = new Date(item.assignment_date || item.assigned_at).getTime();
+    if (!isNaN(t) && t > 0) return t;
   }
 
-  // 4. Direct created_at or created_date
+  // 5. Explicit production entry / transfer timestamp
+  if (item.production_entry_timestamp !== undefined && item.production_entry_timestamp !== null) {
+    const ts = typeof item.production_entry_timestamp === 'number'
+      ? item.production_entry_timestamp
+      : new Date(item.production_entry_timestamp).getTime();
+    if (!isNaN(ts) && ts > 0) return ts;
+  }
+
+  // 6. Direct created_at or created_date
   if (item.created_at) {
     const t = new Date(item.created_at).getTime();
     if (!isNaN(t) && t > 0) return t;
@@ -132,7 +136,7 @@ export function getRecordDateTimestamp(item: any): number {
     if (!isNaN(t) && t > 0) return t;
   }
 
-  // 5. Nested orderObj or leadObj or prodObj timestamps
+  // 7. Nested orderObj or leadObj timestamps
   if (item.orderObj?.created_at) {
     const t = new Date(item.orderObj.created_at).getTime();
     if (!isNaN(t) && t > 0) return t;
@@ -146,39 +150,78 @@ export function getRecordDateTimestamp(item: any): number {
     if (!isNaN(t) && t > 0) return t;
   }
 
-  // 6. updated_at or modified_at
+  // 8. updated_at
   if (item.updated_at) {
     const t = new Date(item.updated_at).getTime();
-    if (!isNaN(t) && t > 0) return t;
-  }
-
-  // 7. Specific dates like request_date, requested_at, assignment_date
-  if (item.request_date || item.requested_at) {
-    const t = new Date(item.request_date || item.requested_at).getTime();
-    if (!isNaN(t) && t > 0) return t;
-  }
-  if (item.assignment_date || item.assigned_at) {
-    const t = new Date(item.assignment_date || item.assigned_at).getTime();
     if (!isNaN(t) && t > 0) return t;
   }
 
   return 0;
 }
 
+function isPureRequestRecord(item: any): boolean {
+  if (!item || typeof item !== 'object') return false;
+  return Boolean(
+    item.request_date !== undefined ||
+    item.requested_at !== undefined ||
+    item.request_reason !== undefined
+  );
+}
+
+function isEventLinkedRecord(item: any): boolean {
+  if (!item || typeof item !== 'object') return false;
+  if (isPureRequestRecord(item)) return false;
+  return Boolean(
+    'event_date' in item ||
+    'eventDate' in item ||
+    'Event_Date' in item ||
+    'events' in item ||
+    'notes_special_customizations' in item ||
+    'order_id' in item ||
+    'orderId' in item ||
+    'lead_id' in item ||
+    'leadId' in item ||
+    'production_id' in item ||
+    'tracking_id' in item ||
+    item.order ||
+    item.lead ||
+    item.orderObj ||
+    item.leadObj ||
+    item.rawOrder ||
+    item.rawLead
+  );
+}
+
 /**
- * Universal comparator function for sorting any array of records by date
+ * Universal comparator function for sorting any array of records by Event Date.
+ * - For Lead, Order, Production, and Staff Deliverable records (single- and multi-event),
+ *   uses nearest-upcoming-first for 'latest' and pure ascending oldest-to-newest for 'oldest',
+ *   keeping null/empty event dates strictly at the bottom.
  */
-export function compareRecordsByDate(a: any, b: any, order: SortOrder = 'latest'): number {
+export function compareRecordsByDate(
+  a: any,
+  b: any,
+  order: SortOrder = 'latest',
+  options?: UpcomingEventSortOptions
+): number {
+  if (isEventLinkedRecord(a) || isEventLinkedRecord(b)) {
+    return compareRecordsByEventDateOrder(a, b, order, options);
+  }
+
   const timeA = getRecordDateTimestamp(a);
   const timeB = getRecordDateTimestamp(b);
+
+  // Always keep records with missing/empty dates at the bottom
+  if (timeA > 0 && timeB <= 0) return -1;
+  if (timeA <= 0 && timeB > 0) return 1;
 
   if (timeA !== timeB && timeA > 0 && timeB > 0) {
     return order === 'latest' ? timeB - timeA : timeA - timeB;
   }
 
   // Tiebreaker by natural alphanumeric ID (so ORD-100 appears before ORD-99 when latest/descending)
-  const idA = String(a.order_id || a.orderId || a.lead_id || a.leadId || a.id || '');
-  const idB = String(b.order_id || b.orderId || b.lead_id || b.leadId || b.id || '');
+  const idA = String(a?.order_id || a?.orderId || a?.lead_id || a?.leadId || a?.id || '');
+  const idB = String(b?.order_id || b?.orderId || b?.lead_id || b?.leadId || b?.id || '');
   if (idA && idB) {
     const comp = compareAlphanumeric(idA, idB);
     if (comp !== 0) {
@@ -196,8 +239,10 @@ export const ListSortFilter: React.FC<ListSortFilterProps> = ({
   className = '',
   buttonClassName = '',
   align = 'right',
-  id = 'list_sort_filter'
+  id
 }) => {
+  const reactId = useId();
+  const effectiveId = id || `list_sort_filter_${reactId.replace(/:/g, '')}`;
   const [isOpen, setIsOpen] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const dropdownRef = useRef<HTMLDivElement>(null);
@@ -210,12 +255,16 @@ export const ListSortFilter: React.FC<ListSortFilterProps> = ({
   } | null>(null);
 
   const updatePosition = useCallback(() => {
-    if (!buttonRef.current) return;
+    if (!buttonRef.current || typeof window === 'undefined') return;
     const rect = buttonRef.current.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) {
+      setIsOpen(false);
+      return;
+    }
     const viewportWidth = window.innerWidth;
     const viewportHeight = window.innerHeight;
 
-    const dropdownWidth = 180;
+    const dropdownWidth = 196;
     const spaceBelow = viewportHeight - rect.bottom;
     const spaceAbove = rect.top;
     const openUpward = spaceBelow < 120 && spaceAbove > spaceBelow;
@@ -238,7 +287,7 @@ export const ListSortFilter: React.FC<ListSortFilterProps> = ({
     setIsOpen,
     triggerRef: buttonRef,
     menuRef: dropdownRef,
-    instanceId: id,
+    instanceId: effectiveId,
     closeOnEscape: true,
     closeOnOutsideClick: true,
     closeOnOtherDropdownOpen: true,
@@ -249,17 +298,26 @@ export const ListSortFilter: React.FC<ListSortFilterProps> = ({
     updatePosition();
 
     const handleScrollOrResize = () => {
-      setIsOpen(false);
+      updatePosition();
     };
 
-    window.addEventListener('scroll', handleScrollOrResize, true);
-    window.addEventListener('resize', handleScrollOrResize);
+    window.addEventListener('scroll', handleScrollOrResize, { capture: true, passive: true });
+    window.addEventListener('resize', handleScrollOrResize, { passive: true });
 
     return () => {
       window.removeEventListener('scroll', handleScrollOrResize, true);
       window.removeEventListener('resize', handleScrollOrResize);
     };
   }, [isOpen, updatePosition]);
+
+  const handleToggle = () => {
+    if (isOpen) {
+      setIsOpen(false);
+      return;
+    }
+    updatePosition();
+    setIsOpen(true);
+  };
 
   const handleSelect = (newVal: SortOrder) => {
     onChange(newVal);
@@ -270,13 +328,15 @@ export const ListSortFilter: React.FC<ListSortFilterProps> = ({
     <div className={`relative inline-block text-left ${className}`}>
       <button
         ref={buttonRef}
-        id={id}
+        id={effectiveId}
         type="button"
-        onClick={() => setIsOpen(!isOpen)}
+        onClick={handleToggle}
         className={`flex items-center gap-1.5 px-3 py-1.5 sm:px-3.5 sm:py-2 text-xs font-semibold rounded-xl border transition-all cursor-pointer select-none active:scale-95 ${
           isOpen
             ? 'bg-zinc-800 text-white border-zinc-600 shadow-md ring-1 ring-zinc-500/30'
-            : 'bg-zinc-900/90 hover:bg-zinc-800 text-zinc-300 border-zinc-750 hover:border-zinc-600 shadow-sm'
+            : value === 'oldest'
+              ? 'bg-amber-500/15 hover:bg-amber-500/20 text-amber-300 border-amber-500/40 shadow-sm'
+              : 'bg-zinc-900/90 hover:bg-zinc-800 text-zinc-300 border-zinc-750 hover:border-zinc-600 shadow-sm'
         } ${buttonClassName}`}
         title={`Sort Records (${value === 'latest' ? 'Latest Event Date on Top' : 'Oldest Event Date on Top'})`}
       >
@@ -288,6 +348,7 @@ export const ListSortFilter: React.FC<ListSortFilterProps> = ({
       {isOpen && coords && typeof document !== 'undefined' && createPortal(
         <div
           ref={dropdownRef}
+          onMouseDown={(e) => e.stopPropagation()}
           style={{
             position: 'fixed',
             top: coords.openUpward ? undefined : `${coords.top}px`,

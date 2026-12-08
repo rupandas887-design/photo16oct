@@ -1,14 +1,23 @@
 import React, { useState, useMemo } from 'react';
 import { createPortal } from 'react-dom';
-import { X, Download, Printer, Search, FileSpreadsheet, FileDown, CheckCircle, TrendingUp, AlertTriangle } from 'lucide-react';
-import { DatePreset, DateRange, getPresetDateRange, isDateInRange, TODAY_REF } from './DateFilterHelper';
-import { DatePresetSelector } from './DatePresetSelector';
+import { X, Download, Printer, Search, FileSpreadsheet, FileDown, CheckCircle, TrendingUp, AlertTriangle, Filter, RefreshCw } from 'lucide-react';
+import { DatePreset, DateRange } from './DateFilterHelper';
 import { formatINR, formatDateDDMMYY } from '../../utils';
 import { EVENT_TYPES } from '../../types';
 import { jsPDF } from 'jspdf';
 import { useRole } from '../RoleContext';
 import * as XLSX from 'xlsx';
 import { DateFilterInput } from '../ui/DateFilterInput';
+import {
+  buildEventSortLookupContext,
+  compareRecordsByEventDateOrder,
+  doesAnyDateMatchInclusiveRange,
+  extractChronologicalEventDateYMDs,
+  getLocalTodayYMD,
+  isWithinInclusiveDateRange,
+  normalizeDateRangeBounds,
+  normalizeToYMD,
+} from '../../utils/dateSortingAndFiltering';
 
 interface AnalyticsReportModalProps {
   isOpen: boolean;
@@ -71,6 +80,22 @@ export const AnalyticsReportModal: React.FC<AnalyticsReportModalProps> = ({
   // 1. Compute current active range directly from context
   const currentRange = globalDateRange;
 
+  const modalSortCtx = useMemo(
+    () => buildEventSortLookupContext({ leads, orders }),
+    [leads, orders]
+  );
+
+  const formatRecordChronologicalDates = (record: any): string => {
+    const ymds = extractChronologicalEventDateYMDs(record, modalSortCtx);
+    if (ymds.length > 1) {
+      return ymds.map((d) => formatDateDDMMYY(d)).join(', ');
+    }
+    if (ymds.length === 1) {
+      return ymds[0];
+    }
+    return record?.event_date || '—';
+  };
+
   // 2. Fetch appropriate tabular rows based on report type & metric card clicked
   const rawRows = useMemo(() => {
     if (!isOpen) return [];
@@ -85,7 +110,7 @@ export const AnalyticsReportModal: React.FC<AnalyticsReportModalProps> = ({
             "Customer Name": l.customer_name || '—',
             "Mobile Number": l.mobile || '—',
             "Event Type": l.event_type === 'Other' ? (l.custom_event_name || l.custom_event_type || 'Other') : (l.event_type || '—'),
-            "Event Date": l.event_date || '—',
+            "Event Date": formatRecordChronologicalDates(l),
             "Current Status": l.status || '—',
             "Lead Source": l.lead_source || '—',
             "Created Date": l.created_date || '—'
@@ -103,7 +128,9 @@ export const AnalyticsReportModal: React.FC<AnalyticsReportModalProps> = ({
             return row["Current Status"] === 'Lost Lead' || row["Current Status"] === 'Cancelled' || row["Current Status"] === 'Lost';
           }
           if (name === 'Upcoming Events') {
-            return (row["Current Status"] === 'Order Confirmed' || row["Current Status"] === 'Approved') && row["Event Date"] >= TODAY_REF;
+            const evYmds = extractChronologicalEventDateYMDs(row, modalSortCtx);
+            const todayYmd = getLocalTodayYMD();
+            return (row["Current Status"] === 'Order Confirmed' || row["Current Status"] === 'Approved') && evYmds.some((d) => d >= todayYmd);
           }
           return true; // "Total Leads"
         });
@@ -119,7 +146,7 @@ export const AnalyticsReportModal: React.FC<AnalyticsReportModalProps> = ({
           return {
             "Order ID": o.order_id || '—',
             "Customer Name": o.customer_name || 'CRM Client',
-            "Event Date": o.event_date || '—',
+            "Event Date": formatRecordChronologicalDates(o),
             "Assigned Team": staffAssigned || 'None',
             "Event Status": o.current_stage || '—',
             "Reporting Time": op?.reporting_time || '—',
@@ -136,9 +163,11 @@ export const AnalyticsReportModal: React.FC<AnalyticsReportModalProps> = ({
           if (name.includes('event started')) return ['Event Started', 'Event Start'].includes(row["Event Status"]);
           if (name.includes('footage handover')) return ['Footage Handover', 'Equipment Handover'].includes(row["Event Status"]);
           if (name.includes('verified footage') || name.includes('raw footage')) return ['Verified Footage', 'Footage Handover Verified', 'Raw Footage Received'].includes(row["Event Status"]);
-          if (name.includes('upcoming')) return row["Event Date"] >= TODAY_REF;
-          if (name.includes('today')) return row["Event Date"] === TODAY_REF;
-          if (name.includes('overdue')) return row["Event Date"] < TODAY_REF && !['Event Completed', 'Closed', 'Delivered'].includes(row["Event Status"]);
+          const todayYMD = getLocalTodayYMD();
+          const rowEvYmds = extractChronologicalEventDateYMDs(row, modalSortCtx);
+          if (name.includes('upcoming')) return rowEvYmds.some((d) => d >= todayYMD);
+          if (name.includes('today')) return rowEvYmds.some((d) => d === todayYMD);
+          if (name.includes('overdue')) return rowEvYmds.length > 0 && rowEvYmds.every((d) => d < todayYMD) && !['Event Completed', 'Closed', 'Delivered'].includes(row["Event Status"]);
           return true;
         });
       }
@@ -254,17 +283,19 @@ export const AnalyticsReportModal: React.FC<AnalyticsReportModalProps> = ({
             });
           }
         } else {
+          const todayYMD = getLocalTodayYMD();
           return orders.map(o => ({
             "Order ID": o.order_id || '—',
             "Customer Name": o.customer_name || 'CRM Client',
             "Event Type": o.event_type === 'Other' ? (o.custom_event_name || o.custom_event_type || 'Other') : (o.event_type || '—'),
-            "Event Date": o.event_date || '—',
+            "Event Date": formatRecordChronologicalDates(o),
             "Amount": o.quotation_amount || 0,
             "Status": o.current_stage || '—'
           })).filter(row => {
+            const rowEvYmds = extractChronologicalEventDateYMDs(row, modalSortCtx);
             if (cardName === 'Completed Events') return row["Status"] === 'Event Completed' || row["Status"] === 'Closed' || row["Status"] === 'Delivered';
-            if (cardName === 'Upcoming Events') return row["Event Date"] >= TODAY_REF;
-            if (cardName === 'Ongoing Events') return row["Event Date"] === TODAY_REF;
+            if (cardName === 'Upcoming Events') return rowEvYmds.some((d) => d >= todayYMD);
+            if (cardName === 'Ongoing Events') return rowEvYmds.some((d) => d === todayYMD);
             if (cardName === 'Cancelled Events') return row["Status"] === 'Closed' && row["Amount"] === 0;
             return true;
           });
@@ -273,19 +304,46 @@ export const AnalyticsReportModal: React.FC<AnalyticsReportModalProps> = ({
       default:
         return [];
     }
-  }, [isOpen, reportType, cardName, leads, orders, operations, production, payments, staff]);
+  }, [isOpen, reportType, cardName, leads, orders, operations, production, payments, staff, modalSortCtx]);
 
-  // 3. Search and filter rows
+  const normalizedModalBounds = useMemo(
+    () => normalizeDateRangeBounds(localStartDate, localEndDate),
+    [localStartDate, localEndDate]
+  );
+
+  const hasActiveModalFilters = Boolean(
+    normalizedModalBounds.start ||
+    normalizedModalBounds.end ||
+    statusFilter !== 'All' ||
+    eventTypeFilter !== 'All' ||
+    searchQuery.trim()
+  );
+
+  const handleResetModalFilters = () => {
+    setLocalStartDate('');
+    setLocalEndDate('');
+    setStatusFilter('All');
+    setEventTypeFilter('All');
+    setSearchQuery('');
+  };
+
+  // 3. Search, inclusive date range filter, and upcoming event date sorting
   const filteredRows = useMemo(() => {
     let result: Record<string, any>[] = rawRows as Record<string, any>[];
 
-    // Filter by local date range
-    result = result.filter(row => {
-      const dateVal = row["Created Date"] || row["Event Date"] || row["Order Date"] || row["Joining Date"] || row["Received Date"] || '';
-      if (!dateVal || dateVal === '—') return true;
-      const cleanDate = dateVal.split('T')[0];
-      return cleanDate >= localStartDate && cleanDate <= localEndDate;
-    });
+    // Filter inclusively by local date range (supporting both single- and multi-event rows; excludes null/missing dates when active)
+    if (normalizedModalBounds.start || normalizedModalBounds.end) {
+      result = result.filter(row => {
+        const multiYmds = extractChronologicalEventDateYMDs(row, modalSortCtx);
+        if (multiYmds.length > 0) {
+          return doesAnyDateMatchInclusiveRange(multiYmds, normalizedModalBounds.start, normalizedModalBounds.end);
+        }
+        const dateVal = row["Event Date"] && row["Event Date"] !== '—'
+          ? row["Event Date"]
+          : (row["Created Date"] || row["Order Date"] || row["Joining Date"] || row["Received Date"] || '');
+        return isWithinInclusiveDateRange(dateVal, normalizedModalBounds.start, normalizedModalBounds.end);
+      });
+    }
 
     // Filter by status dropdown
     if (statusFilter !== 'All') {
@@ -304,8 +362,8 @@ export const AnalyticsReportModal: React.FC<AnalyticsReportModalProps> = ({
     }
 
     // Search query match
-    if (searchQuery) {
-      const q = searchQuery.toLowerCase();
+    if (searchQuery.trim()) {
+      const q = searchQuery.trim().toLowerCase();
       result = result.filter(row => {
         return Object.values(row).some(val => 
           String(val ?? '').toLowerCase().includes(q)
@@ -313,8 +371,17 @@ export const AnalyticsReportModal: React.FC<AnalyticsReportModalProps> = ({
       });
     }
 
+    // Sort Order and Lead rows by most recent/latest event date first (descending, null/empty dates at the bottom)
+    if (
+      reportType === 'sales' ||
+      reportType === 'operations' ||
+      (reportType === 'business_overview' && result.some(r => 'Event Date' in r || 'Order ID' in r))
+    ) {
+      result = [...result].sort((a, b) => compareRecordsByEventDateOrder(a, b, 'latest', modalSortCtx));
+    }
+
     return result;
-  }, [rawRows, localStartDate, localEndDate, statusFilter, eventTypeFilter, searchQuery]);
+  }, [rawRows, normalizedModalBounds, statusFilter, eventTypeFilter, searchQuery, reportType, modalSortCtx]);
 
   // 4. Calculate stats summary for the report header
   const reportStats = useMemo(() => {
@@ -646,7 +713,102 @@ export const AnalyticsReportModal: React.FC<AnalyticsReportModalProps> = ({
               </select>
             </div>
           )}
+
+          {hasActiveModalFilters && (
+            <div className="flex flex-col gap-1 self-end">
+              <button
+                type="button"
+                onClick={handleResetModalFilters}
+                className="flex items-center gap-1.5 px-3 py-1.5 h-8 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-amber-400 hover:text-amber-300 text-[11px] font-mono font-bold transition-colors cursor-pointer"
+                title="Clear all active filters"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>Reset Filters</span>
+              </button>
+            </div>
+          )}
         </div>
+
+        {/* Active Filter Badges Bar */}
+        {hasActiveModalFilters && (
+          <div className="px-4 py-2 border-b border-zinc-850 bg-zinc-900/50 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[10px] font-mono font-bold uppercase tracking-wider text-zinc-500 flex items-center gap-1 mr-1">
+                <Filter className="w-3 h-3 text-indigo-400" />
+                <span>Active Filters:</span>
+              </span>
+
+              {(normalizedModalBounds.start || normalizedModalBounds.end) && (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[11px] font-mono">
+                  <span>
+                    Date: {normalizedModalBounds.start ? formatDateDDMMYY(normalizedModalBounds.start) : 'Any'} – {normalizedModalBounds.end ? formatDateDDMMYY(normalizedModalBounds.end) : 'Any'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLocalStartDate('');
+                      setLocalEndDate('');
+                    }}
+                    className="hover:text-white cursor-pointer"
+                    title="Clear date filter"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              )}
+
+              {statusFilter !== 'All' && (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-indigo-500/10 border border-indigo-500/30 text-indigo-300 text-[11px] font-mono">
+                  <span>Status: {statusFilter}</span>
+                  <button
+                    type="button"
+                    onClick={() => setStatusFilter('All')}
+                    className="hover:text-white cursor-pointer"
+                    title="Clear status filter"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              )}
+
+              {eventTypeFilter !== 'All' && (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-cyan-500/10 border border-cyan-500/30 text-cyan-300 text-[11px] font-mono">
+                  <span>Event: {eventTypeFilter}</span>
+                  <button
+                    type="button"
+                    onClick={() => setEventTypeFilter('All')}
+                    className="hover:text-white cursor-pointer"
+                    title="Clear event category filter"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              )}
+
+              {searchQuery.trim() && (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-[11px] font-mono">
+                  <span>Search: &ldquo;{searchQuery.trim()}&rdquo;</span>
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    className="hover:text-white cursor-pointer"
+                    title="Clear search query"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </span>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={handleResetModalFilters}
+              className="text-[11px] font-mono font-bold text-rose-400 hover:text-rose-300 underline cursor-pointer"
+            >
+              Clear All
+            </button>
+          </div>
+        )}
 
         {/* Toolbar: Search & Exporter Controls */}
         <div className="p-4 border-b border-zinc-850 bg-zinc-950 flex flex-col sm:flex-row sm:items-center justify-between gap-3.5">

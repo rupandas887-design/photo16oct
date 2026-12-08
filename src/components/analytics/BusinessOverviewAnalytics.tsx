@@ -1,11 +1,15 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { useRole } from '../RoleContext';
-import { DatePreset, getPresetDateRange, isDateInRange, TODAY_REF } from './DateFilterHelper';
-import { DatePresetSelector } from './DatePresetSelector';
+import { isDateInRange } from './DateFilterHelper';
 import { AnalyticsReportModal } from './AnalyticsReportModal';
 import { formatINR } from '../../utils';
 import { CameraLensStatsCard } from '../CameraLensStatsCard';
 import { calculateAllPendingRecords } from '../../utils/paymentCalculations';
+import {
+  getLocalTodayYMD,
+  normalizeDateRangeBounds,
+  normalizeToYMD,
+} from '../../utils/dateSortingAndFiltering';
 import { 
   DollarSign, TrendingUp, AlertTriangle, ShieldCheck, Briefcase, Calendar, Users, 
   HelpCircle, ChevronRight, Activity, Percent, Sparkles, PieChart, FileText, Filter
@@ -43,10 +47,10 @@ export const BusinessOverviewAnalytics: React.FC = () => {
   const activeRange = globalDateRange;
   const [showFilters, setShowFilters] = useState(false);
 
-  // Filtered Datasets based on dates
+  // Filtered Datasets based on inclusive date bounds
   const filteredOrders = useMemo(() => {
     return orders.filter(o => {
-      const orderDate = o.created_at ? o.created_at.split('T')[0] : o.event_date;
+      const orderDate = o.created_at || o.event_date;
       return isDateInRange(orderDate, activeRange);
     });
   }, [orders, activeRange]);
@@ -54,7 +58,7 @@ export const BusinessOverviewAnalytics: React.FC = () => {
   const filteredPayments = useMemo(() => {
     return payments.filter(p => {
       const o = orders.find(ord => ord.order_id === p.order_id);
-      const payDate = o?.created_at ? o.created_at.split('T')[0] : o?.event_date || TODAY_REF;
+      const payDate = p.payment_date || (p as any).created_at || o?.created_at || o?.event_date;
       return isDateInRange(payDate, activeRange);
     });
   }, [payments, orders, activeRange]);
@@ -93,8 +97,12 @@ export const BusinessOverviewAnalytics: React.FC = () => {
     o.current_stage === 'Event Completed' || o.current_stage === 'Closed' || o.current_stage === 'Delivered'
   ).length;
 
-  const upcomingEvents = filteredOrders.filter(o => o.event_date >= TODAY_REF).length;
-  const ongoingEvents = filteredOrders.filter(o => o.event_date === TODAY_REF).length;
+  const todayYMD = getLocalTodayYMD();
+  const upcomingEvents = filteredOrders.filter(o => {
+    const evYmd = normalizeToYMD(o.event_date);
+    return Boolean(evYmd && evYmd >= todayYMD);
+  }).length;
+  const ongoingEvents = filteredOrders.filter(o => normalizeToYMD(o.event_date) === todayYMD).length;
   const cancelledEvents = filteredOrders.filter(o => o.current_stage === 'Closed' && o.quotation_amount === 0).length;
 
   // 3. Payment Analytics calculations
@@ -126,36 +134,45 @@ export const BusinessOverviewAnalytics: React.FC = () => {
 
   // Double area line graph (Revenue vs Received)
   const cumulativeFinancials = useMemo(() => {
-    const datesMap: { [key: string]: { name: string; revenue: number; received: number } } = {};
-    
-    // Seed
-    const startD = new Date(activeRange.start);
-    const endD = new Date(activeRange.end);
-    let curr = new Date(startD);
-    let iter = 0;
-    while(curr <= endD && iter < 31) {
-      const dStr = curr.toISOString().split('T')[0];
-      datesMap[dStr] = { name: dStr.substring(5), revenue: 0, received: 0 };
-      curr.setDate(curr.getDate() + 1);
-      iter++;
+    const datesMap: { [key: string]: { sortKey: string; name: string; revenue: number; received: number } } = {};
+    const bounds = normalizeDateRangeBounds(activeRange.start, activeRange.end);
+
+    if (bounds.start && bounds.end) {
+      const [sy, sm, sd] = bounds.start.split('-').map(Number);
+      const [ey, em, ed] = bounds.end.split('-').map(Number);
+      const curr = new Date(sy, sm - 1, sd);
+      const endD = new Date(ey, em - 1, ed);
+      let iter = 0;
+      while (curr <= endD && iter < 45) {
+        const dStr = getLocalTodayYMD(curr);
+        datesMap[dStr] = { sortKey: dStr, name: dStr.substring(5), revenue: 0, received: 0 };
+        curr.setDate(curr.getDate() + 1);
+        iter++;
+      }
     }
 
     filteredOrders.forEach(o => {
-      const d = o.created_at ? o.created_at.split('T')[0] : o.event_date;
-      if (datesMap[d]) {
-        datesMap[d].revenue += o.quotation_amount || 0;
+      const d = normalizeToYMD(o.created_at || o.event_date);
+      if (!d) return;
+      if (!datesMap[d]) {
+        datesMap[d] = { sortKey: d, name: d.substring(5), revenue: 0, received: 0 };
       }
+      datesMap[d].revenue += o.quotation_amount || 0;
     });
 
     filteredPayments.forEach(p => {
       const o = orders.find(ord => ord.order_id === p.order_id);
-      const d = o?.created_at ? o.created_at.split('T')[0] : (o?.event_date || TODAY_REF);
-      if (datesMap[d]) {
-        datesMap[d].received += (p.advance_received + p.final_payment_received);
+      const d = normalizeToYMD(p.payment_date || (p as any).created_at || o?.created_at || o?.event_date);
+      if (!d) return;
+      if (!datesMap[d]) {
+        datesMap[d] = { sortKey: d, name: d.substring(5), revenue: 0, received: 0 };
       }
+      datesMap[d].received += (p.advance_received + p.final_payment_received);
     });
 
-    return Object.values(datesMap).sort((a,b)=>a.name.localeCompare(b.name));
+    return Object.values(datesMap)
+      .sort((a, b) => a.sortKey.localeCompare(b.sortKey))
+      .slice(-45);
   }, [filteredOrders, filteredPayments, orders, activeRange]);
 
   return (

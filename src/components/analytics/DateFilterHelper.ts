@@ -1,4 +1,11 @@
-export type DatePreset = 
+import {
+  getCurrentMonthRangeYMD,
+  getLocalTodayYMD,
+  isWithinInclusiveDateRange,
+  normalizeDateRangeBounds
+} from '../../utils/dateSortingAndFiltering';
+
+export type DatePreset =
   | 'Today'
   | 'Yesterday'
   | 'Last 7 Days'
@@ -6,65 +13,76 @@ export type DatePreset =
   | 'This Month'
   | 'Last Month'
   | 'This Year'
+  | 'All Time'
   | 'Custom Range';
 
 export interface DateRange {
-  start: string; // YYYY-MM-DD
-  end: string; // YYYY-MM-DD
+  start: string; // YYYY-MM-DD (or '' for unbounded)
+  end: string; // YYYY-MM-DD (or '' for unbounded)
 }
 
-// Current date in context is 2026-06-17
-export const TODAY_REF = '2026-06-17';
+export const getTodayRef = (): string => getLocalTodayYMD();
+
+// Dynamic local calendar today (replaces legacy hardcoded '2026-06-17')
+export const TODAY_REF = getLocalTodayYMD();
 
 export function getPresetDateRange(preset: DatePreset, customStart = '', customEnd = ''): DateRange {
-  const refDate = new Date(TODAY_REF);
-  
-  const formatDate = (d: Date) => {
-    return d.toISOString().split('T')[0];
-  };
+  const now = new Date();
+  const todayStr = getLocalTodayYMD(now);
+  const year = now.getFullYear();
+  const month = now.getMonth();
 
   switch (preset) {
     case 'Today':
-      return { start: TODAY_REF, end: TODAY_REF };
+      return { start: todayStr, end: todayStr };
     case 'Yesterday': {
-      const yesterday = new Date(refDate);
-      yesterday.setDate(refDate.getDate() - 1);
-      const yStr = formatDate(yesterday);
+      const yesterday = new Date(year, month, now.getDate() - 1);
+      const yStr = getLocalTodayYMD(yesterday);
       return { start: yStr, end: yStr };
     }
     case 'Last 7 Days': {
-      const start = new Date(refDate);
-      start.setDate(refDate.getDate() - 6);
-      return { start: formatDate(start), end: TODAY_REF };
+      const start = new Date(year, month, now.getDate() - 6);
+      return { start: getLocalTodayYMD(start), end: todayStr };
     }
     case 'Last 30 Days': {
-      const start = new Date(refDate);
-      start.setDate(refDate.getDate() - 29);
-      return { start: formatDate(start), end: TODAY_REF };
+      const start = new Date(year, month, now.getDate() - 29);
+      return { start: getLocalTodayYMD(start), end: todayStr };
     }
     case 'This Month': {
-      return { start: '2026-06-01', end: '2026-06-30' };
+      return getCurrentMonthRangeYMD(now);
     }
     case 'Last Month': {
-      return { start: '2026-05-01', end: '2026-05-31' };
+      const firstPrev = new Date(year, month - 1, 1);
+      const lastPrev = new Date(year, month, 0);
+      return {
+        start: getLocalTodayYMD(firstPrev),
+        end: getLocalTodayYMD(lastPrev)
+      };
     }
     case 'This Year': {
-      return { start: '2026-01-01', end: '2026-12-31' };
+      return {
+        start: `${year}-01-01`,
+        end: `${year}-12-31`
+      };
+    }
+    case 'All Time': {
+      return { start: '', end: '' };
     }
     case 'Custom Range': {
+      const bounds = normalizeDateRangeBounds(customStart, customEnd);
       return {
-        start: customStart || '2026-01-01',
-        end: customEnd || TODAY_REF
+        start: bounds.start || '',
+        end: bounds.end || ''
       };
     }
     default:
-      return { start: '2026-01-01', end: '2026-12-31' };
+      return {
+        start: `${year}-01-01`,
+        end: `${year}-12-31`
+      };
   }
 }
 
-export function isDateInRange(dateStr: string, range: DateRange): boolean {
-  if (!dateStr || dateStr === '—' || dateStr.toLowerCase().includes('unassigned')) return false;
-  // Handle ISO string format or standard date string
-  const cleanDate = dateStr.split('T')[0];
-  return cleanDate >= range.start && cleanDate <= range.end;
+export function isDateInRange(dateStr: string | undefined | null, range: DateRange): boolean {
+  return isWithinInclusiveDateRange(dateStr, range?.start, range?.end);
 }

@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { supabaseClient } from '../supabaseClient';
 import { CustomRole, CustomDeliverable } from '../types';
 import { useRole } from './RoleContext';
+import { GlobalToastPortal } from './ui/GlobalToastPortal';
 import { 
   Users, 
   Package, 
@@ -20,6 +21,7 @@ import {
 } from 'lucide-react';
 import { formatDateDDMMYY } from '../utils';
 import { withTimeout } from '../utils/asyncTimeout';
+import { fetchSharedTableRows, invalidateSharedLookupCache } from '../utils/sharedLookupCache';
 
 export const CustomPackageMaster: React.FC = () => {
   const { packages, leads, leadPackages, pushDelete, orders, staffAssignments } = useRole();
@@ -110,10 +112,7 @@ export const CustomPackageMaster: React.FC = () => {
         }
         return;
       }
-      const { data, error } = await supabaseClient
-        .from('custom_roles')
-        .select('*')
-        .order('created_at', { ascending: false });
+      const { data, error } = await fetchSharedTableRows<CustomRole>(supabaseClient, 'custom_roles');
 
       if (error) {
         console.warn('Supabase fetch error for custom_roles (fallback active):', error.message);
@@ -125,7 +124,10 @@ export const CustomPackageMaster: React.FC = () => {
           setRoles(defaultRoles.filter(r => !deletedRoleKeys.includes(r.id) && !deletedRoleKeys.includes(r.role_name)));
         }
       } else if (data) {
-        const validRoles = data.filter(r => !deletedRoleKeys.includes(r.id) && !deletedRoleKeys.includes(r.role_name));
+        const sorted = [...data].sort((a: any, b: any) =>
+          String(b?.created_at || '').localeCompare(String(a?.created_at || ''))
+        );
+        const validRoles = sorted.filter(r => !deletedRoleKeys.includes(r.id) && !deletedRoleKeys.includes(r.role_name));
         setRoles(validRoles);
         localStorage.setItem('erp_custom_roles_data', JSON.stringify(validRoles));
       }
@@ -158,10 +160,7 @@ export const CustomPackageMaster: React.FC = () => {
         }
         return;
       }
-      const { data, error } = await supabaseClient
-        .from('custom_deliverables')
-        .select('*')
-        .order('created_at', { ascending: false });
+      const { data, error } = await fetchSharedTableRows<CustomDeliverable>(supabaseClient, 'custom_deliverables');
 
       if (error) {
         console.warn('Supabase fetch error for custom_deliverables (fallback active):', error.message);
@@ -173,7 +172,10 @@ export const CustomPackageMaster: React.FC = () => {
           setDeliverables(defaultDeliverables.filter(d => !deletedDelKeys.includes(d.id) && !deletedDelKeys.includes(d.deliverable_name)));
         }
       } else if (data) {
-        const validDeliverables = data.filter(d => !deletedDelKeys.includes(d.id) && !deletedDelKeys.includes(d.deliverable_name));
+        const sorted = [...data].sort((a: any, b: any) =>
+          String(b?.created_at || '').localeCompare(String(a?.created_at || ''))
+        );
+        const validDeliverables = sorted.filter(d => !deletedDelKeys.includes(d.id) && !deletedDelKeys.includes(d.deliverable_name));
         setDeliverables(validDeliverables);
         localStorage.setItem('erp_custom_deliverables_data', JSON.stringify(validDeliverables));
       }
@@ -197,6 +199,8 @@ export const CustomPackageMaster: React.FC = () => {
 
   const handleManualRefresh = async () => {
     setIsRefreshing(true);
+    invalidateSharedLookupCache('custom_roles');
+    invalidateSharedLookupCache('custom_deliverables');
     await loadMasterData();
     setTimeout(() => {
       setIsRefreshing(false);
@@ -743,18 +747,20 @@ export const CustomPackageMaster: React.FC = () => {
 
       {/* Floating Toast Alert */}
       {toast && (
-        <div className={`fixed bottom-6 right-6 z-50 px-4 py-3 rounded-xl shadow-2xl border flex items-center gap-3 backdrop-blur-md animate-in slide-in-from-bottom-5 duration-200 ${
-          toast.type === 'success' 
-            ? 'bg-emerald-950/90 text-emerald-200 border-emerald-500/40' 
-            : 'bg-rose-950/90 text-rose-200 border-rose-500/40'
-        }`}>
-          {toast.type === 'success' ? (
-            <CheckCircle2 className="w-5 h-5 text-emerald-400 flex-shrink-0" />
-          ) : (
-            <ShieldAlert className="w-5 h-5 text-rose-400 flex-shrink-0" />
-          )}
-          <span className="text-xs font-medium">{toast.message}</span>
-        </div>
+        <GlobalToastPortal>
+          <div className={`fixed bottom-6 right-6 z-[99999] pointer-events-auto px-4 py-3 rounded-xl shadow-2xl border flex items-center gap-3 backdrop-blur-md animate-in slide-in-from-bottom-5 duration-200 ${
+            toast.type === 'success' 
+              ? 'bg-emerald-950/95 text-emerald-200 border-emerald-500/40' 
+              : 'bg-rose-950/95 text-rose-200 border-rose-500/40'
+          }`}>
+            {toast.type === 'success' ? (
+              <CheckCircle2 className="w-5 h-5 text-emerald-400 flex-shrink-0" />
+            ) : (
+              <ShieldAlert className="w-5 h-5 text-rose-400 flex-shrink-0" />
+            )}
+            <span className="text-xs font-medium">{toast.message}</span>
+          </div>
+        </GlobalToastPortal>
       )}
 
       {/* Module Header */}

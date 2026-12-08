@@ -4,6 +4,7 @@ import { Search, X, Check, ChevronDown, AlertCircle, Wrench, Layers, RefreshCw }
 import { Equipment } from '../../types';
 import { supabaseClient } from '../../supabaseClient';
 import { broadcastDropdownOpen } from '../ui/useDropdownCoordinator';
+import { LOCAL_CACHE_TTL_MS } from '../../utils/runtimeResilience';
 
 interface OtherStaffEquipment {
   staffName?: string;
@@ -41,39 +42,79 @@ interface EquipmentSelectorDropdownProps {
   placeholder?: string;
 }
 
-// Module-level cache for fetched equipment across all dropdown instances
+// Module-level cache for fetched equipment across all dropdown instances (15-minute TTL)
 let globalEquipmentCache: any[] | null = null;
+let globalEquipmentCacheTimestamp = 0;
 let globalEquipmentFetchPromise: Promise<any[]> | null = null;
 const globalEquipmentListeners = new Set<(data: any[]) => void>();
 
+if (typeof window !== 'undefined') {
+  window.addEventListener('equipment-inventory-updated', ((evt: Event) => {
+    const customEvt = evt as CustomEvent;
+    if (Array.isArray(customEvt.detail)) {
+      globalEquipmentCache = customEvt.detail;
+      globalEquipmentCacheTimestamp = Date.now();
+      globalEquipmentListeners.forEach(fn => fn(customEvt.detail));
+    } else {
+      globalEquipmentCache = null;
+      globalEquipmentCacheTimestamp = 0;
+    }
+  }) as EventListener);
+
+  const invalidateEquipmentCache = () => {
+    globalEquipmentCache = null;
+    globalEquipmentCacheTimestamp = 0;
+  };
+  window.addEventListener('erp-resync-active-data', invalidateEquipmentCache);
+  window.addEventListener('erp-session-recovered', invalidateEquipmentCache);
+  window.addEventListener('erp-local-cache-expired', ((evt: Event) => {
+    const keys = (evt as CustomEvent)?.detail?.keys;
+    if (!Array.isArray(keys) || keys.includes('erp_equipment')) {
+      invalidateEquipmentCache();
+    }
+  }) as EventListener);
+}
+
 export const getCachedOrFetchEquipment = async (forceRefresh = false): Promise<any[]> => {
-  if (!forceRefresh && globalEquipmentCache && globalEquipmentCache.length > 0) {
+  const isCacheExpired =
+    !globalEquipmentCacheTimestamp ||
+    Date.now() - globalEquipmentCacheTimestamp > LOCAL_CACHE_TTL_MS;
+
+  if (!forceRefresh && !isCacheExpired && globalEquipmentCache && globalEquipmentCache.length > 0) {
     return globalEquipmentCache;
+  }
+  if (isCacheExpired) {
+    globalEquipmentCache = null;
   }
   if (!globalEquipmentFetchPromise || forceRefresh) {
     globalEquipmentFetchPromise = (async () => {
       try {
+        const { getErpAuthHeaders } = await import('../../utils/authHeaders');
+        const authHeaders = await getErpAuthHeaders({ 'Content-Type': 'application/json' });
+        const proxyRes = await fetch('/api/db/select', {
+          method: 'POST',
+          credentials: 'include',
+          headers: authHeaders,
+          body: JSON.stringify({ table: 'equipment' })
+        });
+        if (proxyRes.ok) {
+          const json = await proxyRes.json();
+          if (json?.success && Array.isArray(json.data)) {
+            globalEquipmentCache = json.data;
+            globalEquipmentCacheTimestamp = Date.now();
+            globalEquipmentListeners.forEach(fn => fn(json.data));
+            return json.data;
+          }
+        }
         if (supabaseClient) {
           const { data, error } = await supabaseClient
             .from('equipment')
             .select('*');
           if (!error && Array.isArray(data) && data.length > 0) {
             globalEquipmentCache = data;
+            globalEquipmentCacheTimestamp = Date.now();
             globalEquipmentListeners.forEach(fn => fn(data));
             return data;
-          }
-        }
-        const proxyRes = await fetch('/api/db/select', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ table: 'equipment' })
-        });
-        if (proxyRes.ok) {
-          const json = await proxyRes.json();
-          if (json?.success && Array.isArray(json.data) && json.data.length > 0) {
-            globalEquipmentCache = json.data;
-            globalEquipmentListeners.forEach(fn => fn(json.data));
-            return json.data;
           }
         }
       } catch (err) {

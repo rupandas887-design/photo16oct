@@ -1,8 +1,25 @@
 /**
- * Bounded async timeout helpers for network requests and Supabase SDK calls.
- * Prevents intermittent infinite loading spinners when a socket, proxy call,
- * or third-party SDK call stalls silently without settling.
+ * Bounded async timeout and retry helpers for network requests and Supabase SDK calls.
+ * Prevents intermittent infinite loading spinners and transient write/upload failures
+ * under multi-day usage or heavy concurrent traffic (50+ users).
  */
+
+import {
+  WRITE_UPLOAD_MAX_RETRIES,
+  WRITE_UPLOAD_TIMEOUT_MS,
+  computeRetryDelayMs,
+  isTransientHttpStatus,
+  isTransientOrRateLimitError,
+  sleepMs,
+} from './runtimeResilience';
+
+export const INTERNAL_WRITE_GUARD_HEADER = 'X-ERP-Write-Guard';
+
+let customFetchDispatcher: typeof fetch | null = null;
+
+export function registerResilientFetchDispatcher(fn: typeof fetch | null): void {
+  customFetchDispatcher = fn;
+}
 
 export class AsyncTimeoutError extends Error {
   constructor(message: string) {
@@ -49,7 +66,11 @@ export async function fetchWithTimeout(
   }, timeoutMs);
 
   try {
-    return await fetch(input, {
+    const activeFetch =
+      customFetchDispatcher && (globalThis.fetch as any) !== customFetchDispatcher
+        ? customFetchDispatcher
+        : fetch;
+    return await activeFetch(input, {
       ...init,
       signal: controller.signal,
     });
@@ -115,4 +136,128 @@ export async function withTimeout<T>(
       window.dispatchEvent(new CustomEvent('erp-network-recovered'));
     }
   }
+}
+
+export interface WriteRetryOptions {
+  timeoutMs?: number;
+  maxRetries?: number;
+  label?: string;
+}
+
+/**
+ * Executes a database write or storage upload fetch with a 15-second per-attempt
+ * timeout and up to 2 automatic retries on transient network or rate-limit errors.
+ */
+export async function fetchWriteWithRetry(
+  input: RequestInfo | URL,
+  initOrFactory: RequestInit | (() => Promise<RequestInit> | RequestInit) = {},
+  options: WriteRetryOptions = {}
+): Promise<Response> {
+  const timeoutMs = options.timeoutMs ?? WRITE_UPLOAD_TIMEOUT_MS;
+  const maxRetries = options.maxRetries ?? WRITE_UPLOAD_MAX_RETRIES;
+
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const baseInit =
+        typeof initOrFactory === 'function' ? await initOrFactory() : initOrFactory;
+
+      if (baseInit.signal?.aborted) {
+        throw (baseInit.signal as any).reason || new Error('Request aborted');
+      }
+
+      const headers = new Headers(baseInit.headers || undefined);
+      headers.set(INTERNAL_WRITE_GUARD_HEADER, '1');
+
+      const res = await fetchWithTimeout(
+        input,
+        {
+          ...baseInit,
+          headers,
+        },
+        timeoutMs
+      );
+
+      if (isTransientHttpStatus(res.status) && attempt < maxRetries) {
+        const retryAfter = res.headers?.get?.('Retry-After') ?? null;
+        // Drain response body quietly so underlying connection pool slot can be reused
+        try {
+          await res.arrayBuffer();
+        } catch {
+          // ignore drain error
+        }
+        await sleepMs(computeRetryDelayMs(attempt, retryAfter));
+        continue;
+      }
+
+      return res;
+    } catch (err: any) {
+      lastError = err;
+      const externallyAborted =
+        typeof initOrFactory !== 'function' && Boolean(initOrFactory?.signal?.aborted);
+      if (
+        !externallyAborted &&
+        attempt < maxRetries &&
+        isTransientOrRateLimitError(err)
+      ) {
+        await sleepMs(computeRetryDelayMs(attempt));
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  throw lastError instanceof Error
+    ? lastError
+    : new Error('Network write failed after automatic retries');
+}
+
+/**
+ * Wraps an async write or storage upload operation in a 15-second per-attempt timeout
+ * with up to 2 automatic retries on transient network, timeout, or rate-limit errors.
+ * Also handles SDK responses shaped like `{ data, error, status }`.
+ */
+export async function withWriteTimeoutAndRetry<T>(
+  operationFactory: (attempt: number) => PromiseLike<T>,
+  options: WriteRetryOptions = {}
+): Promise<T> {
+  const timeoutMs = options.timeoutMs ?? WRITE_UPLOAD_TIMEOUT_MS;
+  const maxRetries = options.maxRetries ?? WRITE_UPLOAD_MAX_RETRIES;
+  const label = options.label || 'Write operation';
+
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const result = await withTimeout(operationFactory(attempt), timeoutMs, label);
+
+      if (result && typeof result === 'object' && 'error' in (result as any)) {
+        const sdkError = (result as any).error;
+        const sdkStatus =
+          typeof (result as any).status === 'number' ? (result as any).status : undefined;
+        if (
+          sdkError &&
+          attempt < maxRetries &&
+          isTransientOrRateLimitError(sdkError, sdkStatus)
+        ) {
+          await sleepMs(computeRetryDelayMs(attempt));
+          continue;
+        }
+      }
+
+      return result;
+    } catch (err: any) {
+      lastError = err;
+      if (attempt < maxRetries && isTransientOrRateLimitError(err)) {
+        await sleepMs(computeRetryDelayMs(attempt));
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  throw lastError instanceof Error
+    ? lastError
+    : new Error(`${label} failed after automatic retries`);
 }

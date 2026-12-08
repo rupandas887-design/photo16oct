@@ -16,6 +16,7 @@ import { jsPDF } from 'jspdf';
 import { StaffAssignment } from '../../types';
 import { CameraLensStatsCard } from '../CameraLensStatsCard';
 import { formatDateDDMMYY } from '../../utils';
+import { scheduleObjectUrlRevoke } from '../../utils/runtimeResilience';
 
 export const OperationsAnalytics: React.FC = () => {
   const { leads, orders, operations, rawFootage, payments, production, staff, globalDateRange, staffAssignments } = useRole();
@@ -457,13 +458,15 @@ export const OperationsAnalytics: React.FC = () => {
             ];
             const csvString = '\uFEFF' + csvRows.map(row => row.map(val => `"${String(val).replace(/"/g, '""')}"`).join(',')).join('\n');
             const blob = new Blob([csvString], { type: 'text/csv;charset=utf-8;' });
+            const csvUrl = URL.createObjectURL(blob);
             const link = document.createElement('a');
-            link.href = URL.createObjectURL(blob);
+            link.href = csvUrl;
             link.download = `Operations_Staff_Performance_Report.csv`;
             link.style.visibility = 'hidden';
             document.body.appendChild(link);
             link.click();
             document.body.removeChild(link);
+            scheduleObjectUrlRevoke(csvUrl);
           };
 
           const downloadExcel = () => {
@@ -490,12 +493,14 @@ export const OperationsAnalytics: React.FC = () => {
             ];
             const xlsString = xlsHeader + xlsRows.map(row => row.map(v => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\r\n');
             const blob = new Blob([xlsString], { type: 'application/vnd.ms-excel;charset=utf-8;' });
+            const xlsUrl = URL.createObjectURL(blob);
             const link = document.createElement('a');
-            link.href = URL.createObjectURL(blob);
+            link.href = xlsUrl;
             link.download = `Operations_Staff_Roster_Performance_${new Date().toISOString().split('T')[0]}.xls`;
             document.body.appendChild(link);
             link.click();
             document.body.removeChild(link);
+            scheduleObjectUrlRevoke(xlsUrl);
           };
 
           const downloadPDF = () => {

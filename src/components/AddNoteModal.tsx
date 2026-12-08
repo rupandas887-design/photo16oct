@@ -1,11 +1,12 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { createPortal } from 'react-dom';
-import { X, Save, Clock, User, FileText } from 'lucide-react';
-import { motion, AnimatePresence } from 'motion/react';
+import { X, Save, User, FileText } from 'lucide-react';
+import { motion } from 'motion/react';
 import { useRole } from './RoleContext';
 import { supabaseClient } from '../supabaseClient';
 import { formatDateDDMMYY, formatTime12Hour } from '../utils';
-import { withTimeout } from '../utils/asyncTimeout';
+import { fetchWithTimeout, fetchWriteWithRetry, withTimeout } from '../utils/asyncTimeout';
+import { getErpAuthHeaders } from '../utils/authHeaders';
 
 interface NoteHistory {
   id: string;
@@ -13,6 +14,7 @@ interface NoteHistory {
   order_id?: string;
   remarks: string;
   changed_by: string;
+  changed_by_role?: string;
   created_at: string;
 }
 
@@ -33,7 +35,7 @@ export const AddNoteModal: React.FC<AddNoteModalProps> = ({
   customerName,
   initialMode = 'add'
 }) => {
-  const { currentRole, currentUser, staff, productionStaff } = useRole();
+  const { currentRole, currentUser, staff, productionStaff, orders, statusHistory, syncStatusHistoryEntries } = useRole();
   const [note, setNote] = useState('');
   const [isSaving, setIsSaving] = useState(false);
   const [history, setHistory] = useState<NoteHistory[]>([]);
@@ -44,21 +46,68 @@ export const AddNoteModal: React.FC<AddNoteModalProps> = ({
   const historyRef = React.useRef<HTMLDivElement>(null);
   const savingLockRef = React.useRef(false);
 
+  // Cross-resolve leadId and orderId from loaded orders so missing/null IDs never drop notes or violate DB constraints
+  const { resolvedLeadId, resolvedOrderId } = useMemo(() => {
+    const cleanLead = typeof leadId === 'string' ? leadId.trim() : '';
+    const cleanOrder = typeof orderId === 'string' ? orderId.trim() : '';
+    if (cleanLead && cleanOrder) {
+      return { resolvedLeadId: cleanLead, resolvedOrderId: cleanOrder };
+    }
+    if (cleanOrder && !cleanLead) {
+      const matchedOrd = (orders || []).find(o => o.order_id === cleanOrder);
+      return {
+        resolvedLeadId: matchedOrd?.lead_id ? String(matchedOrd.lead_id).trim() : '',
+        resolvedOrderId: cleanOrder
+      };
+    }
+    if (cleanLead && !cleanOrder) {
+      const matchedOrd = (orders || []).find(o => o.lead_id === cleanLead);
+      return {
+        resolvedLeadId: cleanLead,
+        resolvedOrderId: matchedOrd?.order_id ? String(matchedOrd.order_id).trim() : ''
+      };
+    }
+    return { resolvedLeadId: '', resolvedOrderId: '' };
+  }, [leadId, orderId, orders]);
+
   // Compute author name
   let resolvedName = currentUser?.name;
   if (!resolvedName && currentUser?.email) {
     const s = [...(staff || []), ...(productionStaff || [])].find(x => x.email?.toLowerCase() === currentUser.email?.toLowerCase());
-    if (s?.staff_name) {
-      resolvedName = s.staff_name;
+    if (s?.staff_name || s?.name) {
+      resolvedName = s.staff_name || s.name;
     }
   }
   const authorName = resolvedName || currentUser?.email?.split('@')[0] || currentRole || 'System';
+
+  const getCachedNotesFromContext = (): NoteHistory[] => {
+    if (!resolvedLeadId && !resolvedOrderId) return [];
+    const matching = (statusHistory || []).filter((h: any) => {
+      if (!h || h.new_status !== 'NOTE') return false;
+      const hLead = h.lead_id ? String(h.lead_id).trim() : '';
+      const hOrd = h.order_id ? String(h.order_id).trim() : '';
+      return (resolvedLeadId && hLead === resolvedLeadId) || (resolvedOrderId && hOrd === resolvedOrderId);
+    });
+    const dedup = new Map<string, NoteHistory>();
+    for (const item of matching) {
+      if (item?.id !== undefined && item?.id !== null) {
+        dedup.set(String(item.id), item);
+      }
+    }
+    return Array.from(dedup.values()).sort((a, b) => {
+      const ta = a.created_at ? new Date(a.created_at).getTime() : 0;
+      const tb = b.created_at ? new Date(b.created_at).getTime() : 0;
+      return tb - ta;
+    });
+  };
 
   useEffect(() => {
     if (isOpen) {
       setNote('');
       setNoteError(null);
-      fetchHistory();
+      const cached = getCachedNotesFromContext();
+      setHistory(cached);
+      fetchHistory(cached.length === 0);
       setActiveTab(initialMode || 'add');
       
       if (initialMode === 'add') {
@@ -71,7 +120,7 @@ export const AddNoteModal: React.FC<AddNoteModalProps> = ({
         }, 120);
       }
     }
-  }, [isOpen, leadId, orderId, initialMode]);
+  }, [isOpen, resolvedLeadId, resolvedOrderId, initialMode]);
 
   // Handle ESC key to close modal
   useEffect(() => {
@@ -85,31 +134,88 @@ export const AddNoteModal: React.FC<AddNoteModalProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown, true);
   }, [isOpen, onClose]);
 
-  const fetchHistory = async () => {
-    setIsLoading(true);
+  const fetchHistory = async (showSpinner = true) => {
+    if (!resolvedLeadId && !resolvedOrderId) {
+      setHistory([]);
+      setIsLoading(false);
+      return;
+    }
+    if (showSpinner) setIsLoading(true);
     try {
-      let query = supabaseClient
-        .from('lead_status_history')
-        .select('*')
-        .eq('new_status', 'NOTE');
+      let loadedNotes: NoteHistory[] | null = null;
 
-      // Filter notes strictly to this specific order or lead
-      if (leadId && orderId) {
-        query = query.or(`lead_id.eq.${leadId},order_id.eq.${orderId}`);
-      } else if (leadId) {
-        query = query.eq('lead_id', leadId);
-      } else if (orderId) {
-        query = query.eq('order_id', orderId);
+      // 1. Primary path: authenticated server proxy (works for both Supabase JWT and ERP manager token sessions)
+      try {
+        const headers = await getErpAuthHeaders({ 'Content-Type': 'application/json' });
+        const res = await fetchWithTimeout('/api/notes/list', {
+          method: 'POST',
+          credentials: 'include',
+          headers,
+          body: JSON.stringify({
+            leadId: resolvedLeadId,
+            orderId: resolvedOrderId
+          })
+        }, 15000);
+        if (res.ok) {
+          const json = await res.json();
+          if (json?.success && Array.isArray(json.data)) {
+            loadedNotes = json.data;
+          }
+        }
+      } catch (proxyErr) {
+        console.warn('[AddNoteModal] Server notes/list fallback to direct query:', proxyErr);
       }
 
-      const { data, error } = await withTimeout(
-        query.order('created_at', { ascending: false }),
-        15000,
-        'Load note history'
-      );
-      
-      if (!error && data) {
-        setHistory(data);
+      // 2. Fallback path: direct Supabase parameterized queries
+      if (!loadedNotes && supabaseClient) {
+        const queries: PromiseLike<{ data: any[] | null; error: any }>[] = [];
+        if (resolvedLeadId) {
+          queries.push(
+            supabaseClient
+              .from('lead_status_history')
+              .select('*')
+              .eq('new_status', 'NOTE')
+              .eq('lead_id', resolvedLeadId)
+              .order('created_at', { ascending: false })
+          );
+        }
+        if (resolvedOrderId) {
+          queries.push(
+            supabaseClient
+              .from('lead_status_history')
+              .select('*')
+              .eq('new_status', 'NOTE')
+              .eq('order_id', resolvedOrderId)
+              .order('created_at', { ascending: false })
+          );
+        }
+        const results = await withTimeout(Promise.all(queries), 15000, 'Load note history');
+        const map = new Map<string, NoteHistory>();
+        let hadSuccess = false;
+        for (const r of results) {
+          if (!r.error && Array.isArray(r.data)) {
+            hadSuccess = true;
+            for (const row of r.data) {
+              if (row?.id !== undefined && row?.id !== null) {
+                map.set(String(row.id), row);
+              }
+            }
+          }
+        }
+        if (hadSuccess) {
+          loadedNotes = Array.from(map.values()).sort((a, b) => {
+            const ta = a.created_at ? new Date(a.created_at).getTime() : 0;
+            const tb = b.created_at ? new Date(b.created_at).getTime() : 0;
+            return tb - ta;
+          });
+        }
+      }
+
+      if (loadedNotes) {
+        setHistory(loadedNotes);
+        if (loadedNotes.length > 0 && syncStatusHistoryEntries) {
+          syncStatusHistoryEntries(loadedNotes);
+        }
       }
     } catch (e) {
       console.error(e);
@@ -119,35 +225,80 @@ export const AddNoteModal: React.FC<AddNoteModalProps> = ({
   };
 
   const handleSave = async () => {
-    if (!note.trim() || savingLockRef.current) return;
+    const trimmedNote = note.trim();
+    if (!trimmedNote || savingLockRef.current) return;
+    if (!resolvedLeadId && !resolvedOrderId) {
+      setNoteError('Unable to determine order or lead for this note.');
+      return;
+    }
+
     savingLockRef.current = true;
     setIsSaving(true);
     setNoteError(null);
     
     try {
-      const { data, error } = await withTimeout(
-        supabaseClient.from('lead_status_history').insert({
-          lead_id: leadId,
-          order_id: orderId || null,
-          old_status: 'NOTE',
-          new_status: 'NOTE',
-          changed_by: authorName,
-          changed_by_role: currentRole || 'Business Owner',
-          remarks: note.trim()
-        }).select().single(),
-        15000,
-        'Save note'
-      );
+      let savedNote: NoteHistory | null = null;
+      let serverErrMsg: string | null = null;
 
-      if (error) {
-        throw new Error(error.message || 'Failed to save note');
+      // 1. Primary path: authenticated server proxy (15s timeout + 2 retries on transient/rate-limit errors)
+      try {
+        const res = await fetchWriteWithRetry('/api/notes/add', async () => ({
+          method: 'POST',
+          credentials: 'include',
+          headers: await getErpAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            leadId: resolvedLeadId,
+            orderId: resolvedOrderId || null,
+            changedBy: authorName,
+            changedByRole: currentRole || 'Business Owner',
+            remarks: trimmedNote
+          })
+        }));
+        const json = await res.json().catch(() => null);
+        if (res.ok && json?.success && json.data) {
+          savedNote = json.data;
+        } else if (json?.error) {
+          serverErrMsg = json.error;
+        }
+      } catch (proxyErr: any) {
+        console.warn('[AddNoteModal] Server notes/add fallback to direct insert:', proxyErr);
       }
 
-      if (data) {
-        setNote('');
-        setHistory(prev => [data, ...prev]);
-        setActiveTab('view');
+      // 2. Fallback path: direct Supabase insert if server proxy was unreachable
+      if (!savedNote && !serverErrMsg && supabaseClient) {
+        const { data, error } = await withTimeout(
+          supabaseClient.from('lead_status_history').insert({
+            lead_id: resolvedLeadId || '',
+            order_id: resolvedOrderId || null,
+            old_status: 'NOTE',
+            new_status: 'NOTE',
+            changed_by: authorName,
+            changed_by_role: currentRole || 'Business Owner',
+            remarks: trimmedNote
+          }).select('*').single(),
+          55000,
+          'Save note'
+        );
+
+        if (error) {
+          throw new Error(error.message || 'Failed to save note');
+        }
+        savedNote = data;
       }
+
+      if (!savedNote) {
+        throw new Error(serverErrMsg || 'Failed to save note. Please try again.');
+      }
+
+      setNote('');
+      setHistory(prev => {
+        const withoutDup = prev.filter(item => String(item.id) !== String(savedNote!.id));
+        return [savedNote!, ...withoutDup];
+      });
+      if (syncStatusHistoryEntries) {
+        syncStatusHistoryEntries([savedNote]);
+      }
+      setActiveTab('view');
     } catch (e: any) {
       console.error(e);
       setNoteError(e?.message || 'Failed to save note. Please try again.');

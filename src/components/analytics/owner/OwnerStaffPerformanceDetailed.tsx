@@ -2,11 +2,11 @@ import React, { useState, useMemo } from 'react';
 import { useRole } from '../../RoleContext';
 import { jsPDF } from 'jspdf';
 import { 
-  Users, Award, Briefcase, Activity, Filter, CheckCircle2, AlertCircle, 
+  Users, Award, Briefcase, Filter, CheckCircle2, AlertCircle, 
   Search, ChevronLeft, ChevronRight, ArrowUpDown, Calendar, X, TrendingUp, 
-  DollarSign, FileText, PhoneCall, UserCheck, BarChart3, PieChart as PieChartIcon, 
+  FileText, PhoneCall, UserCheck, BarChart3, PieChart as PieChartIcon, 
   Layers, Clock, Sparkles, Trophy, Target, CheckSquare, ArrowRight, ChevronDown, Eye, Check,
-  Download
+  Download, RotateCcw
 } from 'lucide-react';
 import { 
   ResponsiveContainer, BarChart, Bar, XAxis, YAxis, Tooltip, Legend, 
@@ -304,6 +304,43 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
     };
   }, [unifiedPipeline]);
 
+  const formatLocalYMD = (d: Date) => {
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  };
+
+  // Parse pure calendar dates (YYYY-MM-DD, DD/MM/YYYY, DD-MM-YYYY) at local day boundaries
+  // and full ISO datetimes with time component at exact instant so filters are timezone-safe.
+  const parseFilterDateTimestamp = (dateStr?: string | null, boundary: 'start' | 'end' = 'start'): number => {
+    if (!dateStr || typeof dateStr !== 'string') return 0;
+    const s = dateStr.trim();
+    if (!s || s === 'N/A' || s === 'Pending' || s === 'Not Set' || s === '—') return 0;
+
+    const ymdMatch = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
+    if (ymdMatch) {
+      const y = parseInt(ymdMatch[1], 10);
+      const m = parseInt(ymdMatch[2], 10) - 1;
+      const d = parseInt(ymdMatch[3], 10);
+      const dt = boundary === 'end' ? new Date(y, m, d, 23, 59, 59, 999) : new Date(y, m, d, 0, 0, 0, 0);
+      return isNaN(dt.getTime()) ? 0 : dt.getTime();
+    }
+
+    const dmyMatch = s.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/);
+    if (dmyMatch) {
+      const d = parseInt(dmyMatch[1], 10);
+      const m = parseInt(dmyMatch[2], 10) - 1;
+      const y = parseInt(dmyMatch[3], 10);
+      const dt = boundary === 'end' ? new Date(y, m, d, 23, 59, 59, 999) : new Date(y, m, d, 0, 0, 0, 0);
+      return isNaN(dt.getTime()) ? 0 : dt.getTime();
+    }
+
+    const parsed = new Date(s);
+    if (isNaN(parsed.getTime())) return 0;
+    return parsed.getTime();
+  };
+
   // Quick Date Range Handler
   const handleQuickDateChange = (type: 'all' | 'today' | 'week' | 'month' | 'last_month' | 'custom') => {
     setQuickDateFilter(type);
@@ -316,47 +353,42 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
     }
 
     const now = new Date();
-    const formatYMD = (d: Date) => d.toISOString().split('T')[0];
 
     if (type === 'today') {
-      const todayStr = formatYMD(now);
+      const todayStr = formatLocalYMD(now);
       setStartDate(todayStr);
       setEndDate(todayStr);
     } else if (type === 'week') {
-      const firstDay = new Date(now.setDate(now.getDate() - now.getDay()));
-      const lastDay = new Date();
-      setStartDate(formatYMD(firstDay));
-      setEndDate(formatYMD(lastDay));
+      const firstDay = new Date(now.getFullYear(), now.getMonth(), now.getDate() - now.getDay());
+      const lastDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      setStartDate(formatLocalYMD(firstDay));
+      setEndDate(formatLocalYMD(lastDay));
     } else if (type === 'month') {
       const firstDay = new Date(now.getFullYear(), now.getMonth(), 1);
       const lastDay = new Date(now.getFullYear(), now.getMonth() + 1, 0);
-      setStartDate(formatYMD(firstDay));
-      setEndDate(formatYMD(lastDay));
+      setStartDate(formatLocalYMD(firstDay));
+      setEndDate(formatLocalYMD(lastDay));
     } else if (type === 'last_month') {
       const firstDay = new Date(now.getFullYear(), now.getMonth() - 1, 1);
       const lastDay = new Date(now.getFullYear(), now.getMonth(), 0);
-      setStartDate(formatYMD(firstDay));
-      setEndDate(formatYMD(lastDay));
+      setStartDate(formatLocalYMD(firstDay));
+      setEndDate(formatLocalYMD(lastDay));
     }
   };
 
   // Helper function to check if date is within range
   const isWithinDateRange = (dateStr?: string | null) => {
     if (!startDate && !endDate) return true;
-    if (!dateStr || dateStr === 'N/A') return true;
-
-    const d = new Date(dateStr);
-    if (isNaN(d.getTime())) return true;
+    const recordTs = parseFilterDateTimestamp(dateStr, 'start');
+    if (recordTs <= 0) return false;
 
     if (startDate) {
-      const sd = new Date(startDate);
-      sd.setHours(0, 0, 0, 0);
-      if (d < sd) return false;
+      const sdTs = parseFilterDateTimestamp(startDate, 'start');
+      if (sdTs > 0 && recordTs < sdTs) return false;
     }
     if (endDate) {
-      const ed = new Date(endDate);
-      ed.setHours(23, 59, 59, 999);
-      if (d > ed) return false;
+      const edTs = parseFilterDateTimestamp(endDate, 'end');
+      if (edTs > 0 && recordTs > edTs) return false;
     }
     return true;
   };
@@ -366,23 +398,32 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
   // ----------------------------------------------------
   const salesData = useMemo(() => {
     const rawSalesUsers = (users || []).filter(u => u.role === 'Sales Team' || u.role === 'Sales' || u.department === 'Sales');
-    const uniqueSalesNames = new Set<string>();
-    rawSalesUsers.forEach(u => { if (u.name) uniqueSalesNames.add(u.name.trim()); });
+    const uniqueSalesMap = new Map<string, string>();
+    const registerSalesName = (rawName?: string | null) => {
+      if (!rawName) return;
+      const clean = String(rawName).trim();
+      if (!clean) return;
+      const key = clean.toLowerCase();
+      if (!uniqueSalesMap.has(key)) {
+        uniqueSalesMap.set(key, clean);
+      }
+    };
+    rawSalesUsers.forEach(u => registerSalesName(u.name));
     (leads || []).forEach(l => {
       const sp = l.sales_person || l.sales_staff_name;
       if (sp && !['Sales Team', 'Sales', 'Admin', 'System'].includes(String(sp).trim())) {
-        uniqueSalesNames.add(String(sp).split('|')[0].trim());
+        registerSalesName(String(sp).split('|')[0].trim());
       }
     });
     (orders || []).forEach(o => {
       const sp = o.sales_person || o.sales_staff_name;
       if (sp && !['Sales Team', 'Sales', 'Admin', 'System'].includes(String(sp).trim())) {
-        uniqueSalesNames.add(String(sp).split('|')[0].trim());
+        registerSalesName(String(sp).split('|')[0].trim());
       }
     });
 
-    const salesUsers = Array.from(uniqueSalesNames).map((name, idx) => {
-      const existingUser = rawSalesUsers.find(u => u.name && u.name.toLowerCase() === name.toLowerCase());
+    const salesUsers = Array.from(uniqueSalesMap.values()).map((name, idx) => {
+      const existingUser = rawSalesUsers.find(u => u.name && u.name.trim().toLowerCase() === name.toLowerCase());
       return existingUser || {
         id: `sales-staff-${idx}-${name.toLowerCase().replace(/\s+/g, '-')}`,
         name: name,
@@ -457,8 +498,14 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
         if (userIdStr && staffIdRaw && String(staffIdRaw).trim() === userIdStr) return true;
         const sp = normalizeStaffName(spRaw);
         const cb = normalizeStaffName(cbRaw);
-        if (nameLower && (sp === nameLower || cb === nameLower || sp.includes(nameLower) || nameLower.includes(sp))) return true;
-        if (fullNameLower && (sp === fullNameLower || cb === fullNameLower || sp.includes(fullNameLower) || fullNameLower.includes(sp))) return true;
+        if (nameLower && (
+          (sp && (sp === nameLower || sp.includes(nameLower) || nameLower.includes(sp))) ||
+          (cb && (cb === nameLower || cb.includes(nameLower) || nameLower.includes(cb)))
+        )) return true;
+        if (fullNameLower && (
+          (sp && (sp === fullNameLower || sp.includes(fullNameLower) || fullNameLower.includes(sp))) ||
+          (cb && (cb === fullNameLower || cb.includes(fullNameLower) || fullNameLower.includes(cb)))
+        )) return true;
         return false;
       };
 
@@ -588,10 +635,12 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
       const totalLeads = Math.max(staffLeads.length, confirmedOrdersCount);
       const conversionRate = totalLeads > 0 ? Math.round((confirmedOrdersCount / totalLeads) * 100) : 0;
 
+      const rawSalesType = ((user as any).staff_type || (user as any).Staff_Type || 'In House').replace(/-/g, ' ').trim() || 'In House';
+
       return {
-        staff_id: user.id,
+        staff_id: user.id || (user as any).staff_id || `sales-${user.name}`,
         salesStaff: user.full_name || user.name,
-        staffType: 'In House',
+        staffType: rawSalesType,
         department: 'Sales',
         leads: totalLeads,
         newLeads: newLeadsCount,
@@ -748,9 +797,9 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
               : [];
             const assignedStaffRaw = (ev.assigned_staff || '').toLowerCase();
 
-            const isAssigned = assignedNames.includes(memberNameLower) ||
+            const isAssigned = (memberNameLower && assignedNames.includes(memberNameLower)) ||
               (memberFullNameLower && assignedNames.includes(memberFullNameLower)) ||
-              assignedStaffRaw.includes(memberNameLower);
+              (memberNameLower && assignedStaffRaw.includes(memberNameLower));
 
             if (!isAssigned) return;
 
@@ -803,16 +852,16 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
 
         const matchedRoles: string[] = [];
 
-        if (op.photographer_assigned && (op.photographer_assigned.toLowerCase().includes(memberNameLower) || (memberFullNameLower && op.photographer_assigned.toLowerCase().includes(memberFullNameLower)))) {
+        if (op.photographer_assigned && ((memberNameLower && op.photographer_assigned.toLowerCase().includes(memberNameLower)) || (memberFullNameLower && op.photographer_assigned.toLowerCase().includes(memberFullNameLower)))) {
           matchedRoles.push('Photographer');
         }
-        if (op.videographer_assigned && (op.videographer_assigned.toLowerCase().includes(memberNameLower) || (memberFullNameLower && op.videographer_assigned.toLowerCase().includes(memberFullNameLower)))) {
+        if (op.videographer_assigned && ((memberNameLower && op.videographer_assigned.toLowerCase().includes(memberNameLower)) || (memberFullNameLower && op.videographer_assigned.toLowerCase().includes(memberFullNameLower)))) {
           matchedRoles.push('Videographer');
         }
-        if (op.drone_operator_assigned && (op.drone_operator_assigned.toLowerCase().includes(memberNameLower) || (memberFullNameLower && op.drone_operator_assigned.toLowerCase().includes(memberFullNameLower)))) {
+        if (op.drone_operator_assigned && ((memberNameLower && op.drone_operator_assigned.toLowerCase().includes(memberNameLower)) || (memberFullNameLower && op.drone_operator_assigned.toLowerCase().includes(memberFullNameLower)))) {
           matchedRoles.push('Drone Operator');
         }
-        if (op.assistant_assigned && (op.assistant_assigned.toLowerCase().includes(memberNameLower) || (memberFullNameLower && op.assistant_assigned.toLowerCase().includes(memberFullNameLower)))) {
+        if (op.assistant_assigned && ((memberNameLower && op.assistant_assigned.toLowerCase().includes(memberNameLower)) || (memberFullNameLower && op.assistant_assigned.toLowerCase().includes(memberFullNameLower)))) {
           matchedRoles.push('Assistant');
         }
 
@@ -862,7 +911,7 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
       const pendingCount = Math.max(0, totalAssigned - eventsCompletedCount);
       const completionRate = totalAssigned > 0 ? Math.round((eventsCompletedCount / totalAssigned) * 100) : 0;
 
-      const sType = (member.staff_type || (member as any).Staff_Type || 'In House').replace('-', ' ');
+      const sType = (member.staff_type || (member as any).Staff_Type || 'In House').replace(/-/g, ' ').trim() || 'In House';
 
       return {
         staff_id: member.staff_id,
@@ -912,12 +961,13 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
   const prodData = useMemo(() => {
     const editorsList = productionStaff || [];
 
-    const filteredEditorAssignments = (editorAssignments || []).filter(a => isWithinDateRange(a.assigned_date || a.target_finish_date));
+    const filteredEditorAssignments = (editorAssignments || []).filter(a => isWithinDateRange(a.assigned_date || a.target_finish_date || (a as any).created_at));
 
     const staffRows = editorsList.map(member => {
+      const memberNameClean = (member.name || '').trim().toLowerCase();
       const memberAssignments = filteredEditorAssignments.filter(a => 
-        a.staff_id === member.staff_id || 
-        (a.staff_name || '').toLowerCase() === member.name.toLowerCase()
+        (member.staff_id && a.staff_id === member.staff_id) || 
+        (memberNameClean && (a.staff_name || '').trim().toLowerCase() === memberNameClean)
       );
 
       let editingStartedCount = 0;
@@ -962,7 +1012,7 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
 
       const totalAssigned = memberAssignments.length;
       const completionRate = totalAssigned > 0 ? Math.round((completedDeliverablesCount / totalAssigned) * 100) : 0;
-      const sType = (member.staff_type || (member as any).Staff_Type || 'In House').replace('-', ' ');
+      const sType = (member.staff_type || (member as any).Staff_Type || 'In House').replace(/-/g, ' ').trim() || 'In House';
 
       return {
         staff_id: member.staff_id,
@@ -1018,31 +1068,52 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
   // ----------------------------------------------------
   // FILTERING AND SORTING FOR ACTIVE TAB TABLE
   // ----------------------------------------------------
+  const hasAnyFilter =
+    quickDateFilter !== 'all' ||
+    Boolean(startDate) ||
+    Boolean(endDate) ||
+    selectedStaffFilter !== 'All' ||
+    staffTypeFilter !== 'All' ||
+    searchQuery.trim() !== '';
+
+  const handleResetFilters = () => {
+    setQuickDateFilter('all');
+    setStartDate('');
+    setEndDate('');
+    setSelectedStaffFilter('All');
+    setStaffTypeFilter('All');
+    setSearchQuery('');
+    setCurrentPage(1);
+  };
+
   const currentActiveTabRows = useMemo(() => {
     let rows: any[] = [];
     if (activeTab === 'sales') rows = salesData.rows;
     else if (activeTab === 'operations') rows = opsData.rows;
     else if (activeTab === 'production') rows = prodData.rows;
 
+    const cleanSearch = searchQuery.trim().toLowerCase();
+    const cleanSelectedStaff = selectedStaffFilter.trim().toLowerCase();
+
     let filtered = rows.filter(row => {
       // Staff Filter
       if (selectedStaffFilter !== 'All') {
-        const name = row.salesStaff || row.operationsStaff || row.productionStaff || '';
-        if (name !== selectedStaffFilter) return false;
+        const name = String(row.salesStaff || row.operationsStaff || row.productionStaff || '').trim().toLowerCase();
+        if (name !== cleanSelectedStaff) return false;
       }
 
       // Staff Type Filter
       if (staffTypeFilter !== 'All') {
-        const st = (row.staffType || '').toLowerCase();
+        const st = String(row.staffType || '').toLowerCase();
         const filterVal = staffTypeFilter.toLowerCase();
         if (filterVal === 'in house' && !st.includes('house')) return false;
         if (filterVal === 'freelancer' && !st.includes('free')) return false;
       }
 
       // Search Query
-      if (searchQuery) {
-        const name = (row.salesStaff || row.operationsStaff || row.productionStaff || '').toLowerCase();
-        if (!name.includes(searchQuery.toLowerCase())) return false;
+      if (cleanSearch) {
+        const name = String(row.salesStaff || row.operationsStaff || row.productionStaff || '').toLowerCase();
+        if (!name.includes(cleanSearch)) return false;
       }
 
       return true;
@@ -1070,7 +1141,76 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
   }, [activeTab, salesData, opsData, prodData, selectedStaffFilter, staffTypeFilter, searchQuery, sortConfig]);
 
   const totalPages = Math.ceil(currentActiveTabRows.length / itemsPerPage);
-  const paginatedRows = currentActiveTabRows.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
+  const safeCurrentPage = totalPages > 0 ? Math.min(currentPage, totalPages) : 1;
+  const paginatedRows = currentActiveTabRows.slice((safeCurrentPage - 1) * itemsPerPage, safeCurrentPage * itemsPerPage);
+
+  const filteredSalesRankings = useMemo(() => {
+    if (activeTab !== 'sales') return salesData.rankings;
+    return [...currentActiveTabRows].sort((a, b) => {
+      if (b.revenue !== a.revenue) return b.revenue - a.revenue;
+      if (b.ordersConfirmed !== a.ordersConfirmed) return b.ordersConfirmed - a.ordersConfirmed;
+      return b.conversionRate - a.conversionRate;
+    });
+  }, [activeTab, currentActiveTabRows, salesData.rankings]);
+
+  const filteredOpsRankings = useMemo(() => {
+    if (activeTab !== 'operations') return opsData.rankings;
+    return [...currentActiveTabRows].sort((a, b) => {
+      if (b.completionRate !== a.completionRate) return b.completionRate - a.completionRate;
+      return b.eventsCompleted - a.eventsCompleted;
+    });
+  }, [activeTab, currentActiveTabRows, opsData.rankings]);
+
+  const filteredProdRankings = useMemo(() => {
+    if (activeTab !== 'production') return prodData.rankings;
+    return [...currentActiveTabRows].sort((a, b) => {
+      if (b.completionRate !== a.completionRate) return b.completionRate - a.completionRate;
+      return b.completed - a.completed;
+    });
+  }, [activeTab, currentActiveTabRows, prodData.rankings]);
+
+  const filteredOpsSummary = useMemo(() => {
+    const rows = activeTab === 'operations' ? currentActiveTabRows : opsData.rows;
+    const totalOpsStaff = rows.length;
+    const totalEventsAssigned = rows.reduce((acc, r) => acc + (r.eventsAssigned || 0), 0);
+    const totalEventsStarted = rows.reduce((acc, r) => acc + (r.eventsStarted || 0), 0);
+    const totalEventsCompleted = rows.reduce((acc, r) => acc + (r.eventsCompleted || 0), 0);
+    const totalPending = rows.reduce((acc, r) => acc + (r.pending || 0), 0);
+    const overallCompletionRate = totalEventsAssigned > 0 ? Math.round((totalEventsCompleted / totalEventsAssigned) * 100) : 0;
+    return {
+      totalOpsStaff,
+      totalEventsAssigned,
+      totalEventsStarted,
+      totalEventsCompleted,
+      totalPending,
+      overallCompletionRate,
+      avgCompletionTime: opsData.summary.avgCompletionTime,
+    };
+  }, [activeTab, currentActiveTabRows, opsData]);
+
+  const filteredProdSummary = useMemo(() => {
+    const rows = activeTab === 'production' ? currentActiveTabRows : prodData.rows;
+    const totalProdStaff = rows.length;
+    const totalDeliverablesAssigned = rows.reduce((acc, r) => acc + (r.deliverablesAssigned || 0), 0);
+    const totalEditingStarted = rows.reduce((acc, r) => acc + (r.editingStarted || 0), 0);
+    const totalCustomerReview = rows.reduce((acc, r) => acc + (r.customerReview || 0), 0);
+    const totalEditingCompleted = rows.reduce((acc, r) => acc + (r.editingCompleted || 0), 0);
+    const totalClientAcceptance = rows.reduce((acc, r) => acc + (r.clientAcceptance || 0), 0);
+    const totalCompletedDeliverables = rows.reduce((acc, r) => acc + (r.completed || 0), 0);
+    const totalPendingDeliverables = rows.reduce((acc, r) => acc + (r.pending || 0), 0);
+    const overallCompletionRate = totalDeliverablesAssigned > 0 ? Math.round((totalCompletedDeliverables / totalDeliverablesAssigned) * 100) : 0;
+    return {
+      totalProdStaff,
+      totalDeliverablesAssigned,
+      totalEditingStarted,
+      totalCustomerReview,
+      totalEditingCompleted,
+      totalClientAcceptance,
+      totalCompletedDeliverables,
+      totalPendingDeliverables,
+      overallCompletionRate,
+    };
+  }, [activeTab, currentActiveTabRows, prodData]);
 
   const handleSort = (key: string) => {
     let direction: 'asc' | 'desc' = 'asc';
@@ -1082,13 +1222,13 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
 
   // Staff options for staff filter dropdown based on active tab
   const staffFilterOptions = useMemo(() => {
-    if (activeTab === 'sales') {
-      return salesData.rows.map(r => r.salesStaff);
-    } else if (activeTab === 'operations') {
-      return opsData.rows.map(r => r.operationsStaff);
-    } else {
-      return prodData.rows.map(r => r.productionStaff);
-    }
+    const names =
+      activeTab === 'sales'
+        ? salesData.rows.map(r => r.salesStaff)
+        : activeTab === 'operations'
+        ? opsData.rows.map(r => r.operationsStaff)
+        : prodData.rows.map(r => r.productionStaff);
+    return Array.from(new Set(names.map(n => String(n || '').trim()).filter(Boolean)));
   }, [activeTab, salesData, opsData, prodData]);
 
   if (isDataLoading) {
@@ -1154,9 +1294,9 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
         String(i + 1),
         `"${String(r.operationsStaff || '-').replace(/"/g, '""')}"`,
         `"${String(r.staffType || '-').replace(/"/g, '""')}"`,
-        String(r.assignedEvents || 0),
-        String(r.completed || 0),
-        String(r.inProgress || 0),
+        String(r.eventsAssigned ?? r.assignedEvents ?? 0),
+        String(r.eventsCompleted ?? r.completed ?? 0),
+        String(r.eventsStarted ?? r.inProgress ?? 0),
         String(r.pending || 0),
         `"${String(r.completionRate || 0)}%"`
       ]);
@@ -1167,10 +1307,10 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
         `"${String(r.productionStaff || '-').replace(/"/g, '""')}"`,
         String(r.deliverablesAssigned || 0),
         String(r.completed || 0),
-        String(r.inProgress || 0),
+        String((Number(r.editingStarted || 0) + Number(r.customerReview || 0)) || r.inProgress || 0),
         String(r.pending || 0),
         `"${String(r.completionRate || 0)}%"`,
-        `"${String(r.avgTurnaround || '-').replace(/"/g, '""')}"`
+        `"${String(r.avgCompletionTime || r.avgTurnaround || '-').replace(/"/g, '""')}"`
       ]);
     }
 
@@ -1305,9 +1445,9 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
         doc.text(String(r.operationsStaff || '-').substring(0, 26), 32, y);
         doc.setFont('helvetica', 'normal');
         doc.text(String(r.staffType || '-').substring(0, 18), 95, y);
-        doc.text(String(r.assignedEvents || 0), 135, y);
-        doc.text(String(r.completed || 0), 175, y);
-        doc.text(String(r.inProgress || 0), 205, y);
+        doc.text(String(r.eventsAssigned ?? r.assignedEvents ?? 0), 135, y);
+        doc.text(String(r.eventsCompleted ?? r.completed ?? 0), 175, y);
+        doc.text(String(r.eventsStarted ?? r.inProgress ?? 0), 205, y);
         doc.text(String(r.pending || 0), 235, y);
         doc.text(`${r.completionRate || 0}%`, 260, y);
       } else {
@@ -1316,10 +1456,10 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
         doc.setFont('helvetica', 'normal');
         doc.text(String(r.deliverablesAssigned || 0), 95, y);
         doc.text(String(r.completed || 0), 135, y);
-        doc.text(String(r.inProgress || 0), 165, y);
+        doc.text(String((Number(r.editingStarted || 0) + Number(r.customerReview || 0)) || r.inProgress || 0), 165, y);
         doc.text(String(r.pending || 0), 195, y);
         doc.text(`${r.completionRate || 0}%`, 225, y);
-        doc.text(String(r.avgTurnaround || '-'), 255, y);
+        doc.text(String(r.avgCompletionTime || r.avgTurnaround || '-'), 255, y);
       }
 
       y += rowHeight;
@@ -1376,10 +1516,13 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
             </button>
             <button
               onClick={() => setShowFilters(!showFilters)}
-              className="flex items-center justify-center gap-2 px-3 py-1.5 bg-zinc-900 border border-zinc-700 rounded-xl text-xs font-bold font-mono text-white hover:bg-zinc-800 transition-colors"
+              className={`flex items-center justify-center gap-2 px-3 py-1.5 bg-zinc-900 border rounded-xl text-xs font-bold font-mono text-white hover:bg-zinc-800 transition-colors cursor-pointer ${
+                hasAnyFilter ? 'border-amber-500/60 text-amber-300' : 'border-zinc-700'
+              }`}
             >
               <Filter className="w-3.5 h-3.5" />
               <span>Filter</span>
+              {hasAnyFilter && <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />}
             </button>
           </div>
         </div>
@@ -1400,6 +1543,7 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
             ].map(item => (
               <button
                 key={item.id}
+                type="button"
                 onClick={() => handleQuickDateChange(item.id as any)}
                 className={`px-2.5 py-1 rounded-lg text-[11px] font-mono font-medium transition-colors cursor-pointer ${
                   quickDateFilter === item.id
@@ -1469,116 +1613,21 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
                 className="bg-zinc-900 border border-zinc-800 focus:border-amber-500 text-white text-xs rounded-xl pl-8 pr-3 py-2 outline-none w-40 font-mono transition-all"
               />
             </div>
+
+            {hasAnyFilter && (
+              <button
+                type="button"
+                onClick={handleResetFilters}
+                className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-zinc-900 border border-zinc-700 hover:border-amber-500/50 text-zinc-300 hover:text-white text-xs font-mono font-bold transition-colors cursor-pointer"
+                title="Reset all filters"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Reset</span>
+              </button>
+            )}
           </div>
         </div>
         )}
-      </div>
-
-      {/* ---------------------------------------------------- */}
-      {/* 16 & 17. HIGH-LEVEL WORKFLOW & ECOSYSTEM VISUALIZER   */}
-      {/* ---------------------------------------------------- */}
-      <div className="bg-zinc-950 border border-zinc-850 rounded-2xl p-5 shadow-xl space-y-4">
-        <div className="flex flex-col md:flex-row md:items-center justify-between border-b border-zinc-900 pb-3 gap-4">
-          <div className="flex items-center gap-2">
-            <Activity className="w-4 h-4 text-amber-500" />
-            <h3 className="text-xs font-black uppercase tracking-widest text-zinc-300 font-mono">
-              Business Performance Ecosystem Pipeline
-            </h3>
-          </div>
-          <span className="text-[10px] font-mono text-zinc-500">Live Database Flow Metrics</span>
-        </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-5 gap-3">
-          {/* Stage 1: Sales */}
-          <div 
-            onClick={() => window.dispatchEvent(new CustomEvent('open-business-owner-card', { detail: 'overview_sales' }))}
-            className="p-3.5 rounded-xl bg-zinc-900/60 border border-zinc-800/80 flex flex-col justify-between space-y-2 relative group hover:border-amber-500/40 transition-colors cursor-pointer"
-          >
-            <div className="flex items-center justify-between text-zinc-400 text-[10px] font-mono uppercase">
-              <span>1. Sales Team</span>
-              <DollarSign className="w-3.5 h-3.5 text-amber-400" />
-            </div>
-            <div>
-              <div className="text-lg font-black text-white">{boCardsData.salesTotalLeads.length} Leads</div>
-              <div className="text-[11px] font-mono text-amber-400">{boCardsData.salesConverted.length} Orders Confirmed ({boCardsData.salesTotalLeads.length > 0 ? Math.round((boCardsData.salesConverted.length / boCardsData.salesTotalLeads.length) * 100) : 0}%)</div>
-            </div>
-            <div className="text-[9px] text-zinc-500 font-mono border-t border-zinc-800/60 pt-1.5 flex justify-between">
-              <span>Rev: {formatCurrency(salesData.summary.grandRevenue)}</span>
-            </div>
-          </div>
-
-          {/* Stage 2: Operations */}
-          <div 
-            onClick={() => window.dispatchEvent(new CustomEvent('open-business-owner-card', { detail: 'overview_ops' }))}
-            className="p-3.5 rounded-xl bg-zinc-900/60 border border-zinc-800/80 flex flex-col justify-between space-y-2 relative group hover:border-blue-500/40 transition-colors cursor-pointer"
-          >
-            <div className="flex items-center justify-between text-zinc-400 text-[10px] font-mono uppercase">
-              <span>2. Operations</span>
-              <Briefcase className="w-3.5 h-3.5 text-blue-400" />
-            </div>
-            <div>
-              <div className="text-lg font-black text-white">{boCardsData.opsAll.length} Events</div>
-              <div className="text-[11px] font-mono text-blue-400">{boCardsData.opsCompleted.length} Completed ({boCardsData.opsAll.length > 0 ? Math.round((boCardsData.opsCompleted.length / boCardsData.opsAll.length) * 100) : 0}%)</div>
-            </div>
-            <div className="text-[9px] text-zinc-500 font-mono border-t border-zinc-800/60 pt-1.5 flex justify-between">
-              <span>Pending: {boCardsData.opsUpcoming.length}</span>
-            </div>
-          </div>
-
-          {/* Stage 3: Production */}
-          <div 
-            onClick={() => window.dispatchEvent(new CustomEvent('open-business-owner-card', { detail: 'overview_prod' }))}
-            className="p-3.5 rounded-xl bg-zinc-900/60 border border-zinc-800/80 flex flex-col justify-between space-y-2 relative group hover:border-purple-500/40 transition-colors cursor-pointer"
-          >
-            <div className="flex items-center justify-between text-zinc-400 text-[10px] font-mono uppercase">
-              <span>3. Production</span>
-              <Layers className="w-3.5 h-3.5 text-purple-400" />
-            </div>
-            <div>
-              <div className="text-lg font-black text-white">{boCardsData.prodAll.length} Deliverables</div>
-              <div className="text-[11px] font-mono text-purple-400">{boCardsData.prodEditingCompleted.length} Edited ({boCardsData.prodAll.length > 0 ? Math.round((boCardsData.prodEditingCompleted.length / boCardsData.prodAll.length) * 100) : 0}%)</div>
-            </div>
-            <div className="text-[9px] text-zinc-500 font-mono border-t border-zinc-800/60 pt-1.5 flex justify-between">
-              <span>In Review: {boCardsData.prodInProgress.length}</span>
-            </div>
-          </div>
-
-          {/* Stage 4: Client Acceptance */}
-          <div 
-            onClick={() => window.dispatchEvent(new CustomEvent('open-business-owner-card', { detail: 'overview_acceptance' }))}
-            className="p-3.5 rounded-xl bg-zinc-900/60 border border-zinc-800/80 flex flex-col justify-between space-y-2 relative group hover:border-emerald-500/40 transition-colors cursor-pointer"
-          >
-            <div className="flex items-center justify-between text-zinc-400 text-[10px] font-mono uppercase">
-              <span>4. Acceptance</span>
-              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-            </div>
-            <div>
-              <div className="text-lg font-black text-white">{boCardsData.prodClientAcceptance.length} Approved</div>
-              <div className="text-[11px] font-mono text-emerald-400">Client Accepted</div>
-            </div>
-            <div className="text-[9px] text-zinc-500 font-mono border-t border-zinc-800/60 pt-1.5 flex justify-between">
-              <span>Pending: {boCardsData.prodAll.length - boCardsData.prodClientAcceptance.length}</span>
-            </div>
-          </div>
-
-          {/* Stage 5: Orders Closed */}
-          <div 
-            onClick={() => window.dispatchEvent(new CustomEvent('open-business-owner-card', { detail: 'overview_closed' }))}
-            className="p-3.5 rounded-xl bg-zinc-900/60 border border-zinc-800/80 flex flex-col justify-between space-y-2 relative group hover:border-emerald-500/40 transition-colors cursor-pointer"
-          >
-            <div className="flex items-center justify-between text-zinc-400 text-[10px] font-mono uppercase">
-              <span>5. Orders Closed</span>
-              <CheckSquare className="w-3.5 h-3.5 text-emerald-400" />
-            </div>
-            <div>
-              <div className="text-lg font-black text-white">{unifiedPipeline.filter(i => i.isClosed).length} Orders</div>
-              <div className="text-[11px] font-mono text-emerald-400">Pipeline Fulfilled</div>
-            </div>
-            <div className="text-[9px] text-zinc-500 font-mono border-t border-zinc-800/60 pt-1.5 flex justify-between">
-              <span>Success Rate: 100%</span>
-            </div>
-          </div>
-        </div>
       </div>
 
       {/* DEPARTMENT / PERFORMANCE DROPDOWN (Directly below Pipeline) */}
@@ -1630,7 +1679,7 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              {salesData.rankings.slice(0, 3).map((staff, idx) => {
+              {filteredSalesRankings.slice(0, 3).map((staff, idx) => {
                 const medal = idx === 0 ? '🏆 1st Place' : idx === 1 ? '🥈 2nd Place' : '🥉 3rd Place';
                 const borderColor = idx === 0 ? 'border-amber-500/50 bg-amber-500/10' : idx === 1 ? 'border-zinc-400/50 bg-zinc-400/10' : 'border-amber-700/50 bg-amber-800/10';
                 return (
@@ -1649,8 +1698,8 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
                   </div>
                 );
               })}
-              {salesData.rankings.length === 0 && (
-                <p className="text-xs font-mono text-zinc-500 italic col-span-3">No sales team data available.</p>
+              {filteredSalesRankings.length === 0 && (
+                <p className="text-xs font-mono text-zinc-500 italic col-span-3">No sales team data available matching filter.</p>
               )}
             </div>
           </div>
@@ -1701,7 +1750,7 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
                       className="hover:bg-zinc-900/40 transition-colors cursor-pointer group"
                     >
                       <td className="p-3 font-mono text-zinc-400 text-center text-xs font-bold w-16 min-w-[64px] whitespace-nowrap">
-                        {(currentPage - 1) * itemsPerPage + idx + 1}
+                        {(safeCurrentPage - 1) * itemsPerPage + idx + 1}
                       </td>
                       <td className="p-3.5">
                         <div className="flex items-center gap-2.5">
@@ -1738,7 +1787,7 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
                   ))}
                   {paginatedRows.length === 0 && (
                     <tr>
-                      <td colSpan={10} className="p-8 text-center text-zinc-500 font-mono text-xs">
+                      <td colSpan={11} className="p-8 text-center text-zinc-500 font-mono text-xs">
                         No sales staff records found matching filter.
                       </td>
                     </tr>
@@ -1751,19 +1800,19 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
             {totalPages > 1 && (
               <div className="p-3 border-t border-zinc-900 flex items-center justify-between text-xs font-mono">
                 <span className="text-zinc-500">
-                  Page {currentPage} of {totalPages} ({currentActiveTabRows.length} Sales Staff)
+                  Page {safeCurrentPage} of {totalPages} ({currentActiveTabRows.length} Sales Staff)
                 </span>
                 <div className="flex items-center gap-2">
                   <button
                     onClick={() => setCurrentPage(p => Math.max(p - 1, 1))}
-                    disabled={currentPage === 1}
+                    disabled={safeCurrentPage === 1}
                     className="p-1.5 rounded border border-zinc-800 text-zinc-400 hover:text-white disabled:opacity-50 cursor-pointer"
                   >
                     <ChevronLeft className="w-4 h-4" />
                   </button>
                   <button
                     onClick={() => setCurrentPage(p => Math.min(p + 1, totalPages))}
-                    disabled={currentPage === totalPages}
+                    disabled={safeCurrentPage === totalPages}
                     className="p-1.5 rounded border border-zinc-800 text-zinc-400 hover:text-white disabled:opacity-50 cursor-pointer"
                   >
                     <ChevronRight className="w-4 h-4" />
@@ -1787,49 +1836,49 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
             <div onClick={() => window.dispatchEvent(new CustomEvent('open-business-owner-card', { detail: 'overview_ops' }))}
               className="bg-zinc-950 p-4 rounded-xl border border-zinc-800 flex flex-col justify-between cursor-pointer hover:border-blue-500/40 hover:bg-zinc-900 transition-colors">
               <span className="text-[10px] font-mono text-zinc-400 uppercase">Operations Staff</span>
-              <div className="text-xl font-black text-white mt-1">{opsData.summary.totalOpsStaff}</div>
+              <div className="text-xl font-black text-white mt-1">{filteredOpsSummary.totalOpsStaff}</div>
               <span className="text-[9px] text-zinc-500 font-mono mt-1">Field Team</span>
             </div>
 
             <div onClick={() => window.dispatchEvent(new CustomEvent('open-business-owner-card', { detail: 'overview_ops' }))}
               className="bg-zinc-950 p-4 rounded-xl border border-zinc-800 flex flex-col justify-between cursor-pointer hover:border-blue-500/40 hover:bg-zinc-900 transition-colors">
               <span className="text-[10px] font-mono text-zinc-400 uppercase">Total Events</span>
-              <div className="text-xl font-black text-blue-400 mt-1">{boCardsData.opsAll.length}</div>
+              <div className="text-xl font-black text-blue-400 mt-1">{hasAnyFilter ? filteredOpsSummary.totalEventsAssigned : boCardsData.opsAll.length}</div>
               <span className="text-[9px] text-zinc-500 font-mono mt-1">Assigned Events</span>
             </div>
 
             <div onClick={() => window.dispatchEvent(new CustomEvent('open-business-owner-card', { detail: 'ops_scheduled' }))}
               className="bg-zinc-950 p-4 rounded-xl border border-zinc-800 flex flex-col justify-between cursor-pointer hover:border-blue-500/40 hover:bg-zinc-900 transition-colors">
               <span className="text-[10px] font-mono text-zinc-400 uppercase">Events Started</span>
-              <div className="text-xl font-black text-purple-400 mt-1">{boCardsData.opsScheduled.length}</div>
+              <div className="text-xl font-black text-purple-400 mt-1">{hasAnyFilter ? filteredOpsSummary.totalEventsStarted : boCardsData.opsScheduled.length}</div>
               <span className="text-[9px] text-zinc-500 font-mono mt-1">In Progress</span>
             </div>
 
             <div onClick={() => window.dispatchEvent(new CustomEvent('open-business-owner-card', { detail: 'ops_completed' }))}
               className="bg-zinc-950 p-4 rounded-xl border border-zinc-800 flex flex-col justify-between cursor-pointer hover:border-blue-500/40 hover:bg-zinc-900 transition-colors">
               <span className="text-[10px] font-mono text-zinc-400 uppercase">Events Completed</span>
-              <div className="text-xl font-black text-emerald-400 mt-1">{boCardsData.opsCompleted.length}</div>
+              <div className="text-xl font-black text-emerald-400 mt-1">{hasAnyFilter ? filteredOpsSummary.totalEventsCompleted : boCardsData.opsCompleted.length}</div>
               <span className="text-[9px] text-zinc-500 font-mono mt-1">Footage Captured</span>
             </div>
 
             <div onClick={() => window.dispatchEvent(new CustomEvent('open-business-owner-card', { detail: 'ops_upcoming' }))}
               className="bg-zinc-950 p-4 rounded-xl border border-zinc-800 flex flex-col justify-between cursor-pointer hover:border-blue-500/40 hover:bg-zinc-900 transition-colors">
               <span className="text-[10px] font-mono text-zinc-400 uppercase">Pending Events</span>
-              <div className="text-xl font-black text-amber-400 mt-1">{boCardsData.opsUpcoming.length}</div>
+              <div className="text-xl font-black text-amber-400 mt-1">{hasAnyFilter ? filteredOpsSummary.totalPending : boCardsData.opsUpcoming.length}</div>
               <span className="text-[9px] text-zinc-500 font-mono mt-1">Upcoming</span>
             </div>
 
             <div onClick={() => window.dispatchEvent(new CustomEvent('open-business-owner-card', { detail: 'overview_ops' }))}
               className="bg-zinc-950 p-4 rounded-xl border border-zinc-800 flex flex-col justify-between cursor-pointer hover:border-blue-500/40 hover:bg-zinc-900 transition-colors">
               <span className="text-[10px] font-mono text-zinc-400 uppercase">Completion Rate</span>
-              <div className="text-xl font-black text-emerald-400 mt-1">{boCardsData.opsAll.length > 0 ? Math.round((boCardsData.opsCompleted.length / boCardsData.opsAll.length) * 100) : 0}%</div>
+              <div className="text-xl font-black text-emerald-400 mt-1">{hasAnyFilter ? filteredOpsSummary.overallCompletionRate : (boCardsData.opsAll.length > 0 ? Math.round((boCardsData.opsCompleted.length / boCardsData.opsAll.length) * 100) : 0)}%</div>
               <span className="text-[9px] text-zinc-500 font-mono mt-1">Fulfillment %</span>
             </div>
 
             <div onClick={() => window.dispatchEvent(new CustomEvent('open-business-owner-card', { detail: 'overview_ops' }))}
               className="bg-zinc-950 p-4 rounded-xl border border-zinc-800 flex flex-col justify-between cursor-pointer hover:border-blue-500/40 hover:bg-zinc-900 transition-colors">
               <span className="text-[10px] font-mono text-zinc-400 uppercase">Avg Event Time</span>
-              <div className="text-lg font-black text-cyan-400 mt-1">{opsData.summary.avgCompletionTime}</div>
+              <div className="text-lg font-black text-cyan-400 mt-1">{filteredOpsSummary.avgCompletionTime}</div>
               <span className="text-[9px] text-zinc-500 font-mono mt-1">Turnaround</span>
             </div>
           </div>
@@ -1844,7 +1893,7 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              {opsData.rankings.slice(0, 3).map((staffItem, idx) => {
+              {filteredOpsRankings.slice(0, 3).map((staffItem, idx) => {
                 const medal = idx === 0 ? '🏆 1st Place' : idx === 1 ? '🥈 2nd Place' : '🥉 3rd Place';
                 return (
                   <div key={staffItem.staff_id} className="p-4 rounded-xl border border-zinc-800 bg-zinc-900/50 flex items-center justify-between">
@@ -1860,8 +1909,8 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
                   </div>
                 );
               })}
-              {opsData.rankings.length === 0 && (
-                <p className="text-xs font-mono text-zinc-500 italic col-span-3">No operations crew data found.</p>
+              {filteredOpsRankings.length === 0 && (
+                <p className="text-xs font-mono text-zinc-500 italic col-span-3">No operations crew data found matching filter.</p>
               )}
             </div>
           </div>
@@ -1911,7 +1960,7 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
                       className="hover:bg-zinc-900/40 transition-colors cursor-pointer group"
                     >
                       <td className="p-3 font-mono text-zinc-400 text-center text-xs font-bold w-16 min-w-[64px] whitespace-nowrap">
-                        {(currentPage - 1) * itemsPerPage + idx + 1}
+                        {(safeCurrentPage - 1) * itemsPerPage + idx + 1}
                       </td>
                       <td className="p-3.5">
                         <div className="flex items-center gap-2.5">
@@ -1953,7 +2002,7 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
                   ))}
                   {paginatedRows.length === 0 && (
                     <tr>
-                      <td colSpan={9} className="p-8 text-center text-zinc-500 font-mono text-xs">
+                      <td colSpan={10} className="p-8 text-center text-zinc-500 font-mono text-xs">
                         No operations staff records found matching filter.
                       </td>
                     </tr>
@@ -1965,19 +2014,19 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
             {totalPages > 1 && (
               <div className="p-3 border-t border-zinc-900 flex items-center justify-between text-xs font-mono">
                 <span className="text-zinc-500">
-                  Page {currentPage} of {totalPages} ({currentActiveTabRows.length} Operations Staff)
+                  Page {safeCurrentPage} of {totalPages} ({currentActiveTabRows.length} Operations Staff)
                 </span>
                 <div className="flex items-center gap-2">
                   <button
                     onClick={() => setCurrentPage(p => Math.max(p - 1, 1))}
-                    disabled={currentPage === 1}
+                    disabled={safeCurrentPage === 1}
                     className="p-1.5 rounded border border-zinc-800 text-zinc-400 hover:text-white disabled:opacity-50 cursor-pointer"
                   >
                     <ChevronLeft className="w-4 h-4" />
                   </button>
                   <button
                     onClick={() => setCurrentPage(p => Math.min(p + 1, totalPages))}
-                    disabled={currentPage === totalPages}
+                    disabled={safeCurrentPage === totalPages}
                     className="p-1.5 rounded border border-zinc-800 text-zinc-400 hover:text-white disabled:opacity-50 cursor-pointer"
                   >
                     <ChevronRight className="w-4 h-4" />
@@ -1996,7 +2045,7 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
               </h3>
               <div className="h-64 w-full">
                 <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={opsData.rows}>
+                  <BarChart data={currentActiveTabRows}>
                     <CartesianGrid strokeDasharray="3 3" stroke="#27272a" />
                     <XAxis dataKey="operationsStaff" stroke="#71717a" fontSize={10} />
                     <YAxis stroke="#71717a" fontSize={10} />
@@ -2016,7 +2065,7 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
               </h3>
               <div className="h-64 w-full">
                 <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={opsData.rows}>
+                  <BarChart data={currentActiveTabRows}>
                     <CartesianGrid strokeDasharray="3 3" stroke="#27272a" />
                     <XAxis dataKey="operationsStaff" stroke="#71717a" fontSize={10} />
                     <YAxis stroke="#71717a" fontSize={10} />
@@ -2042,63 +2091,63 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
             <div onClick={() => window.dispatchEvent(new CustomEvent('open-business-owner-card', { detail: 'overview_prod' }))}
               className="bg-zinc-950 p-3.5 rounded-xl border border-zinc-800 flex flex-col justify-between cursor-pointer hover:border-purple-500/40 hover:bg-zinc-900 transition-colors">
               <span className="text-[10px] font-mono text-zinc-400 uppercase">Production Staff</span>
-              <div className="text-xl font-black text-white mt-1">{prodData.summary.totalProdStaff}</div>
+              <div className="text-xl font-black text-white mt-1">{filteredProdSummary.totalProdStaff}</div>
               <span className="text-[9px] text-zinc-500 font-mono mt-1">Video Editors</span>
             </div>
 
             <div onClick={() => window.dispatchEvent(new CustomEvent('open-business-owner-card', { detail: 'overview_prod' }))}
               className="bg-zinc-950 p-3.5 rounded-xl border border-zinc-800 flex flex-col justify-between cursor-pointer hover:border-purple-500/40 hover:bg-zinc-900 transition-colors">
               <span className="text-[10px] font-mono text-zinc-400 uppercase">Deliverables</span>
-              <div className="text-xl font-black text-purple-400 mt-1">{boCardsData.prodAll.length}</div>
+              <div className="text-xl font-black text-purple-400 mt-1">{hasAnyFilter ? filteredProdSummary.totalDeliverablesAssigned : boCardsData.prodAll.length}</div>
               <span className="text-[9px] text-zinc-500 font-mono mt-1">Assigned Projects</span>
             </div>
 
             <div onClick={() => window.dispatchEvent(new CustomEvent('open-business-owner-card', { detail: 'prod_inprogress' }))}
               className="bg-zinc-950 p-3.5 rounded-xl border border-zinc-800 flex flex-col justify-between cursor-pointer hover:border-purple-500/40 hover:bg-zinc-900 transition-colors">
               <span className="text-[10px] font-mono text-zinc-400 uppercase">Editing Started</span>
-              <div className="text-xl font-black text-blue-400 mt-1">{boCardsData.prodInProgress.length}</div>
+              <div className="text-xl font-black text-blue-400 mt-1">{hasAnyFilter ? filteredProdSummary.totalEditingStarted : boCardsData.prodInProgress.length}</div>
               <span className="text-[9px] text-zinc-500 font-mono mt-1">Timeline Active</span>
             </div>
 
             <div onClick={() => window.dispatchEvent(new CustomEvent('open-business-owner-card', { detail: 'prod_editing_completed' }))}
               className="bg-zinc-950 p-3.5 rounded-xl border border-zinc-800 flex flex-col justify-between cursor-pointer hover:border-purple-500/40 hover:bg-zinc-900 transition-colors">
               <span className="text-[10px] font-mono text-zinc-400 uppercase">Customer Review</span>
-              <div className="text-xl font-black text-amber-400 mt-1">{boCardsData.prodEditingCompleted.length}</div>
+              <div className="text-xl font-black text-amber-400 mt-1">{hasAnyFilter ? filteredProdSummary.totalCustomerReview : boCardsData.prodEditingCompleted.length}</div>
               <span className="text-[9px] text-zinc-500 font-mono mt-1">Sent to Client</span>
             </div>
 
             <div onClick={() => window.dispatchEvent(new CustomEvent('open-business-owner-card', { detail: 'prod_editing_completed' }))}
               className="bg-zinc-950 p-3.5 rounded-xl border border-zinc-800 flex flex-col justify-between cursor-pointer hover:border-purple-500/40 hover:bg-zinc-900 transition-colors">
               <span className="text-[10px] font-mono text-zinc-400 uppercase">Editing Completed</span>
-              <div className="text-xl font-black text-cyan-400 mt-1">{boCardsData.prodEditingCompleted.length}</div>
+              <div className="text-xl font-black text-cyan-400 mt-1">{hasAnyFilter ? filteredProdSummary.totalEditingCompleted : boCardsData.prodEditingCompleted.length}</div>
               <span className="text-[9px] text-zinc-500 font-mono mt-1">Export Done</span>
             </div>
 
             <div onClick={() => window.dispatchEvent(new CustomEvent('open-business-owner-card', { detail: 'prod_client_acceptance' }))}
               className="bg-zinc-950 p-3.5 rounded-xl border border-zinc-800 flex flex-col justify-between cursor-pointer hover:border-purple-500/40 hover:bg-zinc-900 transition-colors">
               <span className="text-[10px] font-mono text-zinc-400 uppercase">Client Acceptance</span>
-              <div className="text-xl font-black text-emerald-400 mt-1">{boCardsData.prodClientAcceptance.length}</div>
+              <div className="text-xl font-black text-emerald-400 mt-1">{hasAnyFilter ? filteredProdSummary.totalClientAcceptance : boCardsData.prodClientAcceptance.length}</div>
               <span className="text-[9px] text-zinc-500 font-mono mt-1">Approved</span>
             </div>
 
             <div onClick={() => window.dispatchEvent(new CustomEvent('open-business-owner-card', { detail: 'prod_client_acceptance' }))}
               className="bg-zinc-950 p-3.5 rounded-xl border border-zinc-800 flex flex-col justify-between cursor-pointer hover:border-purple-500/40 hover:bg-zinc-900 transition-colors">
               <span className="text-[10px] font-mono text-zinc-400 uppercase">Completed Total</span>
-              <div className="text-xl font-black text-emerald-400 mt-1">{boCardsData.prodClientAcceptance.length}</div>
+              <div className="text-xl font-black text-emerald-400 mt-1">{hasAnyFilter ? filteredProdSummary.totalCompletedDeliverables : boCardsData.prodClientAcceptance.length}</div>
               <span className="text-[9px] text-zinc-500 font-mono mt-1">Finalized</span>
             </div>
 
             <div onClick={() => window.dispatchEvent(new CustomEvent('open-business-owner-card', { detail: 'prod_new' }))}
               className="bg-zinc-950 p-3.5 rounded-xl border border-zinc-800 flex flex-col justify-between cursor-pointer hover:border-purple-500/40 hover:bg-zinc-900 transition-colors">
               <span className="text-[10px] font-mono text-zinc-400 uppercase">Pending</span>
-              <div className="text-xl font-black text-rose-400 mt-1">{boCardsData.prodNew.length}</div>
+              <div className="text-xl font-black text-rose-400 mt-1">{hasAnyFilter ? filteredProdSummary.totalPendingDeliverables : boCardsData.prodNew.length}</div>
               <span className="text-[9px] text-zinc-500 font-mono mt-1">In Queue</span>
             </div>
 
             <div onClick={() => window.dispatchEvent(new CustomEvent('open-business-owner-card', { detail: 'overview_prod' }))}
               className="bg-zinc-950 p-3.5 rounded-xl border border-zinc-800 flex flex-col justify-between cursor-pointer hover:border-purple-500/40 hover:bg-zinc-900 transition-colors">
               <span className="text-[10px] font-mono text-zinc-400 uppercase">Completion Rate</span>
-              <div className="text-xl font-black text-purple-400 mt-1">{boCardsData.prodAll.length > 0 ? Math.round((boCardsData.prodClientAcceptance.length / boCardsData.prodAll.length) * 100) : 0}%</div>
+              <div className="text-xl font-black text-purple-400 mt-1">{hasAnyFilter ? filteredProdSummary.overallCompletionRate : (boCardsData.prodAll.length > 0 ? Math.round((boCardsData.prodClientAcceptance.length / boCardsData.prodAll.length) * 100) : 0)}%</div>
               <span className="text-[9px] text-zinc-500 font-mono mt-1">Output %</span>
             </div>
           </div>
@@ -2113,7 +2162,7 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              {prodData.rankings.slice(0, 3).map((staffItem, idx) => {
+              {filteredProdRankings.slice(0, 3).map((staffItem, idx) => {
                 const medal = idx === 0 ? '🏆 1st Place' : idx === 1 ? '🥈 2nd Place' : '🥉 3rd Place';
                 return (
                   <div key={staffItem.staff_id} className="p-4 rounded-xl border border-zinc-800 bg-zinc-900/50 flex items-center justify-between">
@@ -2129,8 +2178,8 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
                   </div>
                 );
               })}
-              {prodData.rankings.length === 0 && (
-                <p className="text-xs font-mono text-zinc-500 italic col-span-3">No production editors data available.</p>
+              {filteredProdRankings.length === 0 && (
+                <p className="text-xs font-mono text-zinc-500 italic col-span-3">No production editors data available matching filter.</p>
               )}
             </div>
           </div>
@@ -2181,7 +2230,7 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
                       className="hover:bg-zinc-900/40 transition-colors cursor-pointer group"
                     >
                       <td className="p-3 font-mono text-zinc-400 text-center text-xs font-bold w-16 min-w-[64px] whitespace-nowrap">
-                        {(currentPage - 1) * itemsPerPage + idx + 1}
+                        {(safeCurrentPage - 1) * itemsPerPage + idx + 1}
                       </td>
                       <td className="p-3.5">
                         <div className="flex items-center gap-2.5">
@@ -2230,19 +2279,19 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
             {totalPages > 1 && (
               <div className="p-3 border-t border-zinc-900 flex items-center justify-between text-xs font-mono">
                 <span className="text-zinc-500">
-                  Page {currentPage} of {totalPages} ({currentActiveTabRows.length} Editors)
+                  Page {safeCurrentPage} of {totalPages} ({currentActiveTabRows.length} Editors)
                 </span>
                 <div className="flex items-center gap-2">
                   <button
                     onClick={() => setCurrentPage(p => Math.max(p - 1, 1))}
-                    disabled={currentPage === 1}
+                    disabled={safeCurrentPage === 1}
                     className="p-1.5 rounded border border-zinc-800 text-zinc-400 hover:text-white disabled:opacity-50 cursor-pointer"
                   >
                     <ChevronLeft className="w-4 h-4" />
                   </button>
                   <button
                     onClick={() => setCurrentPage(p => Math.min(p + 1, totalPages))}
-                    disabled={currentPage === totalPages}
+                    disabled={safeCurrentPage === totalPages}
                     className="p-1.5 rounded border border-zinc-800 text-zinc-400 hover:text-white disabled:opacity-50 cursor-pointer"
                   >
                     <ChevronRight className="w-4 h-4" />
@@ -2261,7 +2310,7 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
               </h3>
               <div className="h-64 w-full">
                 <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={prodData.rows}>
+                  <BarChart data={currentActiveTabRows}>
                     <CartesianGrid strokeDasharray="3 3" stroke="#27272a" />
                     <XAxis dataKey="productionStaff" stroke="#71717a" fontSize={10} />
                     <YAxis stroke="#71717a" fontSize={10} />
@@ -2281,7 +2330,7 @@ export const OwnerStaffPerformanceDetailed: React.FC = () => {
               </h3>
               <div className="h-64 w-full">
                 <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={prodData.rows}>
+                  <BarChart data={currentActiveTabRows}>
                     <CartesianGrid strokeDasharray="3 3" stroke="#27272a" />
                     <XAxis dataKey="productionStaff" stroke="#71717a" fontSize={10} />
                     <YAxis stroke="#71717a" fontSize={10} />

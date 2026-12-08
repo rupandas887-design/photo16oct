@@ -10,7 +10,9 @@ import {
   processAndCompressImage,
   resolveStorageUrl
 } from '../utils';
-import { fetchWithTimeout, withTimeout } from '../utils/asyncTimeout';
+import { fetchWithTimeout, fetchWriteWithRetry, withTimeout } from '../utils/asyncTimeout';
+import { getErpAuthHeaders } from '../utils/authHeaders';
+import { revokeObjectUrlSafely } from '../utils/runtimeResilience';
 
 // ============================================================================
 // Types and Interfaces
@@ -739,12 +741,16 @@ export async function uploadProofImage(params: {
     }
   }
 
+  const callerBlobUrl =
+    typeof photoInput === 'string' && photoInput.trim().startsWith('blob:')
+      ? photoInput.trim()
+      : null;
+
   const cleanAssignId = assignmentId.replace(/[^a-zA-Z0-9_-]/g, '_');
   const ext = contentType.includes('png') ? 'png' : contentType.includes('webp') ? 'webp' : 'jpg';
   const fname = customFilename || `proof_${Date.now()}_${Math.floor(Math.random() * 10000)}.${ext}`;
-  const storagePath = `${cleanAssignId}/${category}/${fname}`;
 
-  // 1. Try Direct Client Upload to 'img' bucket first (publicly accessible)
+  // 1. Try Direct Client Upload to 'img' bucket first (supabaseClient transport enforces 15s per-attempt timeout + 2 retries)
   if (supabaseClient) {
     try {
       const imgPath = `proofs/ops_${cleanAssignId}_${category}_${fname}`;
@@ -755,7 +761,7 @@ export async function uploadProofImage(params: {
             contentType,
             upsert: true
           }),
-        25000,
+        55000,
         'Operations storage upload'
       );
 
@@ -766,6 +772,7 @@ export async function uploadProofImage(params: {
 
         if (publicData?.publicUrl) {
           console.log('[OperationsService] Uploaded directly to Supabase storage:', publicData.publicUrl);
+          revokeObjectUrlSafely(callerBlobUrl);
           return publicData.publicUrl;
         }
       } else if (error) {
@@ -776,19 +783,20 @@ export async function uploadProofImage(params: {
     }
   }
 
-  // 2. Server Proxy Upload fallback via /api/upload-proof (Admin with service role)
+  // 2. Server Proxy Upload fallback via /api/upload-proof (15s per-attempt timeout + 2 retries)
   if (base64DataUri) {
     try {
-      const resp = await fetchWithTimeout('/api/upload-proof', {
+      const resp = await fetchWriteWithRetry('/api/upload-proof', async () => ({
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: await getErpAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           base64: base64DataUri,
           fileName: `proofs/ops_${cleanAssignId}_${category}_${fname}`,
           contentType,
           bucketName: 'img'
         })
-      }, 25000);
+      }));
       let resData: any = null;
       try {
         resData = await resp.json();
@@ -797,6 +805,7 @@ export async function uploadProofImage(params: {
       }
       if (resp.ok && resData?.success && resData?.publicUrl) {
         console.log('[OperationsService] Uploaded successfully via server proxy:', resData.publicUrl);
+        revokeObjectUrlSafely(callerBlobUrl);
         return resData.publicUrl;
       }
     } catch (proxyErr) {
@@ -804,13 +813,7 @@ export async function uploadProofImage(params: {
     }
   }
 
-  // 3. Fallback to base64 Data URI if network storage fails
-  if (base64DataUri) {
-    console.warn('[OperationsService] Storage upload failed; falling back to Data URI');
-    return base64DataUri;
-  }
-
-  throw new Error('Failed to upload proof image to Supabase Storage.');
+  throw new Error('Failed to upload proof image to Supabase Storage. Please check your connection and try again.');
 }
 
 // ============================================================================
@@ -1562,6 +1565,8 @@ export interface ExecuteSaveAssignmentsParams {
     preFetchedDbAssignments?: any[];
   };
   existingStaffAssignments: any[];
+  existingOperation?: any;
+  currentOrderStage?: string;
   currentUserName?: string;
   currentRole?: string;
   staffList?: any[];
@@ -1573,8 +1578,10 @@ export async function executeSaveStaffAssignments(params: ExecuteSaveAssignments
   success: boolean;
   savedAssignments: any[];
   opUpdates: any;
+  createdOperation?: any;
   orderUpdates: any;
   leadUpdates: any;
+  historyEntry?: any;
 }> {
   const {
     orderId,
@@ -1583,6 +1590,8 @@ export async function executeSaveStaffAssignments(params: ExecuteSaveAssignments
     targetStage,
     metaPayload,
     existingStaffAssignments = [],
+    existingOperation,
+    currentOrderStage,
     currentUserName,
     currentRole,
     staffList = [],
@@ -1598,21 +1607,47 @@ export async function executeSaveStaffAssignments(params: ExecuteSaveAssignments
   const assignDate = timestamp.split('T')[0];
   const changedBy = currentUserName || 'Operations Team';
 
-  // 1. Reuse pre-fetched DB assignments when provided to avoid duplicate round-trip queries
+  // 1. Reuse pre-fetched DB assignments when provided, otherwise query via authenticated server proxy first
   let existingDbAssignments: any[] = [];
   if (Array.isArray(metaPayload?.preFetchedDbAssignments)) {
     existingDbAssignments = metaPayload.preFetchedDbAssignments;
-  } else if (supabaseClient) {
+  } else {
+    let fetchedFromServer = false;
     try {
-      const { data: dbData } = await supabaseClient
-        .from('staff_assignments')
-        .select('*')
-        .eq('order_id', orderId);
-      if (dbData && Array.isArray(dbData)) {
-        existingDbAssignments = dbData;
+      const headers = await getErpAuthHeaders({ 'Content-Type': 'application/json' });
+      const res = await fetchWithTimeout('/api/db/select', {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+        body: JSON.stringify({
+          table: 'staff_assignments',
+          matchColumn: 'order_id',
+          matchValue: orderId
+        })
+      }, 10000);
+      if (res.ok) {
+        const json = await res.json().catch(() => null);
+        if (json?.success && Array.isArray(json.data)) {
+          existingDbAssignments = json.data;
+          fetchedFromServer = true;
+        }
       }
-    } catch (fetchErr) {
-      console.warn('[OperationsService] Could not fetch existing staff assignments from DB:', fetchErr);
+    } catch (proxyErr) {
+      console.warn('[OperationsService] Server proxy select staff_assignments fallback:', proxyErr);
+    }
+
+    if (!fetchedFromServer && supabaseClient) {
+      try {
+        const { data: dbData } = await supabaseClient
+          .from('staff_assignments')
+          .select('*')
+          .eq('order_id', orderId);
+        if (dbData && Array.isArray(dbData)) {
+          existingDbAssignments = dbData;
+        }
+      } catch (fetchErr) {
+        console.warn('[OperationsService] Could not fetch existing staff assignments from DB:', fetchErr);
+      }
     }
   }
   if (existingDbAssignments.length === 0 && existingStaffAssignments.length > 0) {
@@ -1786,13 +1821,26 @@ export async function executeSaveStaffAssignments(params: ExecuteSaveAssignments
   }
 
   // 4. Prepare operations update payload
+  const mapToSafeOperationsEventStatus = (stage?: string): string => {
+    const s = String(stage || '').trim();
+    if (!s || s === 'Order Confirmed' || s === 'Confirm Order' || s === 'New Order Received') {
+      return assignments.length > 0 ? 'Assigned' : 'Operations Assigned';
+    }
+    if (s === 'Assigned Crew') return 'Assigned Crew';
+    if (s === 'Event Completed' || s === 'Event Ended') return 'Completed';
+    if (['Operations Assigned', 'Assigned', 'Footage Handover', 'Verified Footage', 'Completed', 'Event Started'].includes(s)) {
+      return s;
+    }
+    return assignments.length > 0 ? 'Assigned Crew' : 'Operations Assigned';
+  };
+
   const opUpdates: any = {
     updated_by: changedBy
   };
   for (const a of assignments) {
     const roleLower = (a.staff_role || '').toLowerCase();
     if (roleLower.includes('photographer')) opUpdates.photographer_assigned = a.staff_name;
-    else if (roleLower.includes('videographer')) opUpdates.videographer_assigned = a.staff_name;
+    else if (roleLower.includes('videographer') || roleLower.includes('cinema')) opUpdates.videographer_assigned = a.staff_name;
     else if (roleLower.includes('drone') || roleLower.includes('aerial')) opUpdates.drone_operator_assigned = a.staff_name;
     else if (roleLower.includes('assistant')) opUpdates.assistant_assigned = a.staff_name;
   }
@@ -1802,7 +1850,7 @@ export async function executeSaveStaffAssignments(params: ExecuteSaveAssignments
   if (metaPayload?.eventDate) opUpdates.event_date = metaPayload.eventDate;
   if (metaPayload?.eventTime) opUpdates.event_time = metaPayload.eventTime;
   if (targetStage) {
-    opUpdates.event_status = targetStage;
+    opUpdates.event_status = mapToSafeOperationsEventStatus(targetStage);
     opUpdates.current_stage = targetStage;
   }
   opUpdates.assigned_staff = assignments.map(a => a.staff_name).join(', ');
@@ -1810,18 +1858,27 @@ export async function executeSaveStaffAssignments(params: ExecuteSaveAssignments
 
   // 5. Prepare order & lead updates
   const finalStage = targetStage || 'Assigned Crew';
+  const existingStageClean = String(currentOrderStage || '').trim();
   const preventDowngradeStages = [
-    'Event Started', 'Event Completed', 'Raw Footage Received',
-    'Editor Assigned', 'Editing Started', 'Editing In Progress',
-    'Internal QC Review', 'Client Review Sent', 'Internal Review',
-    'Client Review', 'Revision Required', 'Revision In Progress',
-    'Revision', 'Final Approval', 'Ready for Delivery',
-    'Delivered', 'Completed', 'Closed', 'Project Closed', 'Project Delivered'
+    'Event Started', 'Event Ended', 'Event Completed', 'Equipment Handover',
+    'Footage Handover', 'Verified Footage', 'Raw Footage Received',
+    'Editor Assigned', 'Assigned Editor', 'Editing Started', 'Editing In Progress',
+    'Internal QC Review', 'Client Review Sent', 'Internal Review', 'Customer Review',
+    'Client Review', 'Revision Required', 'Revision In Progress', 'Editing Completed',
+    'Revision', 'Final Approval', 'Client Acceptance', 'Client Accepted', 'Ready for Delivery',
+    'Order Closed', 'Delivered', 'Completed', 'Closed', 'Project Closed', 'Project Delivered'
   ];
-  const shouldUpdateStage = targetStage && targetStage !== 'Order Confirmed' && !preventDowngradeStages.includes(targetStage);
+  const isExistingAdvanced = existingStageClean !== '' && preventDowngradeStages.includes(existingStageClean);
+  const shouldUpdateStage = Boolean(
+    targetStage &&
+    targetStage !== 'Order Confirmed' &&
+    !preventDowngradeStages.includes(targetStage) &&
+    !isExistingAdvanced
+  );
 
   const orderUpdates: any = {
-    updated_by: changedBy
+    updated_by: changedBy,
+    updated_at: timestamp
   };
   if (metaPayload?.eventDate) orderUpdates.event_date = metaPayload.eventDate;
   if (metaPayload?.eventTime) orderUpdates.event_time = metaPayload.eventTime;
@@ -1831,6 +1888,7 @@ export async function executeSaveStaffAssignments(params: ExecuteSaveAssignments
 
   const leadUpdates: any = {
     updated_by: changedBy,
+    updated_at: timestamp,
     assigned_staff: assignments.map(a => a.staff_name).join(', '),
     assigned_roles: assignments.map(a => a.staff_role).join(', ')
   };
@@ -1844,6 +1902,7 @@ export async function executeSaveStaffAssignments(params: ExecuteSaveAssignments
 
   // 6. Execute DB writes in parallel
   const dbPromises: Promise<any>[] = [];
+  let opUpdatePromiseIndex = -1;
 
   // Updates for existing assignments
   for (const item of updatedAssignments) {
@@ -1869,9 +1928,11 @@ export async function executeSaveStaffAssignments(params: ExecuteSaveAssignments
 
   // Operations table update
   if (pushUpdateFn) {
+    opUpdatePromiseIndex = dbPromises.length;
     dbPromises.push(pushUpdateFn('operations', 'order_id', orderId, opUpdates));
   } else if (supabaseClient) {
-    dbPromises.push(supabaseClient.from('operations').update(opUpdates).eq('order_id', orderId) as unknown as Promise<any>);
+    opUpdatePromiseIndex = dbPromises.length;
+    dbPromises.push(supabaseClient.from('operations').update(opUpdates).eq('order_id', orderId).select() as unknown as Promise<any>);
   }
 
   // Orders table update
@@ -1928,20 +1989,87 @@ export async function executeSaveStaffAssignments(params: ExecuteSaveAssignments
     }
   }
 
+  // Auto-insert operations record if no existing operations row matched orderId
+  let createdOperation: any = undefined;
+  if (opUpdatePromiseIndex >= 0) {
+    const opSettled = settled[opUpdatePromiseIndex];
+    const opVal = opSettled && opSettled.status === 'fulfilled' ? opSettled.value : null;
+    const matchedOpRows = Array.isArray(opVal?.data) ? opVal.data.length : (opVal?.data ? 1 : -1);
+    if (matchedOpRows === 0 || (!existingOperation && matchedOpRows <= 0)) {
+      const newOpPayload: any = {
+        operation_id: existingOperation?.operation_id || `OP-${orderId}`,
+        order_id: orderId,
+        ...opUpdates,
+        event_status: opUpdates.event_status || mapToSafeOperationsEventStatus(targetStage),
+        created_at: timestamp
+      };
+      if (pushInsertFn) {
+        const insOpRes = await pushInsertFn('operations', newOpPayload);
+        if (insOpRes && insOpRes.success !== false) {
+          createdOperation = (Array.isArray((insOpRes as any).data) && (insOpRes as any).data[0])
+            ? (insOpRes as any).data[0]
+            : newOpPayload;
+        }
+      } else if (supabaseClient) {
+        const { data: insOpData } = await supabaseClient
+          .from('operations')
+          .upsert([newOpPayload], { onConflict: 'operation_id' })
+          .select();
+        createdOperation = (Array.isArray(insOpData) && insOpData[0]) ? insOpData[0] : newOpPayload;
+      }
+    }
+  }
+
+  const historyEntry = shouldUpdateStage && existingStageClean !== finalStage
+    ? {
+        id: `local-hist-${orderId}-${Date.now()}`,
+        lead_id: leadId || '',
+        order_id: orderId,
+        old_status: existingStageClean || 'Order Confirmed',
+        new_status: finalStage,
+        changed_by: changedBy,
+        notes: `Operations crew assigned (${assignments.length} slot${assignments.length === 1 ? '' : 's'})`,
+        created_at: timestamp
+      }
+    : undefined;
+
   return {
     success: true,
     savedAssignments: finalAssignmentsForState,
     opUpdates,
+    createdOperation,
     orderUpdates,
-    leadUpdates
+    leadUpdates,
+    historyEntry
   };
 }
 
 /**
- * Fetches assignments for an order from Supabase.
+ * Fetches assignments for an order from backend API with Supabase fallback.
  */
 export async function getAssignments(orderId: string): Promise<any[]> {
-  if (!supabaseClient || !orderId) return [];
+  if (!orderId) return [];
+  try {
+    const headers = await getErpAuthHeaders({ 'Content-Type': 'application/json' });
+    const res = await fetch('/api/db/select', {
+      method: 'POST',
+      headers,
+      credentials: 'include',
+      body: JSON.stringify({
+        table: 'staff_assignments',
+        matchColumn: 'order_id',
+        matchValue: orderId
+      })
+    });
+    if (res.ok) {
+      const json = await res.json();
+      if (json.success && Array.isArray(json.data)) {
+        return json.data.filter((r: any) => String(r.assignment_status || '') !== 'Cancelled');
+      }
+    }
+  } catch (_) {}
+
+  if (!supabaseClient) return [];
   const { data, error } = await supabaseClient
     .from('staff_assignments')
     .select('*')

@@ -15,8 +15,10 @@ import { ProjectDetailModal } from './ProjectDetailModal';
 import { AddNoteModal } from './AddNoteModal';
 import { TimePicker12Hour } from './TimePicker12Hour';
 import { ListSortFilter, SortOrder, compareRecordsByDate } from './ui/ListSortFilter';
+import { GlobalToastPortal } from './ui/GlobalToastPortal';
 import { parseQtyAndText, formatQtyItem, deserializeLeadEvents, parseDeliverablesWithQty, uploadProofToStorage, resolveStorageUrl, parseCustomerProof, ParsedCustomerProof, formatDateDDMMYY, triggerAutoScrollAndFocus, processAndCompressImage } from '../utils';
 import { withTimeout } from '../utils/asyncTimeout';
+import { buildEventSortLookupContext } from '../utils/dateSortingAndFiltering';
 
 // Format ISO string to DD MMM YYYY (e.g. 12 Sep 2026, 05 Jan 2026)
 const formatISTDate = (isoStr?: string | null): string => {
@@ -857,6 +859,10 @@ export const ProductionStaffModule: React.FC = () => {
   });
   const [previewProofModal, setPreviewProofModal] = useState<{ url: string; title: string; uploadTime?: string | null } | null>(null);
   const [sortOrder, setSortOrder] = useState<SortOrder>('latest');
+  const prodStaffEventSortCtx = useMemo(
+    () => buildEventSortLookupContext({ orders, leads }),
+    [orders, leads]
+  );
 
   useEffect(() => {
     if (previewProofModal) {
@@ -1837,12 +1843,14 @@ Thank you.`;
 
         {/* TOAST NOTIFICATION */}
         {toastMessage && (
-          <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 animate-in fade-in slide-in-from-top-4">
-            <div className="bg-zinc-900 border border-purple-500/30 shadow-2xl rounded-xl px-5 py-3 flex items-center gap-3">
-              <Sparkles className="w-4 h-4 text-purple-400 shrink-0" />
-              <span className="text-xs font-bold text-white whitespace-nowrap">{toastMessage}</span>
+          <GlobalToastPortal>
+            <div className="fixed top-20 left-1/2 -translate-x-1/2 z-[99999] pointer-events-none animate-in fade-in slide-in-from-top-4">
+              <div className="pointer-events-auto bg-zinc-900 border border-purple-500/30 shadow-2xl rounded-xl px-5 py-3 flex items-center gap-3">
+                <Sparkles className="w-4 h-4 text-purple-400 shrink-0" />
+                <span className="text-xs font-bold text-white whitespace-nowrap">{toastMessage}</span>
+              </div>
             </div>
-          </div>
+          </GlobalToastPortal>
         )}
 
         {/* STAFF PROFILE / INFO SECTION */}
@@ -1893,7 +1901,7 @@ Thank you.`;
           ) : (
             <div className="w-full overflow-x-auto custom-scrollbar pb-6">
               <div className="w-max min-w-full space-y-6 pr-6">
-                {[...activeBookings].sort((a, b) => compareRecordsByDate(a, b, sortOrder)).map((grp) => {
+                {[...activeBookings].sort((a, b) => compareRecordsByDate(a, b, sortOrder, prodStaffEventSortCtx)).map((grp) => {
                 const isDetailsVisible = expandedOrderIds.includes(grp.orderId);
 
                 return (

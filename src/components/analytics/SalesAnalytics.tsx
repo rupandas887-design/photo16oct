@@ -1,10 +1,14 @@
 import React, { useState, useMemo } from 'react';
 import { useRole } from '../RoleContext';
-import { DatePreset, getPresetDateRange, isDateInRange, TODAY_REF } from './DateFilterHelper';
-import { DatePresetSelector } from './DatePresetSelector';
+import { isDateInRange } from './DateFilterHelper';
 import { AnalyticsReportModal } from './AnalyticsReportModal';
 import { formatINR } from '../../utils';
-import { CameraLensStatsCard, CameraLensTheme } from '../CameraLensStatsCard';
+import { CameraLensStatsCard } from '../CameraLensStatsCard';
+import {
+  getLocalTodayYMD,
+  normalizeDateRangeBounds,
+  normalizeToYMD,
+} from '../../utils/dateSortingAndFiltering';
 import { 
   Users, MessageSquare, PhoneCall, FileText, Send, DollarSign,
   TrendingUp, Percent, BarChart3, ChevronRight, Camera, Trophy, Filter
@@ -24,18 +28,18 @@ export const SalesAnalytics: React.FC = () => {
   // Active Date Bounds are the global range from context
   const activeRange = globalDateRange;
 
-  // Filtered dataset variables
+  // Filtered dataset variables (inclusive start & end bounds)
   const filteredLeads = useMemo(() => {
-    return leads.filter(l => isDateInRange(l.created_date, activeRange));
+    return leads.filter(l => isDateInRange(l.created_date || l.created_at, activeRange));
   }, [leads, activeRange]);
 
   const filteredOrders = useMemo(() => {
-    return orders.filter(o => isDateInRange(o.created_at ? o.created_at.split('T')[0] : o.event_date, activeRange));
+    return orders.filter(o => isDateInRange(o.created_at || o.event_date, activeRange));
   }, [orders, activeRange]);
 
   const filteredQuotations = useMemo(() => {
     return (quotations || []).filter(q => {
-      const qDate = q.created_at ? q.created_at.split('T')[0] : (q.generated_date || TODAY_REF);
+      const qDate = q.created_at || q.generated_date;
       return isDateInRange(qDate, activeRange);
     });
   }, [quotations, activeRange]);
@@ -57,8 +61,12 @@ export const SalesAnalytics: React.FC = () => {
     .filter(l => l.status === 'Order Confirmed' || l.status === 'Approved')
     .reduce((sum, l) => sum + (l.budget || 0), 0);
 
+  const todayYMD = getLocalTodayYMD();
   const upcomingEventsCount = filteredLeads
-    .filter(l => (l.status === 'Order Confirmed' || l.status === 'Approved') && l.event_date >= TODAY_REF)
+    .filter(l => {
+      const evYmd = normalizeToYMD(l.event_date);
+      return (l.status === 'Order Confirmed' || l.status === 'Approved') && Boolean(evYmd && evYmd >= todayYMD);
+    })
     .length;
 
   const salesTeam = staff.filter(s => s.role === 'Sales Team');
@@ -98,35 +106,46 @@ export const SalesAnalytics: React.FC = () => {
     }).sort((a, b) => b.revenue - a.revenue);
   }, [filteredLeads, salesTeam]);
 
-  // Construct chart dataset (grouped by date)
+  // Construct chart dataset (grouped by canonical YYYY-MM-DD date)
   const chartData = useMemo(() => {
-    const datesMap: { [key: string]: { date: string; leads: number; orders: number } } = {};
-    
-    // Seed dates inside range
-    const dStart = new Date(activeRange.start);
-    const dEnd = new Date(activeRange.end);
-    let curr = new Date(dStart);
-    
-    // limit graph seeds to safe 45 items maximum
-    let iter = 0;
-    while (curr <= dEnd && iter < 45) {
-      const dStr = curr.toISOString().split('T')[0];
-      datesMap[dStr] = { date: dStr.substring(5), leads: 0, orders: 0 };
-      curr.setDate(curr.getDate() + 1);
-      iter++;
+    const datesMap: { [key: string]: { sortKey: string; date: string; leads: number; orders: number } } = {};
+    const bounds = normalizeDateRangeBounds(activeRange.start, activeRange.end);
+
+    if (bounds.start && bounds.end) {
+      const [sy, sm, sd] = bounds.start.split('-').map(Number);
+      const [ey, em, ed] = bounds.end.split('-').map(Number);
+      const curr = new Date(sy, sm - 1, sd);
+      const dEnd = new Date(ey, em - 1, ed);
+      let iter = 0;
+      while (curr <= dEnd && iter < 45) {
+        const dStr = getLocalTodayYMD(curr);
+        datesMap[dStr] = { sortKey: dStr, date: dStr.substring(5), leads: 0, orders: 0 };
+        curr.setDate(curr.getDate() + 1);
+        iter++;
+      }
     }
 
     filteredLeads.forEach(l => {
-      const d = l.created_date.split('T')[0];
-      if (datesMap[d]) datesMap[d].leads += 1;
+      const d = normalizeToYMD(l.created_date || l.created_at);
+      if (!d) return;
+      if (!datesMap[d]) {
+        datesMap[d] = { sortKey: d, date: d.substring(5), leads: 0, orders: 0 };
+      }
+      datesMap[d].leads += 1;
     });
 
     filteredOrders.forEach(o => {
-      const d = o.created_at ? o.created_at.split('T')[0] : o.event_date;
-      if (datesMap[d]) datesMap[d].orders += 1;
+      const d = normalizeToYMD(o.created_at || o.event_date);
+      if (!d) return;
+      if (!datesMap[d]) {
+        datesMap[d] = { sortKey: d, date: d.substring(5), leads: 0, orders: 0 };
+      }
+      datesMap[d].orders += 1;
     });
 
-    return Object.values(datesMap).sort((a, b) => a.date.localeCompare(b.date));
+    return Object.values(datesMap)
+      .sort((a, b) => a.sortKey.localeCompare(b.sortKey))
+      .slice(-45);
   }, [filteredLeads, filteredOrders, activeRange]);
 
   return (

@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { Calendar } from 'lucide-react';
 import { formatDateDDMMYY, formatTime12Hour, extractEventsList } from '../utils';
 import { broadcastDropdownOpen } from './ui/useDropdownCoordinator';
+import { sortSubEventsChronologically } from '../utils/dateSortingAndFiltering';
 
 interface UnifiedEventDropdownCellProps {
   lead: any;
@@ -33,7 +34,7 @@ export const UnifiedEventDropdownCell: React.FC<UnifiedEventDropdownCellProps> =
     shoot_type?: string;
   }> = [];
 
-  const rawEvents = extractEventsList(lead);
+  const rawEvents = sortSubEventsChronologically(extractEventsList(lead));
   if (rawEvents.length > 0) {
     eventsList = rawEvents.map((ev: any, idx: number) => ({
       event_name: ev.event_name || ev.event_type || ev.Event_Name || `Event ${idx + 1}`,

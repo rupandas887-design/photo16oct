@@ -33,6 +33,7 @@ import { SalesCalendar } from './SalesCalendar';
 import { CustomPackageMaster } from './CustomPackageMaster';
 import { AddressAutocomplete } from './AddressAutocomplete';
 import { jsPDF } from 'jspdf';
+import { normalizeToYMD, sortSubEventsChronologically } from '../utils/dateSortingAndFiltering';
 
 interface LocalEditableInputProps {
   value: string;
@@ -184,13 +185,24 @@ export function getEventChronologicalTimestamp(event: any): number {
           month = p2;
         }
       } else {
-        // Check for DD-MM-YY (e.g. 03-09-26)
+        // Check for DD-MM-YY (e.g. 03-09-26) or Month-name formats (e.g. "9 Dec 2026", "Dec 9, 2026")
         const ddmmyyMatch = rawDate.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2})$/);
         if (ddmmyyMatch) {
           hasDate = true;
           day = parseInt(ddmmyyMatch[1], 10);
           month = parseInt(ddmmyyMatch[2], 10);
           year = 2000 + parseInt(ddmmyyMatch[3], 10);
+        } else {
+          const normalizedYmd = normalizeToYMD(rawDate);
+          if (normalizedYmd) {
+            const parts = normalizedYmd.split('-').map((n) => parseInt(n, 10));
+            if (parts.length === 3 && !parts.some(Number.isNaN)) {
+              hasDate = true;
+              year = parts[0];
+              month = parts[1];
+              day = parts[2];
+            }
+          }
         }
       }
     }
@@ -226,13 +238,7 @@ export function getEventChronologicalTimestamp(event: any): number {
 
 export function sortEventsAscending<T = any>(events: T[]): T[] {
   if (!events || !Array.isArray(events)) return [];
-  return events
-    .map((event, index) => ({ event, index, ts: getEventChronologicalTimestamp(event) }))
-    .sort((a, b) => {
-      if (a.ts !== b.ts) return a.ts - b.ts;
-      return a.index - b.index;
-    })
-    .map(item => item.event);
+  return sortSubEventsChronologically(events);
 }
 
 export function parseQtyAndText(raw: any): { qty: number; text: string } {
@@ -1350,6 +1356,11 @@ export const generateQuotationPDF = (
   const rawBreakdown: { label: string; amount: number }[] = Array.isArray(lead?.payments_breakdown)
     ? lead.payments_breakdown
     : [];
+  const hasExplicitTotalPaid =
+    lead?.total_paid_amount !== undefined &&
+    lead?.total_paid_amount !== null &&
+    lead?.total_paid_amount !== '' &&
+    !Number.isNaN(Number(lead.total_paid_amount));
 
   const paymentRows: { label: string; amount: number }[] = [];
   if (rawBreakdown.length > 0) {
@@ -1361,15 +1372,18 @@ export const generateQuotationPDF = (
         });
       }
     });
+  } else if (hasExplicitTotalPaid) {
+    const explicitPaid = Number(lead.total_paid_amount);
+    if (explicitPaid > 0) {
+      paymentRows.push({
+        label: 'Amount Paid',
+        amount: explicitPaid
+      });
+    }
   } else if (isConfirmed && advanceReceived > 0) {
     paymentRows.push({
       label: 'Advance Payment',
       amount: advanceReceived
-    });
-  } else if (isConfirmed && lead?.total_paid_amount && Number(lead.total_paid_amount) > 0) {
-    paymentRows.push({
-      label: 'Amount Paid',
-      amount: Number(lead.total_paid_amount)
     });
   }
 
@@ -2365,7 +2379,7 @@ export const generateQuotationPDF = (
     });
 
     const totalPaidSum = paymentRows.reduce((sum, p) => sum + p.amount, 0);
-    const resolvedPaid = (lead?.total_paid_amount !== undefined && !isNaN(Number(lead.total_paid_amount)) && Number(lead.total_paid_amount) > 0)
+    const resolvedPaid = (lead?.total_paid_amount !== undefined && lead?.total_paid_amount !== null && lead?.total_paid_amount !== '' && !isNaN(Number(lead.total_paid_amount)))
       ? Number(lead.total_paid_amount)
       : totalPaidSum;
 
@@ -2899,34 +2913,38 @@ export const fetchAndResolveLatestPaymentData = async (
   allPayments?: any[],
   allLeads?: any[]
 ): Promise<ResolvedPaymentData> => {
-  let exactOrderId = (targetOrderId && String(targetOrderId).trim() !== '' && !String(targetOrderId).startsWith('DRAFT'))
-    ? String(targetOrderId).trim()
-    : '';
-
   const cleanLeadId = (targetLeadId && String(targetLeadId).trim() !== '' && !String(targetLeadId).startsWith('DRAFT'))
     ? String(targetLeadId).trim()
     : '';
 
-  // 1. Resolve exact Order ID from Orders (Supabase + Context)
+  const rawOrderId = (targetOrderId && String(targetOrderId).trim() !== '' && !String(targetOrderId).startsWith('DRAFT'))
+    ? String(targetOrderId).trim()
+    : '';
+
+  // Avoid treating a Lead ID (e.g. LD-037) as an Order ID before looking up the actual linked order
+  let exactOrderId = (rawOrderId && rawOrderId !== cleanLeadId && !/^LD[-_0-9]/i.test(rawOrderId))
+    ? rawOrderId
+    : '';
+
+  // 1. Resolve exact Order ID from Orders (Context + Supabase), preferring non-cancelled orders
   if (!exactOrderId && cleanLeadId) {
-    const memOrder = (allOrders || []).find((o: any) => o.lead_id === cleanLeadId || o.order_id === cleanLeadId);
-    if (memOrder?.order_id) {
-      exactOrderId = String(memOrder.order_id).trim();
+    const matchingMemOrders = (allOrders || []).filter((o: any) => o.lead_id === cleanLeadId || o.order_id === cleanLeadId);
+    const activeMemOrder = matchingMemOrders.find((o: any) => o.status !== 'Cancelled' && o.order_status !== 'Cancelled') || matchingMemOrders[0];
+    if (activeMemOrder?.order_id) {
+      exactOrderId = String(activeMemOrder.order_id).trim();
     }
   }
 
-  if (supabaseClient) {
+  if (supabaseClient && !exactOrderId && cleanLeadId) {
     try {
-      if (!exactOrderId && cleanLeadId) {
-        const { data: dbOrders } = await supabaseClient
-          .from('orders')
-          .select('order_id, lead_id, status, advance_received, advance_payment')
-          .or(`lead_id.eq.${cleanLeadId},order_id.eq.${cleanLeadId}`);
-        if (dbOrders && Array.isArray(dbOrders) && dbOrders.length > 0) {
-          const activeOrder = dbOrders.find((o: any) => o.status !== 'Cancelled') || dbOrders[0];
-          if (activeOrder?.order_id) {
-            exactOrderId = String(activeOrder.order_id).trim();
-          }
+      const { data: dbOrders } = await supabaseClient
+        .from('orders')
+        .select('order_id, lead_id, status, order_status, advance_received, advance_payment')
+        .or(`lead_id.eq.${cleanLeadId},order_id.eq.${cleanLeadId}`);
+      if (dbOrders && Array.isArray(dbOrders) && dbOrders.length > 0) {
+        const activeOrder = dbOrders.find((o: any) => o.status !== 'Cancelled' && o.order_status !== 'Cancelled') || dbOrders[0];
+        if (activeOrder?.order_id) {
+          exactOrderId = String(activeOrder.order_id).trim();
         }
       }
     } catch (err) {
@@ -2934,12 +2952,18 @@ export const fetchAndResolveLatestPaymentData = async (
     }
   }
 
+  // Strictly match ONLY this exact order_id / lead_id (never cross-convert LD-xxx -> ORxxx)
+  const exactMatchIds = Array.from(new Set([
+    exactOrderId,
+    cleanLeadId,
+    cleanLeadId ? `ORD-${cleanLeadId}` : ''
+  ].map(id => String(id || '').trim()).filter(Boolean)));
+
   // 2. Fetch latest payment_history directly from Supabase for this exact Order ID / Lead ID
-  const allPossibleIds = getAllMatchingOrderIds(exactOrderId || targetOrderId, cleanLeadId);
   let dbHistories: any[] = [];
-  if (supabaseClient && allPossibleIds.length > 0) {
+  if (supabaseClient && exactMatchIds.length > 0) {
     try {
-      const orClauses = allPossibleIds.map(id => `order_id.eq.${id}`);
+      const orClauses = exactMatchIds.map(id => `order_id.eq.${id}`);
       const { data, error } = await supabaseClient
         .from('payment_history')
         .select('*')
@@ -2960,43 +2984,9 @@ export const fetchAndResolveLatestPaymentData = async (
       const parsed = JSON.parse(saved) || [];
       localPending = parsed.filter((h: any) => {
         const hid = String(h.order_id || '').trim();
-        return allPossibleIds.includes(hid);
+        return exactMatchIds.includes(hid);
       });
     }
-    if (exactOrderId) {
-      const ordSaved = localStorage.getItem(`payment_history_${exactOrderId}`);
-      if (ordSaved) {
-        const parsed = JSON.parse(ordSaved) || [];
-        if (Array.isArray(parsed)) {
-          parsed.forEach((h: any) => {
-            const hid = String(h.order_id || '').trim();
-            if (allPossibleIds.includes(hid)) {
-              localPending.push(h);
-            }
-          });
-        }
-      }
-    }
-    if (cleanLeadId) {
-      const leadSaved = localStorage.getItem(`payment_history_${cleanLeadId}`);
-      if (leadSaved) {
-        const parsed = JSON.parse(leadSaved) || [];
-        if (Array.isArray(parsed)) {
-          parsed.forEach((h: any) => {
-            const hid = String(h.order_id || '').trim();
-            if (allPossibleIds.includes(hid)) {
-              localPending.push(h);
-            }
-          });
-        }
-      }
-    }
-  } catch (_) {}
-
-  let approvedIds = new Set<string>();
-  try {
-    const approvedSaved = localStorage.getItem('approved_payment_history_ids');
-    if (approvedSaved) approvedIds = new Set(JSON.parse(approvedSaved));
   } catch (_) {}
 
   let rejectedIds = new Set<string>();
@@ -3005,30 +2995,35 @@ export const fetchAndResolveLatestPaymentData = async (
     if (rejectedSaved) rejectedIds = new Set(JSON.parse(rejectedSaved));
   } catch (_) {}
 
-  // 4. Merge payment history sources into single deduplicated map
+  // 4. Merge payment history sources so fresh DB rows take precedence over stale context/local caches
   const combinedMap = new Map<string, any>();
-  dbHistories.forEach(item => {
+  localPending.forEach(item => {
     const key = String(item.id || item.payment_history_id || '');
     if (key) combinedMap.set(key, item);
   });
   (contextPaymentHistory || []).forEach(item => {
+    const hid = String(item.order_id || '').trim();
+    if (!exactMatchIds.includes(hid)) return;
     const key = String(item.id || item.payment_history_id || '');
     if (key) combinedMap.set(key, { ...combinedMap.get(key), ...item });
   });
-  localPending.forEach(item => {
+  dbHistories.forEach(item => {
     const key = String(item.id || item.payment_history_id || '');
-    if (key && !combinedMap.has(key)) combinedMap.set(key, item);
+    if (key) combinedMap.set(key, { ...combinedMap.get(key), ...item });
   });
 
-  // 5. Filter out rejected payments and ensure association with exact Order ID
-  const validHistories = Array.from(combinedMap.values()).filter(h => {
+  // 5. Collect all history rows belonging strictly to this exact Order ID / Lead ID
+  const allOrderHistories = Array.from(combinedMap.values()).filter(h => {
     const hid = String(h.order_id || '').trim();
-    if (!hid) return false;
-    const isMatch = allPossibleIds.includes(hid);
-    if (!isMatch) return false;
+    return Boolean(hid) && exactMatchIds.includes(hid);
+  });
 
+  // Filter out rejected / cancelled payments
+  const validHistories = allOrderHistories.filter(h => {
     const histId = String(h.id || h.payment_history_id || '');
-    const isExplicitlyRejected = h.approval_status === 'Rejected' ||
+    const status = String(h.approval_status || '').trim();
+    const isExplicitlyRejected = status === 'Rejected' ||
+      status === 'Cancelled' ||
       rejectedIds.has(histId) ||
       (typeof h.notes === 'string' && (
         h.notes.includes('Rejected') ||
@@ -3040,7 +3035,7 @@ export const fetchAndResolveLatestPaymentData = async (
     return !isExplicitlyRejected;
   });
 
-  // 6. Identify payments by Payment Type
+  // 6. Identify payments by Payment Type from verified payment_history rows
   const advanceTransactions = validHistories.filter(h => {
     const type = String(h.payment_type || h.Payment_type || '').trim().toLowerCase();
     if (type === 'advance payment' || type === 'advance') return true;
@@ -3049,26 +3044,6 @@ export const fetchAndResolveLatestPaymentData = async (
   });
 
   let advanceAmount = advanceTransactions.reduce((sum, h) => sum + (Number(h.amount) || 0), 0);
-
-  // Fallback to order or payment record if no payment_history rows exist
-  if (advanceAmount === 0) {
-    const targetOrder = (allOrders || []).find((o: any) =>
-      (exactOrderId && o.order_id === exactOrderId) ||
-      (cleanLeadId && o.lead_id === cleanLeadId)
-    );
-    const targetPayment = (allPayments || []).find((p: any) =>
-      (exactOrderId && p.order_id === exactOrderId) ||
-      (cleanLeadId && p.lead_id === cleanLeadId)
-    );
-
-    if (targetOrder?.advance_received !== undefined && Number(targetOrder.advance_received) > 0) {
-      advanceAmount = Number(targetOrder.advance_received);
-    } else if (targetOrder?.advance_payment !== undefined && Number(targetOrder.advance_payment) > 0) {
-      advanceAmount = Number(targetOrder.advance_payment);
-    } else if (targetPayment?.advance_received !== undefined && Number(targetPayment.advance_received) > 0 && targetPayment.payment_status !== 'Rejected' && targetPayment.payment_status !== 'Cancelled') {
-      advanceAmount = Number(targetPayment.advance_received);
-    }
-  }
 
   // 7. Group other non-advance payments (e.g. Shoot Time / Event Date Payment, Final Payment)
   const otherTransactions = validHistories.filter(h => !advanceTransactions.includes(h));
@@ -3088,6 +3063,39 @@ export const fetchAndResolveLatestPaymentData = async (
     }
   });
 
+  // 8. Calculate total paid amount (Approved + Waiting for Approval, excluding Rejected)
+  let totalPaidAmount = validHistories.reduce((sum: number, h: any) => sum + (Number(h.amount) || 0), 0);
+
+  // Fallback ONLY when NO payment_history rows exist for this order at all
+  if (allOrderHistories.length === 0) {
+    const matchingOrders = (allOrders || []).filter((o: any) =>
+      (exactOrderId && o.order_id === exactOrderId) ||
+      (cleanLeadId && o.lead_id === cleanLeadId)
+    );
+    const targetOrder = matchingOrders.find((o: any) => o.status !== 'Cancelled' && o.order_status !== 'Cancelled') || matchingOrders[0];
+    const targetPayment = (allPayments || []).find((p: any) =>
+      (exactOrderId && p.order_id === exactOrderId) ||
+      (cleanLeadId && p.lead_id === cleanLeadId)
+    );
+
+    if (targetPayment && targetPayment.payment_status !== 'Rejected' && targetPayment.payment_status !== 'Cancelled') {
+      const payAdv = Number(targetPayment.advance_received) || 0;
+      const payFin = Number(targetPayment.final_payment_received) || 0;
+      const payAdd = Number(targetPayment.additional_received) || 0;
+      const orderAdv = Number(targetOrder?.advance_received || targetOrder?.advance_payment || 0);
+      advanceAmount = payAdv > 0 ? payAdv : (payFin === 0 && payAdd === 0 ? orderAdv : 0);
+      totalPaidAmount = advanceAmount + payFin + payAdd;
+      if (payFin > 0) otherGroups.set('Final Payment', (otherGroups.get('Final Payment') || 0) + payFin);
+      if (payAdd > 0) otherGroups.set('Additional Payment', (otherGroups.get('Additional Payment') || 0) + payAdd);
+    } else if (!targetPayment && targetOrder && targetOrder.status !== 'Cancelled' && targetOrder.order_status !== 'Cancelled') {
+      const ordAdv = Number(targetOrder.advance_received || targetOrder.advance_payment || 0);
+      if (ordAdv > 0) {
+        advanceAmount = ordAdv;
+        totalPaidAmount = ordAdv;
+      }
+    }
+  }
+
   const paymentsBreakdown: { label: string; amount: number }[] = [];
   if (advanceAmount > 0) {
     paymentsBreakdown.push({ label: 'Advance Payment', amount: advanceAmount });
@@ -3095,47 +3103,6 @@ export const fetchAndResolveLatestPaymentData = async (
   otherGroups.forEach((amount, label) => {
     paymentsBreakdown.push({ label, amount });
   });
-
-  // 8. Calculate total paid amount (Approved + Waiting for Approval, excluding Rejected)
-  const approvedHistories = validHistories.filter(h => h.approval_status === 'Approved');
-  const pendingApprovalHistories = validHistories.filter(h => h.approval_status === 'Waiting for Approval');
-
-  let approvedAmount = approvedHistories.reduce((sum: number, h: any) => sum + (Number(h.amount) || 0), 0);
-  let pendingApprovalAmount = pendingApprovalHistories.reduce((sum: number, h: any) => sum + (Number(h.amount) || 0), 0);
-
-  let totalPaidAmount = approvedAmount + pendingApprovalAmount;
-
-  // Fallback if no payment_history rows exist
-  if (validHistories.length === 0) {
-    const targetOrder = (allOrders || []).find((o: any) =>
-      (exactOrderId && o.order_id === exactOrderId) ||
-      (cleanLeadId && o.lead_id === cleanLeadId)
-    );
-    const targetPayment = (allPayments || []).find((p: any) =>
-      (exactOrderId && p.order_id === exactOrderId) ||
-      (cleanLeadId && p.lead_id === cleanLeadId)
-    );
-
-    if (targetPayment) {
-      if (targetPayment.payment_status === 'Waiting for Approval') {
-        pendingApprovalAmount = (Number(targetPayment.advance_received) || 0) + (Number(targetPayment.final_payment_received) || 0) + (Number(targetPayment.additional_received) || 0);
-      } else if (targetPayment.payment_status !== 'Rejected' && targetPayment.payment_status !== 'Cancelled') {
-        approvedAmount = (Number(targetPayment.advance_received) || 0) + (Number(targetPayment.final_payment_received) || 0) + (Number(targetPayment.additional_received) || 0);
-      }
-      totalPaidAmount = approvedAmount + pendingApprovalAmount;
-    }
-
-    if (totalPaidAmount === 0 && targetOrder) {
-      const adv = Number(targetOrder.advance_received || targetOrder.advance_payment || 0);
-      if (adv > 0) {
-        totalPaidAmount = adv;
-      }
-    }
-  }
-
-  if (advanceAmount > totalPaidAmount) {
-    totalPaidAmount = advanceAmount;
-  }
 
   // Resolve latest quotation amount
   let quotationAmount = 0;

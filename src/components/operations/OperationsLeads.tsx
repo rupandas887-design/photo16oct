@@ -13,6 +13,12 @@ import { ProjectDetailModal } from '../ProjectDetailModal';
 import { ViewDetailsModal } from './ViewDetailsModal';
 import { EquipmentSelectorDropdown, getCachedOrFetchEquipment } from './EquipmentSelectorDropdown';
 import { ListSortFilter, SortOrder, compareRecordsByDate, parseDateTimeToTimestamp, compareAlphanumeric } from '../ui/ListSortFilter';
+import {
+  buildEventSortLookupContext,
+  compareByUpcomingEventDate,
+  compareRecordsByEventDateOrder,
+  sortSubEventsChronologically,
+} from '../../utils/dateSortingAndFiltering';
 import { DateFilterInput } from '../ui/DateFilterInput';
 import { broadcastDropdownOpen } from '../ui/useDropdownCoordinator';
 import { withTimeout } from '../../utils/asyncTimeout';
@@ -42,6 +48,7 @@ import {
   resolveStorageUrl
 } from '../../utils';
 import { supabaseClient } from '../../supabaseClient';
+import { getErpAuthHeaders } from '../../utils/authHeaders';
 import { getCalculatedOrderStage, getStageRank } from '../../utils/orderStageCalculator';
 import { 
   buildInitialEventAllocations, 
@@ -180,17 +187,7 @@ export const getEventDateSortKey = (dateVal?: string | null | Date): string => {
 };
 
 export const sortEventsByDateAsc = (events: any[]): any[] => {
-  if (!Array.isArray(events)) return [];
-  return [...events].sort((a, b) => {
-    const keyA = getEventDateSortKey(a?.event_date);
-    const keyB = getEventDateSortKey(b?.event_date);
-    if (keyA !== keyB) {
-      return keyA.localeCompare(keyB);
-    }
-    const nameA = String(a?.event_name || a?.id || '');
-    const nameB = String(b?.event_name || b?.id || '');
-    return nameA.localeCompare(nameB);
-  });
+  return sortSubEventsChronologically(events);
 };
 
 export const sortEventsNewestFirst = (events: any[]): any[] => {
@@ -1091,7 +1088,12 @@ export const OperationsLeads: React.FC = () => {
   }, [assigningOrderId, orders]);
 
   const parentLeadInstance = useMemo(() => {
-    return activeOrderInstance ? (leads || []).find((l) => l.lead_id === activeOrderInstance.lead_id) : null;
+    if (!activeOrderInstance) return null;
+    return (
+      findLeadForOrder(activeOrderInstance, leads || []) ||
+      (leads || []).find((l) => l.lead_id === activeOrderInstance.lead_id) ||
+      null
+    );
   }, [activeOrderInstance, leads]);
 
   const dossierSalesStaff = useMemo(() => {
@@ -1783,7 +1785,10 @@ export const OperationsLeads: React.FC = () => {
   }, [equipment]);
 
   // 2. Pre-indexed equipment schedules from staffAssignments and operations
-  const equipmentScheduleIndex = useMemo(() => {
+  const buildEquipmentScheduleIndex = useCallback((
+    sourceAssignments: any[],
+    sourceOperations: any[]
+  ) => {
     const index = new Map<string, {
       orderId: string;
       leadId?: string;
@@ -1841,8 +1846,12 @@ export const OperationsLeads: React.FC = () => {
       index.get(clean)!.push(item);
     };
 
+    const sourceOpMap = sourceOperations === operations
+      ? opMap
+      : new Map((sourceOperations || []).map((o: any) => [o.order_id, o]));
+
     // 1. Staff Assignments
-    (staffAssignments || []).forEach(sa => {
+    (sourceAssignments || []).forEach(sa => {
       const assignStatus = (sa.assignment_status || '').toLowerCase();
       const taskStatus = ((sa as any).task_status || '').toLowerCase();
       if (completedStages.includes(assignStatus) || completedStages.includes(taskStatus)) return;
@@ -1850,7 +1859,7 @@ export const OperationsLeads: React.FC = () => {
       const relatedOrder = orderMap.get(sa.order_id);
       if (!relatedOrder || isCompletedEvent(relatedOrder)) return;
 
-      const op = opMap.get(relatedOrder.order_id);
+      const op = sourceOpMap.get(relatedOrder.order_id);
       if (op && ['completed', 'event completed', 'cancelled'].includes((op.event_status || '').toLowerCase())) return;
 
       const relatedLead = leadMap.get(relatedOrder.lead_id);
@@ -1911,7 +1920,7 @@ export const OperationsLeads: React.FC = () => {
     });
 
     // 2. Operations equipment kit
-    (operations || []).forEach(op => {
+    (sourceOperations || []).forEach(op => {
       if (!op.equipment_kit || !op.equipment_kit.trim()) return;
       if (['completed', 'event completed', 'cancelled'].includes((op.event_status || '').toLowerCase())) return;
       if (['equipment handover completed', 'returned', 'equipment returned'].includes((op.equipment_status || '').toLowerCase())) return;
@@ -1962,14 +1971,28 @@ export const OperationsLeads: React.FC = () => {
     });
 
     return index;
-  }, [staffAssignments, operations, leadEquipmentHistory, equipmentHandovers, orderMap, leadMap, opMap]);
+  }, [operations, leadEquipmentHistory, equipmentHandovers, orderMap, leadMap, opMap]);
+
+  const equipmentScheduleIndex = useMemo(
+    () => buildEquipmentScheduleIndex(staffAssignments, operations),
+    [buildEquipmentScheduleIndex, staffAssignments, operations]
+  );
 
   const checkEquipmentAvailability = useCallback((
     equipmentName: string, 
     currentOrderId?: string, 
     targetDate?: string,
     targetStartTime?: string,
-    targetEndTime?: string
+    targetEndTime?: string,
+    overrideScheduleIndex?: Map<string, {
+      orderId: string;
+      leadId?: string;
+      staffName: string;
+      eventName: string;
+      eventDate: string;
+      startTime: string;
+      endTime: string;
+    }[]>
   ): EquipmentAvailability => {
     const result: EquipmentAvailability = {
       isBusy: false,
@@ -1987,8 +2010,8 @@ export const OperationsLeads: React.FC = () => {
       return result;
     }
 
-    // 2. Lookup pre-indexed active schedules
-    const rawSchedules = equipmentScheduleIndex.get(cleanEqName);
+    // 2. Lookup pre-indexed active schedules (or fresh DB schedule override)
+    const rawSchedules = (overrideScheduleIndex || equipmentScheduleIndex).get(cleanEqName);
     if (!rawSchedules || rawSchedules.length === 0) {
       return result;
     }
@@ -2442,8 +2465,9 @@ export const OperationsLeads: React.FC = () => {
 
     const otherEventIds = new Set(
       allOrderEvents
-        .filter((_, idx) => idx !== evIdx)
-        .flatMap((oe, idx) => [
+        .map((oe, idx) => ({ oe, idx }))
+        .filter(({ idx }) => idx !== evIdx)
+        .flatMap(({ oe, idx }) => [
           String(oe.id || '').trim(),
           String(oe.event_id || '').trim(),
           `ev_${idx}`
@@ -2721,16 +2745,30 @@ export const OperationsLeads: React.FC = () => {
     leads
   ]);
 
+  const opsEventSortCtx = useMemo(() => {
+    const ctx = buildEventSortLookupContext({ orders, leads });
+    if (ctx.leadsByOrderId && Array.isArray(orders) && Array.isArray(leads) && leads.length > 0) {
+      for (const ord of orders) {
+        const oid = String(ord?.order_id || '').trim();
+        if (oid && !ctx.leadsByOrderId.has(oid)) {
+          const matchedLead = findLeadForOrder(ord, leads);
+          if (matchedLead) {
+            ctx.leadsByOrderId.set(oid, matchedLead);
+          }
+        }
+      }
+    }
+    return ctx;
+  }, [orders, leads]);
+
   // Sorted list implementation with 3-state column sorting (Order ID, Event Date, Reporting Time)
   const sortedOrders = useMemo(() => {
     const list = [...filteredOrders];
 
     if (!sortColumn) {
-      return list.sort((a, b) => {
-        const dateA = new Date(a.created_at).getTime();
-        const dateB = new Date(b.created_at).getTime();
-        return dateB - dateA; // Newest first
-      });
+      return list.sort((a, b) =>
+        compareRecordsByEventDateOrder(a, b, sortDateOrder, opsEventSortCtx)
+      );
     }
 
     return list.sort((a, b) => {
@@ -2748,7 +2786,7 @@ export const OperationsLeads: React.FC = () => {
         } else if (idB) {
           return sortDirection === 'asc' ? 1 : -1;
         }
-        return compareRecordsByDate(a, b, sortDateOrder);
+        return compareRecordsByEventDateOrder(a, b, sortDateOrder, opsEventSortCtx);
       }
 
       // 2. REPORTING DATE: Click 1 -> Oldest to Newest, Click 2 -> Newest to Oldest, Click 3 -> Reset
@@ -2765,14 +2803,12 @@ export const OperationsLeads: React.FC = () => {
         }
         if (tsA > 0) return -1;
         if (tsB > 0) return 1;
-        return compareRecordsByDate(a, b, sortDateOrder);
+        return compareRecordsByEventDateOrder(a, b, sortDateOrder, opsEventSortCtx);
       }
 
-
-
-      return compareRecordsByDate(a, b, sortDateOrder);
+      return compareRecordsByEventDateOrder(a, b, sortDateOrder, opsEventSortCtx);
     });
-  }, [filteredOrders, sortColumn, sortDirection, sortDateOrder, staffAssignments, leads, operations]);
+  }, [filteredOrders, sortColumn, sortDirection, sortDateOrder, staffAssignments, leads, operations, opsEventSortCtx]);
 
   useEffect(() => {
     const handler = (e: any) => {
@@ -2830,8 +2866,9 @@ export const OperationsLeads: React.FC = () => {
     // REQUIRED FIX: Do NOT pre-select any staff. Staff selection must always be blank.
     setActiveAssignments([]);
 
-    const targetLead = leads?.find(l => l.lead_id === order.lead_id);
-    const targetLeadPkgs = leadPackages?.filter(lp => lp.lead_id === order.lead_id) || [];
+    const targetLead = findLeadForOrder(order, leads || []) || leads?.find(l => l.lead_id === order.lead_id);
+    const resolvedTargetLeadId = targetLead?.lead_id || order.lead_id;
+    const targetLeadPkgs = leadPackages?.filter(lp => lp.lead_id === resolvedTargetLeadId) || [];
     
     // Calculate expected roles for loading
     const teamMembersConfig = extractTeamMembersConfig(targetLead, targetLeadPkgs);
@@ -2858,20 +2895,20 @@ export const OperationsLeads: React.FC = () => {
       videographer_assigned: '',
       drone_operator_assigned: '',
       assistant_assigned: '',
-      equipment_kit: isNewAssignment ? '' : (op?.equipment_kit || ''),
+      equipment_kit: op?.equipment_kit || '',
       reporting_time: order.reporting_time || op?.reporting_time || '08:00',
-      remarks: isNewAssignment ? '' : (op?.remarks || ''),
+      remarks: op?.remarks || '',
       event_status: 'Event Scheduled',
       current_stage: order.current_stage || 'Event Scheduled',
-      raw_footage_link: isNewAssignment ? '' : (rf?.server_path || ''),
+      raw_footage_link: rf?.server_path || '',
       event_date: order.event_date || op?.event_date || '',
       event_time: order.event_time || op?.event_time || ''
     });
     setAssigningOrderId(order.order_id);
     loadEquipment();
     
-    // Initialize selectedKits
-    const kits = isNewAssignment ? [] : parseEquipmentKit(op?.equipment_kit);
+    // Initialize selectedKits preserving any existing saved equipment on partial assignments
+    const kits = parseEquipmentKit(op?.equipment_kit);
     setSelectedKits(kits);
     setEquipmentSearchQuery('');
     setIsEquipmentDropdownOpen(false);
@@ -2919,6 +2956,58 @@ export const OperationsLeads: React.FC = () => {
       return;
     }
 
+    // Refresh active equipment bookings via authenticated backend proxy (with Supabase fallback) before validation
+    let liveScheduleIndex: typeof equipmentScheduleIndex | undefined;
+    try {
+      let freshSa: any[] | null = null;
+      let freshOps: any[] | null = null;
+      try {
+        const headers = await getErpAuthHeaders({ 'Content-Type': 'application/json' });
+        const [saRes, opsRes] = await withTimeout(
+          Promise.all([
+            fetch('/api/db/select', {
+              method: 'POST',
+              headers,
+              credentials: 'include',
+              body: JSON.stringify({ table: 'staff_assignments' })
+            }),
+            fetch('/api/db/select', {
+              method: 'POST',
+              headers,
+              credentials: 'include',
+              body: JSON.stringify({ table: 'operations' })
+            })
+          ]),
+          5000,
+          'Live equipment availability proxy check'
+        );
+        if (saRes.ok && opsRes.ok) {
+          const [saJson, opsJson] = await Promise.all([saRes.json(), opsRes.json()]);
+          if (saJson?.success && Array.isArray(saJson.data)) freshSa = saJson.data;
+          if (opsJson?.success && Array.isArray(opsJson.data)) freshOps = opsJson.data;
+        }
+      } catch (_) {}
+
+      if ((!freshSa || !freshOps) && supabaseClient) {
+        const [{ data: sbSa }, { data: sbOps }] = await withTimeout(
+          Promise.all([
+            supabaseClient.from('staff_assignments').select('*'),
+            supabaseClient.from('operations').select('*')
+          ]),
+          5000,
+          'Live equipment availability check'
+        );
+        if (Array.isArray(sbSa)) freshSa = sbSa;
+        if (Array.isArray(sbOps)) freshOps = sbOps;
+      }
+
+      if (Array.isArray(freshSa) && Array.isArray(freshOps)) {
+        liveScheduleIndex = buildEquipmentScheduleIndex(freshSa, freshOps);
+      }
+    } catch (liveEqErr) {
+      console.warn('[OperationsLeads] Live equipment fetch failed, using cached state:', liveEqErr);
+    }
+
     // Equipment Availability Validation for the current assignment
     for (const [evId, alloc] of Object.entries(eventAllocations)) {
       const staffList = (alloc as any).staff || [];
@@ -2935,17 +3024,20 @@ export const OperationsLeads: React.FC = () => {
           });
           if (found && (found.status === 'Under Maintenance' || found.status === 'Damaged' || found.status === 'Inactive' || found.status === 'Retired')) {
             alert(`Equipment "${kitName}" is currently ${found.status} in inventory.`);
+            isSavingRef.current = false;
             setIsSaving(false);
             return;
           }
           
           // Find the exact event to get its time
-          const ev = parentLeadInstance?.events?.find((e: any) => e.id === evId);
+          const ev = parentLeadInstance?.events?.find(
+            (e: any, idx: number) => String(e.id || e.event_id || `ev_${idx}`) === evId
+          );
           const tDate = ev?.event_date || assignForm.event_date;
           const tStart = ev?.event_start_time || ev?.reporting_time;
           const tEnd = ev?.event_end_time;
           
-          const availability = checkEquipmentAvailability(kitName, assigningOrderId, tDate, tStart, tEnd);
+          const availability = checkEquipmentAvailability(kitName, assigningOrderId, tDate, tStart, tEnd, liveScheduleIndex);
           if (availability.isBusy) {
             let conflictMsg = `⚠️ Cannot Assign "${kitName}"\n\nIt is currently busy / assigned to another active order during the requested time:\n${tDate || 'Unknown Date'} ${tStart || '?'} - ${tEnd || '?'}\n\n`;
             if (availability.conflicts && availability.conflicts.length > 0) {
@@ -2955,6 +3047,7 @@ export const OperationsLeads: React.FC = () => {
               });
             }
             alert(conflictMsg);
+            isSavingRef.current = false;
             setIsSaving(false);
             return;
           }
@@ -2979,10 +3072,14 @@ export const OperationsLeads: React.FC = () => {
 
        for (let index = 0; index < parentLeadInstance.events.length; index++) {
           const ev = parentLeadInstance.events[index];
-          const evId = ev.id || '';
+          const evId = String(ev.id || ev.event_id || `ev_${index}`);
           if (!evId) continue;
           
-          const allocStaff = eventAllocations[evId]?.staff || [];
+          const allocEntry =
+            eventAllocations[evId] ||
+            (ev.id ? eventAllocations[ev.id] : undefined) ||
+            (ev.event_id ? eventAllocations[ev.event_id] : undefined);
+          const allocStaff = allocEntry?.staff || [];
           const validAllocStaff = allocStaff.filter((s: any) => s.staff_name && s.staff_name.trim() !== '');
           
           const includedRoles = getEventRolesForEvent(ev, index, teamMembersConfig, totalEvents);
@@ -2991,12 +3088,13 @@ export const OperationsLeads: React.FC = () => {
             const tasksMap = new Map<string, { roleName: string; targetQty: number }>();
             includedRoles.forEach((roleStr: string) => {
               const { qty, text } = parseQtyAndText(roleStr);
-              const roleName = (text || roleStr).trim();
+              const roleName = (text || roleStr).replace(/[\uFEFF]+/g, '').trim();
               if (!roleName) return;
-              if (tasksMap.has(roleName)) {
-                tasksMap.get(roleName)!.targetQty += (qty || 1);
+              const roleKey = roleName.toLowerCase();
+              if (tasksMap.has(roleKey)) {
+                tasksMap.get(roleKey)!.targetQty += (qty || 1);
               } else {
-                tasksMap.set(roleName, { roleName, targetQty: qty || 1 });
+                tasksMap.set(roleKey, { roleName, targetQty: qty || 1 });
               }
             });
 
@@ -3032,6 +3130,8 @@ export const OperationsLeads: React.FC = () => {
                 setTimeout(() => el.classList.remove('ring-2', 'ring-red-500', 'ring-offset-2', 'ring-offset-zinc-950'), 3000);
               }
             }, 100);
+            isSavingRef.current = false;
+            setIsSaving(false);
             return;
           }
 
@@ -3058,6 +3158,8 @@ export const OperationsLeads: React.FC = () => {
                    setTimeout(() => el.classList.remove('ring-2', 'ring-red-500', 'ring-offset-2', 'ring-offset-zinc-950'), 3000);
                 }
               }, 100);
+              isSavingRef.current = false;
+              setIsSaving(false);
               return;
           }
        }
@@ -3080,14 +3182,19 @@ export const OperationsLeads: React.FC = () => {
         assignment_status?: string;
       }[] = [];
       Object.entries(eventAllocations).forEach(([evId, alloc]: [string, any]) => {
-        const evMatch = parentLeadInstance?.events?.find((e: any) => e.id === evId);
+        const foundEvIndex = parentLeadInstance?.events
+          ? parentLeadInstance.events.findIndex(
+              (e: any, idx: number) => String(e.id || e.event_id || `ev_${idx}`) === evId
+            )
+          : -1;
+        const evMatch = foundEvIndex >= 0 ? parentLeadInstance?.events?.[foundEvIndex] : undefined;
         const evName = evMatch?.event_name || evMatch?.event_type || '';
 
         if (alloc.staff && alloc.staff.length > 0) {
           alloc.staff.forEach((st: any, stIdx: number) => {
             if (st.staff_name && st.staff_name.trim() !== '') {
                const stSlotNum = Number(st.slot_number || (stIdx + 1));
-               const evIdx = parentLeadInstance?.events?.findIndex((e: any) => e.id === evId) || 0;
+               const evIdx = foundEvIndex >= 0 ? foundEvIndex : 0;
                const cleanRole = (st.staff_role || 'Staff').replace(/[\uFEFF]+/g, '').trim();
                const stRole = cleanRole + getEventRolePadding(evIdx, stSlotNum);
                const stAssignId = st.assignment_id || (st.id && !st.id.startsWith('slot_') ? st.id : generateDeterministicAssignmentId(assigningOrderId, evId, cleanRole, stSlotNum));
@@ -3151,9 +3258,35 @@ export const OperationsLeads: React.FC = () => {
       const finalAssignments = allAssignedStaff.length > 0 ? allAssignedStaff : activeAssignments;
 
       // RULE: ONCE A TASK HAS STARTED, ITS ASSIGNMENT MUST BE LOCKED.
-      // Re-verify against latest DB state and active memory assignments
+      // Re-verify against latest DB state via authenticated backend proxy (with Supabase fallback)
       let currentAssignmentsInDb = (staffAssignments || []).filter(sa => sa.order_id === assigningOrderId);
-      if (supabaseClient) {
+      let loadedLockCheckFromProxy = false;
+      try {
+        const lockHeaders = await getErpAuthHeaders({ 'Content-Type': 'application/json' });
+        const lockRes = await withTimeout(
+          fetch('/api/db/select', {
+            method: 'POST',
+            headers: lockHeaders,
+            credentials: 'include',
+            body: JSON.stringify({
+              table: 'staff_assignments',
+              matchColumn: 'order_id',
+              matchValue: assigningOrderId
+            })
+          }),
+          10000,
+          'Fetch staff assignments via proxy'
+        );
+        if (lockRes.ok) {
+          const lockJson = await lockRes.json();
+          if (lockJson?.success && Array.isArray(lockJson.data)) {
+            currentAssignmentsInDb = lockJson.data;
+            loadedLockCheckFromProxy = true;
+          }
+        }
+      } catch (_) {}
+
+      if (!loadedLockCheckFromProxy && supabaseClient) {
         try {
           const { data: dbData } = await withTimeout(
             supabaseClient
@@ -3623,7 +3756,13 @@ export const OperationsLeads: React.FC = () => {
 
                 {/* Sort Filter Button */}
                 <div className="md:col-span-2 flex items-center justify-start md:justify-end">
-                  <ListSortFilter value={sortDateOrder} onChange={setSortDateOrder} />
+                  <ListSortFilter
+                    value={sortDateOrder}
+                    onChange={(nextOrder) => {
+                      setSortDateOrder(nextOrder);
+                      setSortColumn(null);
+                    }}
+                  />
                 </div>
               </div>
 
@@ -3891,7 +4030,7 @@ export const OperationsLeads: React.FC = () => {
                     </td>
                     <td className="p-4 text-zinc-300 font-sans">
                       {(() => {
-                        const sorted = sortEventsNewestFirst(orderEvents);
+                        const sorted = sortEventsByDateAsc(orderEvents);
                         if (sorted.length === 0) return <span className="text-zinc-600 italic">—</span>;
 
                         return (
@@ -3910,7 +4049,7 @@ export const OperationsLeads: React.FC = () => {
                     </td>
                     <td className="p-4 font-mono text-zinc-300 text-xs">
                       {(() => {
-                        const sorted = sortEventsNewestFirst(orderEvents);
+                        const sorted = sortEventsByDateAsc(orderEvents);
                         if (sorted.length === 0) return <span className="text-zinc-600 italic">—</span>;
 
                         return (
@@ -3946,7 +4085,7 @@ export const OperationsLeads: React.FC = () => {
                     </td>
                     <td className="p-4 font-mono text-zinc-300 text-xs">
                       {(() => {
-                        const sorted = sortEventsNewestFirst(orderEvents);
+                        const sorted = sortEventsByDateAsc(orderEvents);
                         if (sorted.length === 0) return <span className="text-zinc-600 italic">—</span>;
 
                         return (
@@ -3966,7 +4105,7 @@ export const OperationsLeads: React.FC = () => {
                     </td>
                     <td className="p-4 font-mono text-zinc-300 text-xs">
                       {(() => {
-                        const sorted = sortEventsNewestFirst(orderEvents);
+                        const sorted = sortEventsByDateAsc(orderEvents);
                         if (sorted.length === 0) return <span className="text-zinc-600 italic">—</span>;
 
                         return (
@@ -3986,7 +4125,7 @@ export const OperationsLeads: React.FC = () => {
                     </td>
                     <td className="p-4 text-xs font-mono text-zinc-300">
                       {(() => {
-                        const sorted = sortEventsNewestFirst(orderEvents);
+                        const sorted = sortEventsByDateAsc(orderEvents);
                         if (sorted.length === 0) {
                           const assignedStaffNames = getAssignedStaffNamesForOrder(ord);
                           const count = assignedStaffNames.length;
@@ -4019,8 +4158,11 @@ export const OperationsLeads: React.FC = () => {
                         return (
                           <div className="flex flex-col gap-1 items-start">
                             {sorted.map((ev, evIdx) => {
-                              const evId = String(ev.id || ev.event_id || `ev_${evIdx}`);
-                              const staffList = getStaffMembersForEvent(ord, ev, evIdx, sorted);
+                              const origIdx = allOrderEvents.indexOf(ev) >= 0
+                                ? allOrderEvents.indexOf(ev)
+                                : (orderEvents.indexOf(ev) >= 0 ? orderEvents.indexOf(ev) : evIdx);
+                              const evId = String(ev.id || ev.event_id || `ev_${origIdx}`);
+                              const staffList = getStaffMembersForEvent(ord, ev, origIdx, allOrderEvents);
                               const count = staffList.length;
 
                               return (
@@ -4253,7 +4395,8 @@ export const OperationsLeads: React.FC = () => {
                             actionItems.push({
                               label: 'VIEW/ADD NOTE',
                               onClick: () => {
-                                setNoteModalLeadId(ord.lead_id);
+                                const resolvedNoteLeadId = ord.lead_id || findLeadForOrder(ord, leads || [])?.lead_id || '';
+                                setNoteModalLeadId(resolvedNoteLeadId);
                                 setNoteModalOrderId(ord.order_id);
                                 setNoteModalCustomerName(ord.customer_name || '');
                                 setNoteModalOpen(true);
@@ -4429,22 +4572,18 @@ export const OperationsLeads: React.FC = () => {
                 {(() => {
                   const targetLeadPkgs = leadPackages?.filter(lp => lp.lead_id === parentLeadInstance?.lead_id) || [];
                   const teamMembersConfig = extractTeamMembersConfig(parentLeadInstance, targetLeadPkgs);
-                  const totalEvents = parentLeadInstance?.events?.length || 1;
-
-                  const rawEvents = parentLeadInstance?.events || [];
-                  const sortedEventsWithMeta = rawEvents.map((ev, originalIndex) => ({ ev, originalIndex }))
-                    .sort((a, b) => {
-                      const tA = parseEventDateTimeToTimestamp(
-                        a.ev.event_date || a.ev.start_date || a.ev.eventDate || a.ev.date,
-                        a.ev.event_start_time || a.ev.event_time || a.ev.start_time || a.ev.eventStartTime || a.ev.time
-                      );
-                      const tB = parseEventDateTimeToTimestamp(
-                        b.ev.event_date || b.ev.start_date || b.ev.eventDate || b.ev.date,
-                        b.ev.event_start_time || b.ev.event_time || b.ev.start_time || b.ev.eventStartTime || b.ev.time
-                      );
-                      if (tA !== tB) return tB - tA; // Newest first
-                      return a.originalIndex - b.originalIndex;
-                    });
+                  const rawEvents =
+                    parentLeadInstance?.events && Array.isArray(parentLeadInstance.events) && parentLeadInstance.events.length > 0
+                      ? parentLeadInstance.events
+                      : activeOrderInstance
+                      ? getOrderEventsList(activeOrderInstance, parentLeadInstance || undefined)
+                      : [];
+                  const totalEvents = rawEvents.length || 1;
+                  const sortedEventsOrdered = sortEventsByDateAsc(rawEvents);
+                  const sortedEventsWithMeta = sortedEventsOrdered.map((ev, idx) => {
+                    const originalIndex = rawEvents.indexOf(ev) >= 0 ? rawEvents.indexOf(ev) : idx;
+                    return { ev, originalIndex };
+                  });
 
                   return sortedEventsWithMeta.map(({ ev, originalIndex }, displayIndex) => {
                     const evId = String(ev.id || ev.event_id || `ev_${originalIndex}`);
@@ -5443,14 +5582,14 @@ export const OperationsLeads: React.FC = () => {
                                      }
                                    });
                                  });
-                                 // Sort chronologically by date
-                                 staffEvents.sort((a, b) => {
-                                   const dateA = new Date(a.dateValue).getTime();
-                                   const dateB = new Date(b.dateValue).getTime();
-                                   if (isNaN(dateA)) return 1;
-                                   if (isNaN(dateB)) return -1;
-                                   return dateA - dateB;
-                                 });
+                                 // Sort staff's assigned events nearest-upcoming-first (Today -> Tomorrow -> Future ASC, Past DESC, null at bottom)
+                                 staffEvents.sort((a, b) =>
+                                   compareByUpcomingEventDate(
+                                     { event_date: a.dateValue, events: a.event ? [a.event] : undefined, order_id: a.order?.order_id, lead_id: a.lead?.lead_id },
+                                     { event_date: b.dateValue, events: b.event ? [b.event] : undefined, order_id: b.order?.order_id, lead_id: b.lead?.lead_id },
+                                     opsEventSortCtx
+                                   )
+                                 );
 
                                  // Compare current scheduling event's time coordinates with existing assignments
                                  const currentEvDate = allocation.reporting_date || ev.event_date;
@@ -6422,21 +6561,23 @@ export const OperationsLeads: React.FC = () => {
             setViewingStaffEventId(null);
           };
 
-          // Resolve events strictly per order/lead
+          // Resolve events strictly per order/lead in ascending chronological order
           const allOrderEvs = getOrderEventsList(ord, ordLead);
-          const resolvedEvents = sortEventsNewestFirst(allOrderEvs);
+          const resolvedEvents = sortEventsByDateAsc(allOrderEvs);
 
           // Strictly filter to the selected event if an event count was clicked
           const isMatchEvent = (ev: any, evIdx: number) => {
             if (!viewingStaffEventId) return true;
             const target = viewingStaffEventId.trim();
-            const evId = String(ev.id || ev.event_id || `ev_${evIdx}`).trim();
+            const origIdx = allOrderEvs.indexOf(ev) >= 0 ? allOrderEvs.indexOf(ev) : evIdx;
+            const evId = String(ev.id || ev.event_id || `ev_${origIdx}`).trim();
             const rawId = ev.id ? String(ev.id).trim() : '';
             const rawEvId = ev.event_id ? String(ev.event_id).trim() : '';
             return (
               evId === target ||
               rawId === target ||
               rawEvId === target ||
+              `ev_${origIdx}` === target ||
               `ev_${evIdx}` === target ||
               evId.toLowerCase() === target.toLowerCase() ||
               rawId.toLowerCase() === target.toLowerCase() ||
@@ -6454,16 +6595,19 @@ export const OperationsLeads: React.FC = () => {
 
           // Strictly build event groups mapped by event ID
           const eventGroups = eventsToDisplay.map((ev: any, displayIdx: number) => {
-            const originalEvIdx = resolvedEvents.indexOf(ev) >= 0 ? resolvedEvents.indexOf(ev) : displayIdx;
+            const originalEvIdx = allOrderEvs.indexOf(ev) >= 0
+              ? allOrderEvs.indexOf(ev)
+              : (resolvedEvents.indexOf(ev) >= 0 ? resolvedEvents.indexOf(ev) : displayIdx);
             const evId = String(ev.id || ev.event_id || `ev_${originalEvIdx}`).trim();
             const eventName = ev.event_name || ev.event_type || ord.event_type || `Event ${originalEvIdx + 1}`;
             const eventDate = ev.event_date || ord.event_date || '';
 
             // Collect IDs of other events to strictly prevent cross-event staff leakage
             const otherEventIds = new Set(
-              resolvedEvents
-                .filter((_, oIdx) => oIdx !== originalEvIdx)
-                .flatMap((oe, oIdx) => [
+              allOrderEvs
+                .map((oe, oIdx) => ({ oe, oIdx }))
+                .filter(({ oIdx }) => oIdx !== originalEvIdx)
+                .flatMap(({ oe, oIdx }) => [
                   String(oe.id || '').trim(),
                   String(oe.event_id || '').trim(),
                   `ev_${oIdx}`
@@ -7230,7 +7374,7 @@ export const OperationsLeads: React.FC = () => {
             </div>
 
             <div className="p-4 sm:p-5 overflow-y-auto space-y-2.5 max-h-[60vh]">
-              {sortEventsNewestFirst(viewingEventCategoriesModal.events).map((ev: any, idx: number) => {
+              {sortEventsByDateAsc(viewingEventCategoriesModal.events).map((ev: any, idx: number) => {
                 const typeName = (ev.event_type || ev.event_name || `Event ${idx + 1}`).trim();
                 return (
                   <div 
@@ -7297,7 +7441,7 @@ export const OperationsLeads: React.FC = () => {
             </div>
 
             <div className="p-4 sm:p-5 overflow-y-auto space-y-3 max-h-[60vh]">
-              {sortEventsNewestFirst(viewingLocationsModal.events).map((ev: any, idx: number) => {
+              {sortEventsByDateAsc(viewingLocationsModal.events).map((ev: any, idx: number) => {
                 const rawName = (ev.event_name || '').trim();
                 let eventLabel = `Event ${idx + 1}`;
                 if (rawName) {
@@ -7397,7 +7541,7 @@ export const OperationsLeads: React.FC = () => {
             </div>
 
             <div className="p-4 sm:p-5 overflow-y-auto space-y-3 max-h-[60vh]">
-              {sortEventsNewestFirst(viewingDatesModal.events).map((ev: any, idx: number) => {
+              {sortEventsByDateAsc(viewingDatesModal.events).map((ev: any, idx: number) => {
                 const rawName = (ev.event_name || '').trim();
                 let eventLabel = `Event ${idx + 1}`;
                 if (rawName) {

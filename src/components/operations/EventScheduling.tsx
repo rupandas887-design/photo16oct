@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { useRole } from '../RoleContext';
 import { 
   Calendar, Clock, User, Compass, Server, MapPin, AlertCircle, RefreshCw, CheckCircle2
@@ -6,9 +6,10 @@ import {
 import { CurrentStage } from '../../types';
 import { formatDateDDMMYY, formatTime12Hour, convertTimeToDbFormat } from '../../utils';
 import { ReportingTimeSelector } from './ReportingTimeSelector';
+import { buildEventSortLookupContext, compareByUpcomingEventDate } from '../../utils/dateSortingAndFiltering';
 
 export const EventScheduling: React.FC = () => {
-  const { currentRole, orders, operations, assignOperations } = useRole();
+  const { currentRole, orders, leads, operations, assignOperations } = useRole();
   const canEdit = currentRole === 'Operations Team' || currentRole === 'Business Owner';
 
   // Toggle state
@@ -20,11 +21,20 @@ export const EventScheduling: React.FC = () => {
     return operations.find((o) => o.order_id === orderId);
   };
 
-  // Only show active orders that have been assigned crew or are in operations workflow
-  const scheduledEvents = orders.filter(o => {
-    const isAvailableStage = ['Operations Assigned', 'Assigned Crew', 'Event Scheduled', 'Event Started', 'Event Ended', 'Footage Handover', 'Event Completed'].includes(o.current_stage);
-    return isAvailableStage && o.current_stage !== 'Closed' && o.current_stage !== 'Verified Footage' && o.current_stage !== 'Footage Handover Verified';
-  });
+  const sortCtx = useMemo(
+    () => buildEventSortLookupContext({ orders, leads }),
+    [orders, leads]
+  );
+
+  // Only show active orders that have been assigned crew or are in operations workflow, sorted nearest-upcoming-first
+  const scheduledEvents = useMemo(() => {
+    return orders
+      .filter((o) => {
+        const isAvailableStage = ['Operations Assigned', 'Assigned Crew', 'Event Scheduled', 'Event Started', 'Event Ended', 'Footage Handover', 'Event Completed'].includes(o.current_stage);
+        return isAvailableStage && o.current_stage !== 'Closed' && o.current_stage !== 'Verified Footage' && o.current_stage !== 'Footage Handover Verified';
+      })
+      .sort((a, b) => compareByUpcomingEventDate(a, b, sortCtx));
+  }, [orders, sortCtx]);
 
   const handleUpdateSchedule = async (orderId: string) => {
     if (!canEdit) return;

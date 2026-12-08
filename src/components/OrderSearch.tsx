@@ -1,13 +1,19 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import { useRole } from './RoleContext';
 import { 
-  Search, ShieldAlert, Key, Landmark, HelpCircle, MapPin, Calendar, Clock, DollarSign, Camera, FileCheck, Trash2
+  Search, ShieldAlert, Key, Landmark, HelpCircle, MapPin, Calendar, Clock, DollarSign, Camera, FileCheck, Trash2, X
 } from 'lucide-react';
 import { formatINR, formatIndianPhoneNumber, formatTime12Hour } from '../utils';
+import { buildEventSortLookupContext, compareByUpcomingEventDate } from '../utils/dateSortingAndFiltering';
 
 export const OrderSearch: React.FC = () => {
   const { leads, orders, operations, production, payments, rawFootage, deleteLead, deleteOrder } = useRole();
   const [searchQuery, setSearchQuery] = useState('');
+
+  const sortCtx = useMemo(
+    () => buildEventSortLookupContext({ leads, orders }),
+    [leads, orders]
+  );
 
   // Search logic covering Lead ID, Order ID, Customer Name, Mobile Number
   const performSearch = () => {
@@ -15,17 +21,19 @@ export const OrderSearch: React.FC = () => {
 
     const query = searchQuery.toLowerCase().trim();
 
-    return leads.filter((ld) => {
-      // Find order linked to this lead
-      const ord = orders.find((o) => o.lead_id === ld.lead_id);
-      
-      const matchLeadId = ld.lead_id.toLowerCase().includes(query);
-      const matchOrderId = ord ? ord.order_id.toLowerCase().includes(query) : false;
-      const matchCustomer = ld.customer_name.toLowerCase().includes(query);
-      const matchMobile = ld.mobile.includes(query);
+    return leads
+      .filter((ld) => {
+        // Find order linked to this lead
+        const ord = orders.find((o) => o.lead_id === ld.lead_id);
+        
+        const matchLeadId = ld.lead_id.toLowerCase().includes(query);
+        const matchOrderId = ord ? ord.order_id.toLowerCase().includes(query) : false;
+        const matchCustomer = ld.customer_name.toLowerCase().includes(query);
+        const matchMobile = ld.mobile.includes(query);
 
-      return matchLeadId || matchOrderId || matchCustomer || matchMobile;
-    });
+        return matchLeadId || matchOrderId || matchCustomer || matchMobile;
+      })
+      .sort((a, b) => compareByUpcomingEventDate(a, b, sortCtx));
   };
 
   const results = performSearch();

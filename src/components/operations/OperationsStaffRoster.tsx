@@ -1,7 +1,6 @@
-import React, { useState, useMemo, useEffect, useRef } from 'react';
+import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import { useRole } from '../RoleContext';
 import { 
-  FileText, 
   Calendar, 
   CheckCircle2, 
   Clock, 
@@ -9,7 +8,6 @@ import {
   ExternalLink, 
   X, 
   Search, 
-  ArrowLeft, 
   Layers, 
   Camera,
   Package,
@@ -17,15 +15,28 @@ import {
   CheckCircle,
   Filter,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Loader2,
   AlertCircle,
   Users,
-  Phone,
-  Mail,
   RefreshCw,
-  UserCheck
+  MapPin
 } from 'lucide-react';
 import { formatDateDDMMYY, formatTime12Hour, resolveStorageUrl } from '../../utils';
+import {
+  UploadStageType,
+  EventProofImage,
+  CategorizedProofsResult,
+  OperationsReportEvent,
+  StaffEventDataset,
+  buildOperationsEventsDataset,
+  filterEventsForStaffMember,
+  fetchFreshStaffEventDataset,
+  doesCandidateMatchStaff,
+  normalizeStaffName,
+  stripInvisibleChars
+} from './staffRosterEventLookup';
 
 export type OperationsReportDateFilter = 'This Month' | 'Last Month' | 'Last 3 Months' | 'Custom Date' | null;
 
@@ -151,52 +162,12 @@ interface OperationsStaffReportProps {
   onBack?: () => void;
 }
 
-export type UploadStageType = 'equipment_received' | 'event_start' | 'event_end';
-
-export interface EventProofImage {
-  id: string;
-  url: string;
-  title: string;
-  uploadType: UploadStageType;
-  uploadedDate: string;
-  uploadedTime: string;
-  rawTimestamp?: string;
-}
-
-export interface CategorizedProofsResult {
-  equipmentReceivedProofs: EventProofImage[];
-  eventStartProofs: EventProofImage[];
-  eventEndProofs: EventProofImage[];
-  allProofs: EventProofImage[];
-}
-
-export interface OperationsReportEvent {
-  key: string;
-  assignmentId: string;
-  orderId: string;
-  leadId: string;
-  eventId: string;
-  eventName?: string;
-  customerName: string;
-  customerMobile: string;
-  eventCategory: string; // ONLY the Event Type
-  reportingDate: string; // Formatted date e.g. "19 Sep 2026" or "—"
-  rawReportingDate: string;
-  reportingTime: string; // Formatted time e.g. "09:30 AM" or "—"
-  rawReportingTime: string;
-  proofs: EventProofImage[];
-  equipmentReceivedProofs: EventProofImage[];
-  eventStartProofs: EventProofImage[];
-  eventEndProofs: EventProofImage[];
-  isCompleted: boolean;
-  eventCompleteDate: string; // Formatted date e.g. "19 Sep 2026" or "Not Completed"
-  currentStatus: string;
-  venue: string;
-  staffName?: string;
-  staffId?: string;
-  staffRole?: string;
-  staffMobile?: string;
-}
+export type {
+  UploadStageType,
+  EventProofImage,
+  CategorizedProofsResult,
+  OperationsReportEvent
+};
 
 interface ReportProofCardProps {
   proof: EventProofImage;
@@ -315,7 +286,7 @@ const ReportProofZoomModal: React.FC<{
 
   return (
     <div 
-      className="fixed inset-0 bg-black/90 backdrop-blur-md z-[60] flex items-center justify-center p-4 animate-in fade-in duration-200"
+      className="fixed inset-0 bg-black/90 backdrop-blur-md z-[70] pointer-events-auto flex items-center justify-center p-4 animate-in fade-in duration-200"
       onClick={onClose}
     >
       <div 
@@ -405,52 +376,69 @@ const ReportProofZoomModal: React.FC<{
   );
 };
 
-export const OperationsStaffReport: React.FC<OperationsStaffReportProps> = ({ onBack }) => {
+const MODAL_EVENTS_PAGE_SIZE = 25;
+
+const isEventInProgress = (ev: OperationsReportEvent): boolean => {
+  if (ev.isCompleted) return false;
+  const lower = ev.currentStatus.toLowerCase();
+  return (
+    ev.proofs.length > 0 ||
+    ['event started', 'in progress', 'started', 'equipment received'].includes(lower) ||
+    lower.includes('started') ||
+    lower.includes('in progress')
+  );
+};
+
+export const OperationsStaffReport: React.FC<OperationsStaffReportProps> = () => {
   const { 
     currentUser, 
     staff, 
-    leads, 
-    orders, 
+    leads,
+    allLeads,
+    orders,
+    allOrders,
+    operations,
     staffAssignments, 
     leadEquipmentHistory,
     refreshData
   } = useRole();
 
   // Resolve logged-in operations staff member (if logged in as an individual crew member)
-  const staffMember = (staff || []).find(s => 
+  const staffMember = (staff || []).find((s) => 
     (s.staff_id && currentUser?.id && s.staff_id === currentUser.id) ||
     (s.id && currentUser?.id && s.id === currentUser.id) ||
     (s.mobile && currentUser?.mobile && s.mobile === currentUser.mobile) || 
     (s.email && currentUser?.email && s.email.toLowerCase() === currentUser.email.toLowerCase())
   );
-  const isIndividualCrewMember = (currentUser?.role === 'Operation Staff' || (currentUser?.role as string) === 'Operations Staff') && !!staffMember;
-  const staffName = staffMember?.name || currentUser?.name || 'Operations Staff';
-  const staffId = staffMember?.staff_id || staffMember?.id || currentUser?.id || '';
+  const isIndividualCrewMember =
+    (currentUser?.role === 'Operation Staff' || (currentUser?.role as string) === 'Operations Staff') &&
+    !!staffMember;
 
-  // Selected staff state: 'all' to view whole roster, or a specific staff_id
+  // Selected staff state: 'all' to view whole roster summary, or a specific staff_id / name
   const [selectedStaffId, setSelectedStaffId] = useState<string>(
-    isIndividualCrewMember ? (staffMember?.staff_id || staffMember?.id || 'all') : 'all'
+    isIndividualCrewMember
+      ? stripInvisibleChars(staffMember?.staff_id || staffMember?.id || staffMember?.name) || 'all'
+      : 'all'
   );
   const [staffSearchQuery, setStaffSearchQuery] = useState('');
   const [staffStatusFilter, setStaffStatusFilter] = useState<'All' | 'Active' | 'Inactive'>('All');
   const [isRefreshing, setIsRefreshing] = useState(false);
 
-  const handleRefresh = async () => {
-    setIsRefreshing(true);
-    try {
-      if (refreshData) await refreshData();
-    } catch (e) {
-      console.warn('[OperationsStaffRoster] refresh error:', e);
-    } finally {
-      setIsRefreshing(false);
-    }
-  };
+  // Paginated dataset fetched from Supabase (prevents 1,000-row truncation & joins lead_events)
+  const [paginatedDataset, setPaginatedDataset] = useState<StaffEventDataset | null>(null);
 
-  // Local states
+  // Staff Assigned Events Modal state (opened by clicking "View Events")
+  const [eventsModalStaff, setEventsModalStaff] = useState<any | null>(null);
+  const [isLoadingStaffEvents, setIsLoadingStaffEvents] = useState(false);
+  const [eventsModalPage, setEventsModalPage] = useState(1);
+  const [showAllModalPages, setShowAllModalPages] = useState(false);
+  const fetchRequestIdRef = useRef(0);
+
+  // Modal filter states
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'completed' | 'in_progress' | 'not_started'>('all');
 
-  // Date Filter state
+  // Date Filter state inside Staff Assigned Events Modal
   const [isFilterOpen, setIsFilterOpen] = useState(false);
   const [activeFilterType, setActiveFilterType] = useState<OperationsReportDateFilter>(null);
   const [selectedOption, setSelectedOption] = useState<OperationsReportDateFilter>(null);
@@ -459,7 +447,7 @@ export const OperationsStaffReport: React.FC<OperationsStaffReportProps> = ({ on
   const [appliedDateRange, setAppliedDateRange] = useState<{ start: string; end: string } | null>(null);
   const filterRef = useRef<HTMLDivElement>(null);
 
-  // Modals state: Only proof modal for this specific assigned event
+  // Proof modals state
   const [selectedProofEvent, setSelectedProofEvent] = useState<OperationsReportEvent | null>(null);
   const [activeProofTab, setActiveProofTab] = useState<'all' | UploadStageType>('all');
   const [previewImage, setPreviewImage] = useState<{
@@ -472,6 +460,148 @@ export const OperationsStaffReport: React.FC<OperationsStaffReportProps> = ({ on
   const openProofModal = (eventItem: OperationsReportEvent, initialTab: 'all' | UploadStageType = 'all') => {
     setSelectedProofEvent(eventItem);
     setActiveProofTab(initialTab);
+  };
+
+  // Base context dataset from RoleContext
+  const contextDataset = useMemo<StaffEventDataset>(() => {
+    const resolvedLeads = allLeads && allLeads.length > 0 ? allLeads : leads || [];
+    const resolvedOrders = allOrders && allOrders.length > 0 ? allOrders : orders || [];
+    return {
+      staffAssignments: staffAssignments || [],
+      leadEvents: [],
+      orders: resolvedOrders,
+      leads: resolvedLeads,
+      operations: operations || [],
+      leadEquipmentHistory: leadEquipmentHistory || []
+    };
+  }, [allLeads, leads, allOrders, orders, operations, staffAssignments, leadEquipmentHistory]);
+
+  const contextDatasetRef = useRef(contextDataset);
+  contextDatasetRef.current = contextDataset;
+
+  // Merge paginated Supabase dataset (>1,000 rows + lead_events) with live RoleContext updates
+  const effectiveDataset = useMemo<StaffEventDataset>(() => {
+    if (!paginatedDataset) return contextDataset;
+
+    const mergeByKey = (primary: any[], live: any[], getKey: (r: any, i: number) => string) => {
+      const map = new Map<string, any>();
+      (primary || []).forEach((r, i) => {
+        if (r) map.set(getKey(r, i), r);
+      });
+      (live || []).forEach((r, i) => {
+        if (r) map.set(getKey(r, i), r);
+      });
+      return Array.from(map.values());
+    };
+
+    return {
+      staffAssignments: mergeByKey(
+        paginatedDataset.staffAssignments,
+        contextDataset.staffAssignments,
+        (r, i) => String(r.assignment_id || `${r.order_id}_${r.event_id}_${r.staff_id}_${i}`)
+      ),
+      leadEvents: paginatedDataset.leadEvents,
+      orders: mergeByKey(
+        paginatedDataset.orders,
+        contextDataset.orders,
+        (r, i) => String(r.order_id || r.id || i)
+      ),
+      leads: mergeByKey(
+        paginatedDataset.leads,
+        contextDataset.leads,
+        (r, i) => String(r.lead_id || i)
+      ),
+      operations: mergeByKey(
+        paginatedDataset.operations,
+        contextDataset.operations,
+        (r, i) => String(r.operation_id || r.order_id || i)
+      ),
+      leadEquipmentHistory: mergeByKey(
+        paginatedDataset.leadEquipmentHistory,
+        contextDataset.leadEquipmentHistory,
+        (r, i) => String(r.id || `${r.order_id}_${r.returned_at}_${i}`)
+      )
+    };
+  }, [paginatedDataset, contextDataset]);
+
+  // Background initial paginated load so roster counts match multi-event & >1,000-row data
+  useEffect(() => {
+    let cancelled = false;
+    fetchFreshStaffEventDataset(contextDatasetRef.current)
+      .then((fresh) => {
+        if (!cancelled) {
+          setPaginatedDataset(fresh);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleClearFilter = useCallback(() => {
+    setActiveFilterType(null);
+    setSelectedOption(null);
+    setCustomStartDate('');
+    setCustomEndDate('');
+    setAppliedDateRange(null);
+    setIsFilterOpen(false);
+  }, []);
+
+  const resetModalFilters = useCallback(() => {
+    setSearchQuery('');
+    setStatusFilter('all');
+    handleClearFilter();
+    setEventsModalPage(1);
+    setShowAllModalPages(false);
+  }, [handleClearFilter]);
+
+  // Triggered when "View Events" button (or Assigned Events count badge) is clicked
+  const handleViewStaffEvents = useCallback(
+    async (targetStaff: any, options?: { preserveFilters?: boolean }) => {
+      if (!targetStaff) return;
+      const stableKey =
+        stripInvisibleChars(targetStaff.staff_id || targetStaff.id) ||
+        stripInvisibleChars(targetStaff.name) ||
+        'all';
+
+      setSelectedStaffId(stableKey);
+      setEventsModalStaff(targetStaff);
+      if (!options?.preserveFilters) {
+        resetModalFilters();
+      }
+
+      const reqId = ++fetchRequestIdRef.current;
+      setIsLoadingStaffEvents(true);
+      try {
+        const fresh = await fetchFreshStaffEventDataset(contextDatasetRef.current, targetStaff);
+        if (fetchRequestIdRef.current === reqId) {
+          setPaginatedDataset(fresh);
+        }
+      } catch (err) {
+        console.warn('[OperationsStaffRoster] Failed to fetch paginated staff events:', err);
+      } finally {
+        if (fetchRequestIdRef.current === reqId) {
+          setIsLoadingStaffEvents(false);
+        }
+      }
+    },
+    [resetModalFilters]
+  );
+
+  const handleRefresh = async () => {
+    setIsRefreshing(true);
+    try {
+      const [, fresh] = await Promise.all([
+        refreshData ? refreshData().catch(() => {}) : Promise.resolve(),
+        fetchFreshStaffEventDataset(contextDatasetRef.current, eventsModalStaff || undefined)
+      ]);
+      setPaginatedDataset(fresh);
+    } catch (e) {
+      console.warn('[OperationsStaffRoster] refresh error:', e);
+    } finally {
+      setIsRefreshing(false);
+    }
   };
 
   // Close filter dropdown on click outside or when another dropdown opens
@@ -504,7 +634,7 @@ export const OperationsStaffReport: React.FC<OperationsStaffReportProps> = ({ on
     };
   }, [isFilterOpen]);
 
-  // Close modals on Escape key
+  // Close modals on Escape key in strict stack order
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -514,12 +644,19 @@ export const OperationsStaffReport: React.FC<OperationsStaffReportProps> = ({ on
           setSelectedProofEvent(null);
         } else if (isFilterOpen) {
           setIsFilterOpen(false);
+        } else if (eventsModalStaff) {
+          setEventsModalStaff(null);
         }
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [previewImage, selectedProofEvent, isFilterOpen]);
+  }, [previewImage, selectedProofEvent, isFilterOpen, eventsModalStaff]);
+
+  // Reset modal page to 1 whenever search, status, or date filters change
+  useEffect(() => {
+    setEventsModalPage(1);
+  }, [searchQuery, statusFilter, appliedDateRange]);
 
   // Date filter actions
   const handleSelectPreset = (preset: 'This Month' | 'Last Month' | 'Last 3 Months') => {
@@ -541,876 +678,41 @@ export const OperationsStaffReport: React.FC<OperationsStaffReportProps> = ({ on
     }
   };
 
-  const handleClearFilter = () => {
-    setActiveFilterType(null);
-    setSelectedOption(null);
-    setCustomStartDate('');
-    setCustomEndDate('');
-    setAppliedDateRange(null);
-    setIsFilterOpen(false);
-  };
-
-  // Clean Order ID helper: returns strictly clean Order ID, never UUIDs or internal IDs
-  const getCleanOrderId = (rawOrderId?: string, leadId?: string): string => {
-    const val = (rawOrderId || '').trim();
-    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val);
-    const isEdr = /^EDR-/i.test(val);
-
-    // If it's already a clean order ID (not UUID, not EDR, not LD-)
-    if (val && !isUuid && !isEdr && !/^LD-/i.test(val)) {
-      return val;
-    }
-
-    if (val && (isUuid || isEdr || /^LD-/i.test(val))) {
-      const matched = (orders || []).find(o => 
-        o.order_id === val || 
-        o.id === val || 
-        (leadId && o.lead_id === leadId) || 
-        (val.startsWith('LD-') && o.lead_id === val)
-      );
-      if (matched?.order_id && !/^[0-9a-f]{8}-/i.test(matched.order_id) && !/^EDR-/i.test(matched.order_id)) {
-        return matched.order_id;
-      }
-      if (/^LD-/i.test(val)) {
-        return `OR-${val.replace(/^LD-?/i, '')}`;
-      }
-    }
-
-    if (leadId) {
-      const matched = (orders || []).find(o => o.lead_id === leadId);
-      if (matched?.order_id && !/^[0-9a-f]{8}-/i.test(matched.order_id) && !/^EDR-/i.test(matched.order_id)) {
-        return matched.order_id;
-      }
-      return `OR-${leadId.replace(/^LD-?/i, '')}`;
-    }
-
-    return (val && !isUuid && !isEdr) ? val : 'OR-PENDING';
-  };
-
-  // Helper to extract proofs strictly associated with Order -> Event -> Staff -> Upload Type
-  const extractProofsForEvent = (
-    orderId: string,
-    leadId: string,
-    eventId: string,
-    eventName: string,
-    assignmentId: string,
-    sa: any,
-    isMultiEventOrder: boolean,
-    currentStaffName: string,
-    currentStaffId: string
-  ): CategorizedProofsResult => {
-    const eqRecMap = new Map<string, EventProofImage>();
-    const evStartMap = new Map<string, EventProofImage>();
-    const evEndMap = new Map<string, EventProofImage>();
-
-    const addProofToSection = (
-      type: UploadStageType,
-      url: string | null | undefined,
-      title: string,
-      timestamp?: string | null
-    ) => {
-      if (!url) return;
-      const cleanUrl = url.trim();
-      if (!cleanUrl || cleanUrl === 'N/A' || cleanUrl === '—') return;
-      const resolved = resolveStorageUrl(cleanUrl) || cleanUrl;
-
-      const targetMap = 
-        type === 'equipment_received' ? eqRecMap :
-        type === 'event_start' ? evStartMap : evEndMap;
-
-      if (targetMap.has(resolved)) return;
-
-      let upDate = '—';
-      let upTime = '—';
-      if (timestamp && timestamp !== 'N/A' && timestamp !== '—') {
-        upDate = formatDateDDMMYY(timestamp) || timestamp;
-        upTime = formatTime12Hour(timestamp) || timestamp;
-      }
-
-      targetMap.set(resolved, {
-        id: `${type}_${targetMap.size}_${cleanUrl.slice(-10)}`,
-        url: resolved,
-        title: title || (type === 'equipment_received' ? 'Equipment Received Proof' : type === 'event_start' ? 'Event Start Proof' : 'Event End Proof'),
-        uploadType: type,
-        uploadedDate: upDate,
-        uploadedTime: upTime,
-        rawTimestamp: timestamp || undefined
-      });
-    };
-
-    // 1. Direct photo fields on the assignment record
-    if (sa) {
-      // 1.1 Equipment Received photo
-      if (sa.equipment_received_photo) {
-        addProofToSection('equipment_received', sa.equipment_received_photo, 'Equipment Received', sa.equipment_received_time);
-      }
-      // 1.2 Event Start photo
-      if (sa.event_start_photo) {
-        addProofToSection('event_start', sa.event_start_photo, 'Event Start', sa.event_start_time);
-      }
-      // 1.3 Event End photo
-      if (sa.event_end_photo) {
-        addProofToSection('event_end', sa.event_end_photo, 'Event End / Complete', sa.event_end_time);
-      }
-
-      // Check sa.proofs JSON object
-      if (sa.proofs) {
-        let parsedSaProofs: any = null;
-        try {
-          parsedSaProofs = typeof sa.proofs === 'string' ? JSON.parse(sa.proofs) : sa.proofs;
-        } catch (_) {}
-
-        if (parsedSaProofs) {
-          if (parsedSaProofs.equipment_received_photo) {
-            addProofToSection('equipment_received', parsedSaProofs.equipment_received_photo, 'Equipment Received', parsedSaProofs.equipment_received_time || sa.equipment_received_time);
-          }
-          if (parsedSaProofs.event_start_photo) {
-            addProofToSection('event_start', parsedSaProofs.event_start_photo, 'Event Start', parsedSaProofs.event_start_time || sa.event_start_time);
-          }
-          if (parsedSaProofs.event_end_photo) {
-            addProofToSection('event_end', parsedSaProofs.event_end_photo, 'Event End / Complete', parsedSaProofs.event_end_time || sa.event_end_time);
-          }
-        }
-      }
-
-      // Check sa.proof_photos array if present
-      if (sa.proof_photos && Array.isArray(sa.proof_photos)) {
-        sa.proof_photos.forEach((p: any) => {
-          if (!p?.photoUrl) return;
-          const pName = (p.equipmentName || '').toLowerCase();
-          if (pName.includes('event start')) {
-            addProofToSection('event_start', p.photoUrl, 'Event Start', p.capturedAt);
-          } else if (pName.includes('event complete') || pName.includes('event end') || pName.includes('completion')) {
-            addProofToSection('event_end', p.photoUrl, 'Event End / Complete', p.capturedAt);
-          } else {
-            addProofToSection('equipment_received', p.photoUrl, p.equipmentName || 'Equipment Received', p.capturedAt);
-          }
-        });
-      }
-    }
-
-    // 2. Photos recorded in leadEquipmentHistory - strictly mapped by Order -> Event -> Staff -> Upload Type
-    const normStaff = currentStaffName.trim().toLowerCase();
-    const curStaffId = String(currentStaffId || '').trim();
-    const curAsgnId = String(assignmentId || '').trim();
-    const curEvId = String(eventId || '').trim();
-    const curEvName = (eventName || '').trim().toLowerCase();
-    const isGenericEv = !curEvId || curEvId === 'ev' || curEvId === 'gen';
-
-    (leadEquipmentHistory || []).forEach(h => {
-      // Order ID match
-      const matchOrder = (orderId && h.order_id === orderId) || (leadId && h.lead_id === leadId);
-      if (!matchOrder) return;
-
-      let parsed: any = {};
-      if (h.remarks) {
-        try {
-          parsed = typeof h.remarks === 'string' ? JSON.parse(h.remarks) : h.remarks;
-        } catch (_) {}
-      }
-
-      // Staff match (Must belong strictly to this staff member if specified)
-      const recordStaff = (h.returned_by || parsed.staff_name || parsed.uploaded_by || '').trim().toLowerCase();
-      const recordStaffId = String(parsed.staff_id || '').trim();
-      const staffMatches = (!normStaff && !curStaffId) ||
-                           (recordStaff && normStaff && (recordStaff === normStaff || recordStaff.includes(normStaff) || normStaff.includes(recordStaff))) ||
-                           (recordStaffId && curStaffId && recordStaffId === curStaffId);
-      if (!staffMatches) return;
-
-      // Assignment ID check
-      const hAsgnId = String(h.assignment_id || parsed.assignment_id || '').trim();
-      if (hAsgnId && curAsgnId && hAsgnId !== curAsgnId) return;
-
-      // Event ID check
-      const hEvId = String(h.event_id || parsed.event_id || '').trim();
-      const isGenericHEv = !hEvId || hEvId === 'ev' || hEvId === 'gen';
-      if (!isGenericEv && !isGenericHEv && hEvId !== curEvId) return;
-
-      // Event Name check
-      const hEvName = (h.event_name || parsed.event_name || '').trim().toLowerCase();
-      if (hEvName && curEvName && hEvName !== curEvName) return;
-
-      // If multi-event order, discard ambiguous records lacking matching event/assignment identifiers
-      if (isMultiEventOrder) {
-        const hasSpecificMatch = (hAsgnId && curAsgnId && hAsgnId === curAsgnId) ||
-                                 (!isGenericEv && !isGenericHEv && hEvId === curEvId) ||
-                                 (hEvName && curEvName && hEvName === curEvName);
-        if (!hasSpecificMatch) return;
-      }
-
-      const photoUrl = parsed.photo_url || (h as any).photo_url || '';
-      if (!photoUrl) return;
-
-      const recTime = parsed.uploaded_at || h.returned_at || h.created_at || null;
-
-      // Exact Upload Type Mapping
-      const proofTypeStr = (parsed.proof_type || h.proof_type || '').toLowerCase();
-      const eqNameStr = (h.equipment_name || '').toLowerCase();
-      const eqStatusStr = (h.equipment_status || '').toLowerCase();
-      const assetIdStr = (parsed.asset_id || h.asset_id || '').toLowerCase();
-
-      const isStart = proofTypeStr.includes('event start') || proofTypeStr.includes('event_start') || 
-                      eqNameStr.includes('event start') || assetIdStr.includes('event start');
-
-      const isEnd = proofTypeStr.includes('event end') || proofTypeStr.includes('event complete') || 
-                    proofTypeStr.includes('event_end') || proofTypeStr.includes('event_complete') ||
-                    eqNameStr.includes('event complete') || eqNameStr.includes('event completion') || 
-                    eqNameStr.includes('event end') || eqStatusStr.includes('event ended') || eqStatusStr.includes('completed');
-
-      const isRec = proofTypeStr.includes('received') || proofTypeStr.includes('asset collection') || 
-                    proofTypeStr.includes('asset_collection') || eqNameStr.includes('asset collection') || 
-                    eqNameStr.includes('equipment received') || eqStatusStr.includes('received');
-
-      if (isStart) {
-        addProofToSection('event_start', photoUrl, 'Event Start', recTime);
-      } else if (isEnd) {
-        addProofToSection('event_end', photoUrl, 'Event End / Complete', recTime);
-      } else if (isRec || (!isStart && !isEnd)) {
-        const itemTitle = h.equipment_name || parsed.proof_type || 'Equipment Received';
-        addProofToSection('equipment_received', photoUrl, itemTitle, recTime);
-      }
-    });
-
-    // 3. Fallback from local storage staffProofs - strictly staff-scoped and event-scoped keys ONLY
-    try {
-      const saved = localStorage.getItem('staff_equipment_proofs_v2');
-      if (saved) {
-        const parsedProofs = JSON.parse(saved);
-        const staffKey = `${orderId}_${eventId || 'ev'}_${normStaff}`;
-        const asgnKey = assignmentId ? `${orderId}_${assignmentId}_${normStaff}` : '';
-        const exactStaffKey = assignmentId ? `${orderId}_${eventId || 'ev'}_${assignmentId}_${normStaff}` : '';
-        
-        const candidateKeys = [exactStaffKey, staffKey, asgnKey].filter(Boolean);
-        candidateKeys.forEach(k => {
-          const localObj = parsedProofs[k];
-          if (localObj) {
-            // Equipment Received proofs
-            (localObj.equipmentReceivedProofs || []).forEach((p: any) => {
-              addProofToSection('equipment_received', p.photoUrl, p.equipmentName || 'Equipment Received', p.capturedAt);
-            });
-            // Event Start proofs
-            (localObj.eventStartProofs || []).forEach((p: any) => {
-              const pName = (p.equipmentName || '').toLowerCase();
-              if (pName.includes('event start')) {
-                addProofToSection('event_start', p.photoUrl, 'Event Start', p.capturedAt);
-              } else {
-                // Asset collection photo taken at event start
-                addProofToSection('equipment_received', p.photoUrl, p.equipmentName || 'Equipment Received', p.capturedAt);
-              }
-            });
-            // Complete / End proofs
-            (localObj.completeProofs || []).forEach((p: any) => {
-              addProofToSection('event_end', p.photoUrl, 'Event End / Complete', p.capturedAt);
-            });
-          }
-        });
-      }
-    } catch (_) {}
-
-    const eqArr = Array.from(eqRecMap.values());
-    const stArr = Array.from(evStartMap.values());
-    const endArr = Array.from(evEndMap.values());
-
-    return {
-      equipmentReceivedProofs: eqArr,
-      eventStartProofs: stArr,
-      eventEndProofs: endArr,
-      allProofs: [...eqArr, ...stArr, ...endArr]
-    };
-  };
-
-  // Helper to extract clean Event Category (Event Type ONLY)
-  const getEventCategory = (ev: any, lead: any): string => {
-    if (ev) {
-      if (ev.event_type === 'Other') {
-        return (ev.custom_event_type || 'Other').trim();
-      }
-      if (ev.event_type && ev.event_type.trim()) {
-        return ev.event_type.trim();
-      }
-      if (ev.event_name && ev.event_name.trim()) {
-        return ev.event_name.trim();
-      }
-    }
-    if (lead?.event_type === 'Other') {
-      return (lead.custom_event_type || 'Other').trim();
-    }
-    if (lead?.event_type && lead.event_type.trim()) {
-      return lead.event_type.trim();
-    }
-    return 'Event';
-  };
-
-  // Helper to normalize staff text
-  const normalizeStaffText = (val?: string | null): string => {
-    return (val || '').trim().toLowerCase().replace(/\s+/g, ' ');
-  };
-
-  // Helper to check if an assignment/event matches a specific staff member
-  const isAssignmentForStaff = (
-    st: any,
-    assignedName?: string | null,
-    assignedId?: string | null,
-    assignedMobile?: string | null | number
-  ): boolean => {
-    if (!st) return false;
-    const sName = normalizeStaffText(st.name);
-    const sId = String(st.staff_id || st.id || '').trim().toLowerCase();
-    const sMobile = String(st.mobile || '').replace(/\D/g, '').slice(-10);
-
-    if (assignedName) {
-      const aName = normalizeStaffText(assignedName);
-      if (sName && (aName === sName || aName.includes(sName) || sName.includes(aName))) {
-        return true;
-      }
-    }
-    if (assignedId) {
-      const aId = String(assignedId).trim().toLowerCase();
-      if (sId && (aId === sId || aId.includes(sId) || sId.includes(aId))) {
-        return true;
-      }
-      if (sId.includes('-') && aId.startsWith('stf-')) {
-        const numPart = aId.replace('stf-', '');
-        if (sId.endsWith(numPart)) return true;
-      }
-      if (aId.includes('-') && sId.startsWith('stf-')) {
-        const numPart = sId.replace('stf-', '');
-        if (aId.endsWith(numPart)) return true;
-      }
-    }
-    if (assignedMobile) {
-      const aMobile = String(assignedMobile).replace(/\D/g, '').slice(-10);
-      if (sMobile && aMobile && sMobile === aMobile) {
-        return true;
-      }
-    }
-    return false;
-  };
-
-  // Resolved active staff member selected in dropdown/table
+  // Resolved active staff member selected in summary / table
   const selectedStaff = useMemo(() => {
-    if (!selectedStaffId || selectedStaffId === 'all') return null;
-    return (staff || []).find(s => 
-      String(s.staff_id || s.id || '').trim().toLowerCase() === selectedStaffId.trim().toLowerCase() ||
-      normalizeStaffText(s.name) === normalizeStaffText(selectedStaffId)
-    ) || null;
+    const cleanSelected = stripInvisibleChars(selectedStaffId);
+    if (!cleanSelected || cleanSelected === 'all') return null;
+    return (
+      (staff || []).find((s) => {
+        const sId = stripInvisibleChars(s.staff_id || s.id);
+        if (sId && sId.toLowerCase() === cleanSelected.toLowerCase()) return true;
+        const sName = normalizeStaffName(s.name);
+        return Boolean(sName && sName === normalizeStaffName(cleanSelected));
+      }) || null
+    );
   }, [selectedStaffId, staff]);
 
-  const targetStaffDisplayName = selectedStaff ? selectedStaff.name : (selectedStaffId === 'all' ? 'All Operations Crew' : staffName);
-
-  // Build events across ALL Operations Staff members from staff_assignments, leads, and orders
+  // Build unified events across ALL Operations Staff members (single- and multi-event orders)
   const allOperationsEvents = useMemo(() => {
-    // Filter active staff assignments
-    const activeAssignments = (staffAssignments || []).filter(sa => {
-      if (!sa) return false;
-      if (sa.assignment_status === 'Cancelled' || sa.assignment_status === 'Rejected' || sa.task_status === 'Cancelled') {
-        return false;
-      }
-      return true;
-    });
-
-    const eventsList: OperationsReportEvent[] = [];
-    const processedEventKeys = new Set<string>();
-
-    // Gather distinct order / lead contexts that have staff assignments or assigned events
-    const orderMap = new Map<string, { order?: any; lead?: any }>();
-
-    // 1. From active staff assignments
-    activeAssignments.forEach(sa => {
-      const oId = getCleanOrderId(sa.order_id, sa.lead_id);
-      if (!orderMap.has(oId)) {
-        const matchedOrd = (orders || []).find(o => o.order_id === sa.order_id || (sa.lead_id && o.lead_id === sa.lead_id));
-        const matchedLead = (leads || []).find(l => l.lead_id === (sa.lead_id || matchedOrd?.lead_id));
-        orderMap.set(oId, { order: matchedOrd, lead: matchedLead });
-      }
-    });
-
-    // 2. From leads with assigned events
-    (leads || []).forEach(l => {
-      const evs = (l.events && Array.isArray(l.events)) ? l.events : [];
-      const hasAnyAssignedStaff = evs.some((ev: any) => {
-        return (ev.assigned_staff_names && ev.assigned_staff_names.trim()) ||
-               (ev.assigned_staff_ids && ev.assigned_staff_ids.trim());
-      });
-      if (hasAnyAssignedStaff) {
-        const matchedOrd = (orders || []).find(o => o.lead_id === l.lead_id);
-        const oId = getCleanOrderId(matchedOrd?.order_id, l.lead_id);
-        if (!orderMap.has(oId)) {
-          orderMap.set(oId, { order: matchedOrd, lead: l });
-        }
-      }
-    });
-
-    // 3. From orders with assigned events
-    (orders || []).forEach(o => {
-      const evs = (o.events && Array.isArray(o.events)) ? o.events : [];
-      const hasAnyAssignedStaff = evs.some((ev: any) => {
-        return (ev.assigned_staff_names && ev.assigned_staff_names.trim()) ||
-               (ev.assigned_staff_ids && ev.assigned_staff_ids.trim());
-      });
-      if (hasAnyAssignedStaff) {
-        const oId = getCleanOrderId(o.order_id, o.lead_id);
-        if (!orderMap.has(oId)) {
-          const matchedLead = (leads || []).find(l => l.lead_id === o.lead_id);
-          orderMap.set(oId, { order: o, lead: matchedLead });
-        }
-      }
-    });
-
-    // Process all orders/leads and their events
-    orderMap.forEach(({ order, lead }, orderId) => {
-      const leadId = lead?.lead_id || order?.lead_id || '';
-      let orderEvents: any[] = [];
-      if (lead?.events) {
-        if (Array.isArray(lead.events)) {
-          orderEvents = lead.events;
-        } else if (typeof lead.events === 'string' && lead.events.trim().startsWith('[')) {
-          try {
-            const parsed = JSON.parse(lead.events);
-            if (Array.isArray(parsed)) orderEvents = parsed;
-          } catch (_) {}
-        }
-      }
-      if (orderEvents.length === 0 && order?.events) {
-        if (Array.isArray(order.events)) {
-          orderEvents = order.events;
-        } else if (typeof order.events === 'string' && order.events.trim().startsWith('[')) {
-          try {
-            const parsed = JSON.parse(order.events);
-            if (Array.isArray(parsed)) orderEvents = parsed;
-          } catch (_) {}
-        }
-      }
-
-      if (orderEvents.length > 0) {
-        orderEvents.forEach((ev: any, evIdx: number) => {
-          const eventId = String(ev.id || ev.event_id || `evt_${evIdx}`);
-          const evName = (ev.event_name || ev.custom_event_name || '').trim();
-          const evType = (ev.event_type || ev.custom_event_type || '').trim();
-
-          // Find all matching assignments in activeAssignments
-          const matchingSas = activeAssignments.filter(s => {
-            if (s.order_id !== orderId && s.lead_id !== leadId) return false;
-            if (s.event_id) {
-              return String(s.event_id).trim().toLowerCase() === eventId.toLowerCase();
-            }
-            if (orderEvents.length === 1) return true;
-            if (s.event_name && (evName || evType)) {
-              const sEv = s.event_name.trim().toLowerCase();
-              return (evName && sEv === evName.toLowerCase()) || 
-                     (ev.custom_event_name && sEv === ev.custom_event_name.trim().toLowerCase()) ||
-                     (evType && sEv === evType.toLowerCase());
-            }
-            return false;
-          });
-
-          const assignedNames = ev.assigned_staff_names
-            ? ev.assigned_staff_names.split(',').map((n: string) => n.trim()).filter(Boolean)
-            : [];
-          const assignedIds = ev.assigned_staff_ids
-            ? ev.assigned_staff_ids.split(',').map((id: string) => id.trim()).filter(Boolean)
-            : [];
-
-          // If we have matching staff_assignments records, process each assignment
-          if (matchingSas.length > 0) {
-            matchingSas.forEach((sa, saIdx) => {
-              const uniqueKey = `${orderId}_${eventId}_${sa.assignment_id || `${evIdx}_${saIdx}`}`;
-              if (processedEventKeys.has(uniqueKey)) return;
-              processedEventKeys.add(uniqueKey);
-
-              const customerName = (lead?.customer_name || order?.customer_name || lead?.client_name || 'Client').trim();
-              const customerMobile = (lead?.mobile || order?.mobile || '').trim();
-              const eventCategory = getEventCategory(ev, lead);
-
-              const rawReportingDate = (
-                ev.Reporting_date || 
-                ev.reporting_date || 
-                (sa as any)?.Reporting_date || 
-                (sa as any)?.reporting_date || 
-                lead?.Reporting_date || 
-                lead?.reporting_date || 
-                ev.event_date || 
-                sa?.event_date || 
-                lead?.event_date || 
-                ''
-              ).trim();
-              const reportingDate = rawReportingDate ? (formatDateDDMMYY(rawReportingDate) || rawReportingDate) : '—';
-
-              const rawReportingTime = (
-                ev.reporting_time || 
-                ev.Reporting_time || 
-                (sa as any)?.reporting_time || 
-                (sa as any)?.Reporting_time || 
-                lead?.reporting_time || 
-                ev.event_start_time || 
-                ev.event_time || 
-                ''
-              ).trim();
-              const reportingTime = rawReportingTime ? (formatTime12Hour(rawReportingTime) || rawReportingTime) : '—';
-
-              const assignmentId = sa.assignment_id || '';
-              const isMultiEventOrder = orderEvents.length > 1;
-              const { 
-                equipmentReceivedProofs, 
-                eventStartProofs, 
-                eventEndProofs, 
-                allProofs 
-              } = extractProofsForEvent(
-                orderId, 
-                leadId, 
-                eventId, 
-                evName || evType || eventCategory, 
-                assignmentId, 
-                sa, 
-                isMultiEventOrder, 
-                sa.staff_name || '', 
-                sa.staff_id || ''
-              );
-
-              const rawStatus = (sa.task_status || ev.status || 'Assigned Crew').trim();
-              const isCompleted = Boolean(
-                sa.event_end_photo || 
-                sa.event_end_time || 
-                eventEndProofs.length > 0 ||
-                ['completed', 'event complete', 'event completed', 'closed', 'order closed'].includes(rawStatus.toLowerCase())
-              );
-
-              let eventCompleteDate = 'Not Completed';
-              if (isCompleted) {
-                const rawCompDate = (
-                  sa.event_end_time || 
-                  (sa as any)?.event_complete_date || 
-                  ev.event_end_date || 
-                  ev.event_date || 
-                  lead?.event_end_date || 
-                  ''
-                ).trim();
-                eventCompleteDate = rawCompDate ? (formatDateDDMMYY(rawCompDate) || rawCompDate) : 'Completed';
-              }
-
-              let currentStatus = rawStatus;
-              if (isCompleted && !['completed', 'event complete', 'event completed'].includes(currentStatus.toLowerCase())) {
-                currentStatus = 'Completed';
-              } else if (!isCompleted && allProofs.length > 0 && ['assigned crew', 'assigned'].includes(currentStatus.toLowerCase())) {
-                currentStatus = 'Event Started';
-              }
-
-              eventsList.push({
-                key: uniqueKey,
-                assignmentId,
-                orderId,
-                leadId,
-                eventId,
-                eventName: evName || evType || eventCategory,
-                customerName,
-                customerMobile,
-                eventCategory,
-                reportingDate,
-                rawReportingDate,
-                reportingTime,
-                rawReportingTime,
-                proofs: allProofs,
-                equipmentReceivedProofs,
-                eventStartProofs,
-                eventEndProofs,
-                isCompleted,
-                eventCompleteDate,
-                currentStatus,
-                venue: ev.event_location || lead?.event_location || '—',
-                staffName: sa.staff_name || 'Staff',
-                staffId: sa.staff_id || '',
-                staffRole: sa.staff_role || 'Crew',
-                staffMobile: sa.mobile ? String(sa.mobile) : ''
-              });
-            });
-          } else if (assignedNames.length > 0) {
-            // Process assignments defined directly on lead/order event
-            assignedNames.forEach((aName: string, nameIdx: number) => {
-              const uniqueKey = `${orderId}_${eventId}_direct_${evIdx}_${nameIdx}`;
-              if (processedEventKeys.has(uniqueKey)) return;
-              processedEventKeys.add(uniqueKey);
-
-              const customerName = (lead?.customer_name || order?.customer_name || lead?.client_name || 'Client').trim();
-              const customerMobile = (lead?.mobile || order?.mobile || '').trim();
-              const eventCategory = getEventCategory(ev, lead);
-
-              const rawReportingDate = (ev.Reporting_date || ev.reporting_date || lead?.Reporting_date || lead?.reporting_date || ev.event_date || lead?.event_date || '').trim();
-              const reportingDate = rawReportingDate ? (formatDateDDMMYY(rawReportingDate) || rawReportingDate) : '—';
-
-              const rawReportingTime = (ev.reporting_time || ev.Reporting_time || lead?.reporting_time || ev.event_start_time || ev.event_time || '').trim();
-              const reportingTime = rawReportingTime ? (formatTime12Hour(rawReportingTime) || rawReportingTime) : '—';
-
-              const isMultiEventOrder = orderEvents.length > 1;
-              const { 
-                equipmentReceivedProofs, 
-                eventStartProofs, 
-                eventEndProofs, 
-                allProofs 
-              } = extractProofsForEvent(
-                orderId, 
-                leadId, 
-                eventId, 
-                evName || evType || eventCategory, 
-                '', 
-                null, 
-                isMultiEventOrder, 
-                aName, 
-                assignedIds[nameIdx] || ''
-              );
-
-              const rawStatus = (ev.status || 'Assigned Crew').trim();
-              const isCompleted = Boolean(
-                eventEndProofs.length > 0 ||
-                ['completed', 'event complete', 'event completed', 'closed', 'order closed'].includes(rawStatus.toLowerCase())
-              );
-
-              let eventCompleteDate = 'Not Completed';
-              if (isCompleted) {
-                const rawCompDate = (ev.event_end_date || ev.event_date || lead?.event_end_date || '').trim();
-                eventCompleteDate = rawCompDate ? (formatDateDDMMYY(rawCompDate) || rawCompDate) : 'Completed';
-              }
-
-              let currentStatus = rawStatus;
-              if (isCompleted && !['completed', 'event complete', 'event completed'].includes(currentStatus.toLowerCase())) {
-                currentStatus = 'Completed';
-              } else if (!isCompleted && allProofs.length > 0 && ['assigned crew', 'assigned'].includes(currentStatus.toLowerCase())) {
-                currentStatus = 'Event Started';
-              }
-
-              eventsList.push({
-                key: uniqueKey,
-                assignmentId: '',
-                orderId,
-                leadId,
-                eventId,
-                eventName: evName || evType || eventCategory,
-                customerName,
-                customerMobile,
-                eventCategory,
-                reportingDate,
-                rawReportingDate,
-                reportingTime,
-                rawReportingTime,
-                proofs: allProofs,
-                equipmentReceivedProofs,
-                eventStartProofs,
-                eventEndProofs,
-                isCompleted,
-                eventCompleteDate,
-                currentStatus,
-                venue: ev.event_location || lead?.event_location || '—',
-                staffName: aName,
-                staffId: assignedIds[nameIdx] || '',
-                staffRole: 'Crew'
-              });
-            });
-          }
-        });
-      } else {
-        // Single event order (no events array)
-        const matchingSas = activeAssignments.filter(s => s.order_id === orderId || (leadId && s.lead_id === leadId));
-        if (matchingSas.length > 0) {
-          matchingSas.forEach((sa, saIdx) => {
-            const eventId = sa.event_id || 'ev';
-            const uniqueKey = `${orderId}_${eventId}_${sa.assignment_id || `single_${saIdx}`}`;
-            if (processedEventKeys.has(uniqueKey)) return;
-            processedEventKeys.add(uniqueKey);
-
-            const customerName = (lead?.customer_name || order?.customer_name || lead?.client_name || 'Client').trim();
-            const customerMobile = (lead?.mobile || order?.mobile || '').trim();
-            const eventCategory = getEventCategory(null, lead);
-
-            const rawReportingDate = ((sa as any)?.Reporting_date || (sa as any)?.reporting_date || lead?.Reporting_date || lead?.reporting_date || sa.event_date || lead?.event_date || '').trim();
-            const reportingDate = rawReportingDate ? (formatDateDDMMYY(rawReportingDate) || rawReportingDate) : '—';
-
-            const rawReportingTime = ((sa as any)?.reporting_time || (sa as any)?.Reporting_time || lead?.reporting_time || lead?.event_time || '').trim();
-            const reportingTime = rawReportingTime ? (formatTime12Hour(rawReportingTime) || rawReportingTime) : '—';
-
-            const assignmentId = sa.assignment_id || '';
-            const { 
-              equipmentReceivedProofs, 
-              eventStartProofs, 
-              eventEndProofs, 
-              allProofs 
-            } = extractProofsForEvent(
-              orderId, 
-              leadId, 
-              eventId, 
-              eventCategory, 
-              assignmentId, 
-              sa, 
-              false, 
-              sa.staff_name || '', 
-              sa.staff_id || ''
-            );
-
-            const rawStatus = (sa.task_status || lead?.status || 'Assigned Crew').trim();
-            const isCompleted = Boolean(
-              sa.event_end_photo || 
-              sa.event_end_time || 
-              eventEndProofs.length > 0 ||
-              ['completed', 'event complete', 'event completed', 'closed', 'order closed'].includes(rawStatus.toLowerCase())
-            );
-
-            let eventCompleteDate = 'Not Completed';
-            if (isCompleted) {
-              const rawCompDate = (sa.event_end_time || (sa as any).event_complete_date || lead?.event_end_date || lead?.event_date || '').trim();
-              eventCompleteDate = rawCompDate ? (formatDateDDMMYY(rawCompDate) || rawCompDate) : 'Completed';
-            }
-
-            let currentStatus = rawStatus;
-            if (isCompleted && !['completed', 'event complete', 'event completed'].includes(currentStatus.toLowerCase())) {
-              currentStatus = 'Completed';
-            } else if (!isCompleted && allProofs.length > 0 && ['assigned crew', 'assigned'].includes(currentStatus.toLowerCase())) {
-              currentStatus = 'Event Started';
-            }
-
-            eventsList.push({
-              key: uniqueKey,
-              assignmentId,
-              orderId,
-              leadId,
-              eventId,
-              eventName: eventCategory,
-              customerName,
-              customerMobile,
-              eventCategory,
-              reportingDate,
-              rawReportingDate,
-              reportingTime,
-              rawReportingTime,
-              proofs: allProofs,
-              equipmentReceivedProofs,
-              eventStartProofs,
-              eventEndProofs,
-              isCompleted,
-              eventCompleteDate,
-              currentStatus,
-              venue: lead?.event_location || '—',
-              staffName: sa.staff_name || 'Staff',
-              staffId: sa.staff_id || '',
-              staffRole: sa.staff_role || 'Crew',
-              staffMobile: sa.mobile ? String(sa.mobile) : ''
-            });
-          });
-        }
-      }
-    });
-
-    // 4. Standalone active assignments not captured above
-    activeAssignments.forEach((sa, saIdx) => {
-      const oId = getCleanOrderId(sa.order_id, sa.lead_id);
-      const evId = sa.event_id || `asgn_${saIdx}`;
-      const uniqueKey = `${oId}_${evId}_${sa.assignment_id || saIdx}`;
-      if (processedEventKeys.has(uniqueKey)) return;
-      if (Array.from(processedEventKeys).some(k => sa.assignment_id && k.includes(sa.assignment_id))) return;
-      processedEventKeys.add(uniqueKey);
-
-      const matchedOrd = (orders || []).find(o => o.order_id === sa.order_id || (sa.lead_id && o.lead_id === sa.lead_id));
-      const matchedLead = (leads || []).find(l => l.lead_id === (sa.lead_id || matchedOrd?.lead_id));
-      const leadId = matchedLead?.lead_id || matchedOrd?.lead_id || '';
-
-      const customerName = (matchedLead?.customer_name || matchedOrd?.customer_name || matchedLead?.client_name || 'Client').trim();
-      const customerMobile = (matchedLead?.mobile || matchedOrd?.mobile || '').trim();
-      const eventCategory = (sa.event_name || matchedLead?.event_type || matchedOrd?.event_type || 'Event').trim();
-
-      const rawReportingDate = ((sa as any)?.Reporting_date || (sa as any)?.reporting_date || sa.event_date || matchedLead?.Reporting_date || matchedLead?.reporting_date || matchedLead?.event_date || '').trim();
-      const reportingDate = rawReportingDate ? (formatDateDDMMYY(rawReportingDate) || rawReportingDate) : '—';
-
-      const rawReportingTime = ((sa as any)?.reporting_time || (sa as any)?.Reporting_time || matchedLead?.reporting_time || matchedLead?.event_time || '').trim();
-      const reportingTime = rawReportingTime ? (formatTime12Hour(rawReportingTime) || rawReportingTime) : '—';
-
-      const assignmentId = sa.assignment_id || '';
-      const { 
-        equipmentReceivedProofs, 
-        eventStartProofs, 
-        eventEndProofs, 
-        allProofs 
-      } = extractProofsForEvent(
-        oId, 
-        leadId, 
-        evId, 
-        eventCategory, 
-        assignmentId, 
-        sa, 
-        false, 
-        sa.staff_name || '', 
-        sa.staff_id || ''
-      );
-
-      const rawStatus = (sa.task_status || 'Assigned Crew').trim();
-      const isCompleted = Boolean(
-        sa.event_end_photo || 
-        sa.event_end_time || 
-        eventEndProofs.length > 0 ||
-        ['completed', 'event complete', 'event completed', 'closed', 'order closed'].includes(rawStatus.toLowerCase())
-      );
-
-      let eventCompleteDate = 'Not Completed';
-      if (isCompleted) {
-        const rawCompDate = (sa.event_end_time || (sa as any).event_complete_date || matchedLead?.event_end_date || matchedLead?.event_date || '').trim();
-        eventCompleteDate = rawCompDate ? (formatDateDDMMYY(rawCompDate) || rawCompDate) : 'Completed';
-      }
-
-      let currentStatus = rawStatus;
-      if (isCompleted && !['completed', 'event complete', 'event completed'].includes(currentStatus.toLowerCase())) {
-        currentStatus = 'Completed';
-      } else if (!isCompleted && allProofs.length > 0 && ['assigned crew', 'assigned'].includes(currentStatus.toLowerCase())) {
-        currentStatus = 'Event Started';
-      }
-
-      eventsList.push({
-        key: uniqueKey,
-        assignmentId,
-        orderId: oId,
-        leadId,
-        eventId: evId,
-        eventName: eventCategory,
-        customerName,
-        customerMobile,
-        eventCategory,
-        reportingDate,
-        rawReportingDate,
-        reportingTime,
-        rawReportingTime,
-        proofs: allProofs,
-        equipmentReceivedProofs,
-        eventStartProofs,
-        eventEndProofs,
-        isCompleted,
-        eventCompleteDate,
-        currentStatus,
-        venue: matchedLead?.event_location || '—',
-        staffName: sa.staff_name || 'Staff',
-        staffId: sa.staff_id || '',
-        staffRole: sa.staff_role || 'Crew',
-        staffMobile: sa.mobile ? String(sa.mobile) : ''
-      });
-    });
-
-    return eventsList;
-  }, [staffAssignments, leads, orders, leadEquipmentHistory]);
+    return buildOperationsEventsDataset(effectiveDataset);
+  }, [effectiveDataset]);
 
   // Build consolidated Staff Roster rows (EVERY registered operations staff is included)
   const staffRosterRows = useMemo(() => {
     return (staff || []).map((st, idx) => {
-      const sName = (st.name || '').trim();
-      const sId = String(st.staff_id || st.id || '').trim();
-      const sMobile = String(st.mobile || '').trim();
-      const sRole = st.role || 'Field Crew';
-      const sDept = st.department || 'Operations';
-      const sStatus = st.status || 'Active';
-      const sType = st.staff_type || (st as any).Staff_Type || 'In-House';
+      const sName = stripInvisibleChars(st.name) || 'Unnamed Staff';
+      const sId = stripInvisibleChars(st.staff_id || st.id);
+      const sMobile = stripInvisibleChars(st.mobile);
+      const sRole = stripInvisibleChars(st.role) || 'Field Crew';
+      const sDept = stripInvisibleChars(st.department) || 'Operations';
+      const sStatus = stripInvisibleChars(st.status) || 'Active';
+      const sType = stripInvisibleChars(st.staff_type || (st as any).Staff_Type) || 'In-House';
 
-      // Find events strictly assigned to this staff member
-      const stEvents = allOperationsEvents.filter(ev => {
-        return isAssignmentForStaff(st, ev.staffName, ev.staffId, ev.staffMobile);
-      });
-
+      const stEvents = filterEventsForStaffMember(allOperationsEvents, st);
       const totalAssigned = stEvents.length;
-      const completed = stEvents.filter(e => e.isCompleted).length;
-      const inProgress = stEvents.filter(e => !e.isCompleted && (e.proofs.length > 0 || ['event started', 'in progress', 'started', 'equipment received'].includes(e.currentStatus.toLowerCase()))).length;
-      const notStarted = stEvents.filter(e => !e.isCompleted && e.proofs.length === 0 && !['event started', 'in progress', 'completed'].includes(e.currentStatus.toLowerCase())).length;
+      const completed = stEvents.filter((e) => e.isCompleted).length;
+      const inProgress = stEvents.filter((e) => isEventInProgress(e)).length;
+      const notStarted = stEvents.filter((e) => !e.isCompleted && !isEventInProgress(e)).length;
 
       return {
         staffId: sId,
@@ -1432,7 +734,7 @@ export const OperationsStaffReport: React.FC<OperationsStaffReportProps> = ({ on
 
   // Filtered staff roster rows by search and active/inactive status
   const filteredStaffRosterRows = useMemo(() => {
-    return staffRosterRows.filter(row => {
+    return staffRosterRows.filter((row) => {
       if (staffStatusFilter !== 'All') {
         if (row.status.toLowerCase() !== staffStatusFilter.toLowerCase()) return false;
       }
@@ -1447,44 +749,22 @@ export const OperationsStaffReport: React.FC<OperationsStaffReportProps> = ({ on
     });
   }, [staffRosterRows, staffSearchQuery, staffStatusFilter]);
 
-  // Target events to display in the Activity Log based on selected staff member or 'all'
+  // Top KPI summary cards reflect selectedStaff if filtered, otherwise all operations crew
   const targetEvents = useMemo(() => {
     if (!selectedStaffId || selectedStaffId === 'all') {
       return allOperationsEvents;
     }
     if (selectedStaff) {
-      return allOperationsEvents.filter(ev => {
-        return isAssignmentForStaff(selectedStaff, ev.staffName, ev.staffId, ev.staffMobile);
-      });
+      return filterEventsForStaffMember(allOperationsEvents, selectedStaff);
     }
-    return allOperationsEvents.filter(ev => {
-      const match = (staff || []).find(s => 
-        String(s.staff_id || s.id || '').trim().toLowerCase() === selectedStaffId.trim().toLowerCase() ||
-        normalizeStaffText(s.name) === normalizeStaffText(selectedStaffId)
-      );
-      if (match) {
-        return isAssignmentForStaff(match, ev.staffName, ev.staffId, ev.staffMobile);
-      }
-      return (ev.staffName && normalizeStaffText(ev.staffName) === normalizeStaffText(selectedStaffId));
-    });
-  }, [allOperationsEvents, selectedStaffId, selectedStaff, staff]);
+    return allOperationsEvents;
+  }, [allOperationsEvents, selectedStaffId, selectedStaff]);
 
-  // Date Filtered Events (applies This Month, Last Month, Last 3 Months, or Custom Date)
-  const dateFilteredEvents = useMemo(() => {
-    if (!appliedDateRange) return targetEvents;
-    return targetEvents.filter(item => {
-      const dateCandidate = item.rawReportingDate || item.reportingDate || item.eventCompleteDate;
-      return isDateInRange(dateCandidate, appliedDateRange.start, appliedDateRange.end);
-    });
-  }, [targetEvents, appliedDateRange]);
-
-  // Status counts reflecting the filtered data (or all if not filtered)
   const statusCounts = useMemo(() => {
-    const list = dateFilteredEvents;
-    const totalEvents = list.length;
-    const completedCount = list.filter(e => e.isCompleted).length;
-    const startedCount = list.filter(e => !e.isCompleted && (e.proofs.length > 0 || ['event started', 'in progress', 'equipment received'].includes(e.currentStatus.toLowerCase()))).length;
-    const notStartedCount = list.filter(e => !e.isCompleted && e.proofs.length === 0 && !['event started', 'in progress', 'completed'].includes(e.currentStatus.toLowerCase())).length;
+    const totalEvents = targetEvents.length;
+    const completedCount = targetEvents.filter((e) => e.isCompleted).length;
+    const startedCount = targetEvents.filter((e) => isEventInProgress(e)).length;
+    const notStartedCount = targetEvents.filter((e) => !e.isCompleted && !isEventInProgress(e)).length;
 
     return {
       total: totalEvents,
@@ -1492,32 +772,79 @@ export const OperationsStaffReport: React.FC<OperationsStaffReportProps> = ({ on
       completed: completedCount,
       notStarted: notStartedCount
     };
-  }, [dateFilteredEvents]);
+  }, [targetEvents]);
 
-  // Filtered events for display based on search & status filter
-  const filteredEvents = useMemo(() => {
-    return dateFilteredEvents.filter(item => {
-      // Search query filter
+  // Resolve up-to-date staff object for the open Assigned Events Modal
+  const resolvedModalStaff = useMemo(() => {
+    if (!eventsModalStaff) return null;
+    const mId = stripInvisibleChars(eventsModalStaff.staff_id || eventsModalStaff.id);
+    if (mId) {
+      const found = (staff || []).find(
+        (s) => stripInvisibleChars(s.staff_id || s.id).toLowerCase() === mId.toLowerCase()
+      );
+      if (found) return found;
+    }
+    return eventsModalStaff;
+  }, [eventsModalStaff, staff]);
+
+  // All assigned events strictly belonging to the staff member in the modal
+  const modalStaffAllEvents = useMemo(() => {
+    if (!resolvedModalStaff) return [];
+    return filterEventsForStaffMember(allOperationsEvents, resolvedModalStaff);
+  }, [allOperationsEvents, resolvedModalStaff]);
+
+  const modalStaffStats = useMemo(() => {
+    const total = modalStaffAllEvents.length;
+    const completed = modalStaffAllEvents.filter((e) => e.isCompleted).length;
+    const inProgress = modalStaffAllEvents.filter((e) => isEventInProgress(e)).length;
+    const notStarted = modalStaffAllEvents.filter((e) => !e.isCompleted && !isEventInProgress(e)).length;
+    return { total, completed, inProgress, notStarted };
+  }, [modalStaffAllEvents]);
+
+  // Apply search, status, and date filters inside the Staff Assigned Events Modal
+  const modalFilteredEvents = useMemo(() => {
+    return modalStaffAllEvents.filter((item) => {
+      if (appliedDateRange) {
+        const dateCandidate = item.rawReportingDate || item.reportingDate || item.eventCompleteDate;
+        if (!isDateInRange(dateCandidate, appliedDateRange.start, appliedDateRange.end)) {
+          return false;
+        }
+      }
+
       if (searchQuery.trim()) {
         const q = searchQuery.trim().toLowerCase();
         const matchOrder = item.orderId.toLowerCase().includes(q);
         const matchCustomer = item.customerName.toLowerCase().includes(q);
         const matchCategory = item.eventCategory.toLowerCase().includes(q);
-        const matchStaff = (item.staffName || '').toLowerCase().includes(q);
+        const matchEventName = (item.eventName || '').toLowerCase().includes(q);
+        const matchRole = (item.staffRole || '').toLowerCase().includes(q);
         const matchVenue = (item.venue || '').toLowerCase().includes(q);
-        if (!matchOrder && !matchCustomer && !matchCategory && !matchStaff && !matchVenue) return false;
+        if (!matchOrder && !matchCustomer && !matchCategory && !matchEventName && !matchRole && !matchVenue) {
+          return false;
+        }
       }
 
-      // Status filter
       if (statusFilter !== 'all') {
         if (statusFilter === 'completed') return item.isCompleted;
-        if (statusFilter === 'in_progress') return !item.isCompleted && (item.proofs.length > 0 || item.currentStatus.toLowerCase().includes('started'));
-        if (statusFilter === 'not_started') return !item.isCompleted && item.proofs.length === 0;
+        if (statusFilter === 'in_progress') return isEventInProgress(item);
+        if (statusFilter === 'not_started') return !item.isCompleted && !isEventInProgress(item);
       }
 
       return true;
     });
-  }, [dateFilteredEvents, searchQuery, statusFilter]);
+  }, [modalStaffAllEvents, appliedDateRange, searchQuery, statusFilter]);
+
+  const modalTotalPages = Math.max(1, Math.ceil(modalFilteredEvents.length / MODAL_EVENTS_PAGE_SIZE));
+  const safeModalPage = Math.min(eventsModalPage, modalTotalPages);
+  const modalDisplayedEvents = useMemo(() => {
+    if (showAllModalPages) return modalFilteredEvents;
+    const startIdx = (safeModalPage - 1) * MODAL_EVENTS_PAGE_SIZE;
+    return modalFilteredEvents.slice(startIdx, startIdx + MODAL_EVENTS_PAGE_SIZE);
+  }, [modalFilteredEvents, safeModalPage, showAllModalPages]);
+
+  const hasActiveModalFilters = Boolean(
+    searchQuery.trim() || statusFilter !== 'all' || appliedDateRange
+  );
 
   // Status badge styling helper
   const getStatusBadgeClass = (status: string) => {
@@ -1718,9 +1045,21 @@ export const OperationsStaffReport: React.FC<OperationsStaffReportProps> = ({ on
                   </tr>
                 ) : (
                   filteredStaffRosterRows.map((row, idx) => {
-                    const isSelected = selectedStaff && (
-                      String(selectedStaff.staff_id || selectedStaff.id || '').trim().toLowerCase() === row.staffId.toLowerCase() ||
-                      normalizeStaffText(selectedStaff.name) === normalizeStaffText(row.name)
+                    const isSelected = Boolean(
+                      selectedStaff &&
+                        doesCandidateMatchStaff(selectedStaff, {
+                          staffId: row.staffId,
+                          staffName: row.name,
+                          staffMobile: row.mobile
+                        })
+                    );
+                    const isModalOpenForRow = Boolean(
+                      resolvedModalStaff &&
+                        doesCandidateMatchStaff(resolvedModalStaff, {
+                          staffId: row.staffId,
+                          staffName: row.name,
+                          staffMobile: row.mobile
+                        })
                     );
 
                     return (
@@ -1767,19 +1106,23 @@ export const OperationsStaffReport: React.FC<OperationsStaffReportProps> = ({ on
                         </td>
 
                         {/* 4. Assigned Events */}
-                        <td className="px-3.5 py-3 text-center">
+                        <td
+                          className="px-3.5 py-3 text-center relative z-10"
+                          onClick={(e) => e.stopPropagation()}
+                        >
                           <button
                             type="button"
                             onClick={(e) => {
+                              e.preventDefault();
                               e.stopPropagation();
-                              setSelectedStaffId(row.staffId || row.name);
+                              handleViewStaffEvents(row.rawStaff);
                             }}
-                            className={`inline-flex items-center justify-center min-w-[32px] px-2.5 py-1 text-xs font-bold font-mono rounded-lg transition-all cursor-pointer ${
+                            className={`relative z-10 pointer-events-auto inline-flex items-center justify-center min-w-[32px] px-2.5 py-1 text-xs font-bold font-mono rounded-lg transition-all cursor-pointer select-none ${
                               row.totalAssigned > 0
                                 ? 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 shadow-sm'
-                                : 'bg-zinc-900 text-zinc-500 border border-zinc-800'
+                                : 'bg-zinc-900 hover:bg-zinc-800 text-zinc-400 border border-zinc-800'
                             }`}
-                            title={`Filter activity log for ${row.name}`}
+                            title={`View assigned events for ${row.name}`}
                           >
                             {row.totalAssigned}
                           </button>
@@ -1830,24 +1173,27 @@ export const OperationsStaffReport: React.FC<OperationsStaffReportProps> = ({ on
                         </td>
 
                         {/* 9. Actions */}
-                        <td className="px-3.5 py-3 text-right whitespace-nowrap">
+                        <td
+                          className="px-3.5 py-3 text-right whitespace-nowrap relative z-10"
+                          onClick={(e) => e.stopPropagation()}
+                        >
                           <button
                             type="button"
                             onClick={(e) => {
+                              e.preventDefault();
                               e.stopPropagation();
-                              if (isSelected) {
-                                setSelectedStaffId('all');
-                              } else {
-                                setSelectedStaffId(row.staffId || row.name);
-                              }
+                              handleViewStaffEvents(row.rawStaff);
                             }}
-                            className={`px-2.5 py-1 rounded-lg text-xs font-mono font-bold transition-all cursor-pointer border ${
-                              isSelected
+                            className={`relative z-10 pointer-events-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-mono font-bold transition-all cursor-pointer select-none border ${
+                              isModalOpenForRow
                                 ? 'bg-amber-500 text-black border-amber-400 shadow-sm'
-                                : 'bg-zinc-900 hover:bg-zinc-800 text-zinc-300 hover:text-white border-zinc-800'
+                                : isSelected
+                                  ? 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border-amber-500/40'
+                                  : 'bg-zinc-900 hover:bg-zinc-800 text-zinc-200 hover:text-white border-zinc-700 hover:border-amber-500/40'
                             }`}
                           >
-                            {isSelected ? 'Viewing' : 'View Events'}
+                            <Eye className="w-3.5 h-3.5 shrink-0" />
+                            <span>View Events</span>
                           </button>
                         </td>
                       </tr>
@@ -1860,10 +1206,470 @@ export const OperationsStaffReport: React.FC<OperationsStaffReportProps> = ({ on
         </div>
       </div>
 
+      {/* STAFF ASSIGNED EVENTS MODAL (OPENED BY "VIEW EVENTS") */}
+      {resolvedModalStaff && (
+        <div
+          className="fixed inset-0 bg-black/85 backdrop-blur-md z-50 pointer-events-auto flex items-center justify-center p-3 sm:p-5 animate-in fade-in duration-200"
+          onClick={() => setEventsModalStaff(null)}
+        >
+          <div
+            className="bg-zinc-950 border border-zinc-800 rounded-2xl w-full max-w-6xl shadow-2xl overflow-hidden flex flex-col max-h-[92vh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Modal Header */}
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 sm:p-5 border-b border-zinc-800 bg-zinc-950">
+              <div className="flex items-start sm:items-center gap-3">
+                <div className="p-2.5 rounded-xl bg-amber-500/10 text-amber-400 border border-amber-500/25 shrink-0">
+                  <Calendar className="w-5 h-5" />
+                </div>
+                <div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h3 className="text-base sm:text-lg font-black text-white tracking-wide">
+                      {stripInvisibleChars(resolvedModalStaff.name) || 'Staff Member'}
+                    </h3>
+                    <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-mono text-[11px] font-bold">
+                      {stripInvisibleChars(resolvedModalStaff.role) || 'Field Crew'}
+                    </span>
+                    <span className="px-2 py-0.5 rounded bg-zinc-900 text-zinc-300 border border-zinc-800 font-mono text-[10px] font-bold">
+                      {stripInvisibleChars(resolvedModalStaff.staff_type || resolvedModalStaff.Staff_Type) || 'In-House'} •{' '}
+                      {stripInvisibleChars(resolvedModalStaff.department) || 'Operations'}
+                    </span>
+                    {isLoadingStaffEvents && (
+                      <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-sky-500/10 text-sky-300 border border-sky-500/25 font-mono text-[10px] font-bold">
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                        <span>Syncing all pages...</span>
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-3 text-xs text-zinc-400 font-mono mt-1 flex-wrap">
+                    <span>Assigned Events Roster & Proof Log</span>
+                    {stripInvisibleChars(resolvedModalStaff.mobile) && (
+                      <span className="text-emerald-400">📞 {stripInvisibleChars(resolvedModalStaff.mobile)}</span>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 self-end sm:self-center">
+                <button
+                  type="button"
+                  onClick={() => handleViewStaffEvents(resolvedModalStaff, { preserveFilters: true })}
+                  disabled={isLoadingStaffEvents}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-zinc-900 hover:bg-zinc-800 text-zinc-300 hover:text-white border border-zinc-800 rounded-xl text-xs font-mono font-bold transition-colors cursor-pointer disabled:opacity-50"
+                  title="Refresh assigned events"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isLoadingStaffEvents ? 'animate-spin text-amber-400' : ''}`} />
+                  <span>Refresh</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEventsModalStaff(null)}
+                  className="p-2 text-zinc-400 hover:text-white rounded-xl hover:bg-zinc-800 cursor-pointer transition-colors"
+                  title="Close modal"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+            </div>
+
+            {/* Summary KPI Strip for This Staff Member */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 px-4 sm:px-5 py-3 bg-zinc-900/40 border-b border-zinc-850">
+              <div className="bg-zinc-950/90 border border-zinc-800 rounded-xl px-3.5 py-2.5 flex items-center justify-between">
+                <div>
+                  <div className="text-[10px] font-mono uppercase text-zinc-400 font-bold">Total Assigned</div>
+                  <div className="text-lg font-black font-mono text-white mt-0.5">{modalStaffStats.total}</div>
+                </div>
+                <Layers className="w-4 h-4 text-purple-400" />
+              </div>
+              <div className="bg-zinc-950/90 border border-zinc-800 rounded-xl px-3.5 py-2.5 flex items-center justify-between">
+                <div>
+                  <div className="text-[10px] font-mono uppercase text-sky-400 font-bold">In Progress</div>
+                  <div className="text-lg font-black font-mono text-sky-400 mt-0.5">{modalStaffStats.inProgress}</div>
+                </div>
+                <Clock className="w-4 h-4 text-sky-400" />
+              </div>
+              <div className="bg-zinc-950/90 border border-zinc-800 rounded-xl px-3.5 py-2.5 flex items-center justify-between">
+                <div>
+                  <div className="text-[10px] font-mono uppercase text-emerald-400 font-bold">Completed</div>
+                  <div className="text-lg font-black font-mono text-emerald-400 mt-0.5">{modalStaffStats.completed}</div>
+                </div>
+                <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+              </div>
+              <div className="bg-zinc-950/90 border border-zinc-800 rounded-xl px-3.5 py-2.5 flex items-center justify-between">
+                <div>
+                  <div className="text-[10px] font-mono uppercase text-amber-400 font-bold">Not Started</div>
+                  <div className="text-lg font-black font-mono text-amber-400 mt-0.5">{modalStaffStats.notStarted}</div>
+                </div>
+                <Calendar className="w-4 h-4 text-amber-400" />
+              </div>
+            </div>
+
+            {/* Modal Body */}
+            <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
+              {isLoadingStaffEvents && modalStaffAllEvents.length === 0 ? (
+                <div className="py-16 px-4 bg-zinc-900/30 border border-zinc-850 rounded-2xl flex flex-col items-center justify-center text-center gap-3">
+                  <Loader2 className="w-8 h-8 animate-spin text-amber-400" />
+                  <div className="text-sm font-bold text-white font-mono">
+                    Fetching assigned events for {stripInvisibleChars(resolvedModalStaff.name)}...
+                  </div>
+                  <p className="text-xs text-zinc-400 max-w-md">
+                    Checking single- and multi-event order assignments across all records.
+                  </p>
+                </div>
+              ) : modalStaffAllEvents.length === 0 ? (
+                /* CLEAN EMPTY STATE WHEN STAFF HAS NO ASSIGNED EVENTS */
+                <div className="py-16 px-6 bg-zinc-900/30 border border-dashed border-zinc-800 rounded-2xl flex flex-col items-center justify-center text-center gap-3">
+                  <div className="w-12 h-12 rounded-2xl bg-zinc-900 border border-zinc-800 flex items-center justify-center text-zinc-400">
+                    <Calendar className="w-6 h-6 text-amber-400/80" />
+                  </div>
+                  <div className="space-y-1">
+                    <h4 className="text-sm sm:text-base font-bold text-white font-mono">
+                      No Assigned Events
+                    </h4>
+                    <p className="text-xs text-zinc-400 max-w-md leading-relaxed">
+                      {stripInvisibleChars(resolvedModalStaff.name) || 'This staff member'} currently has no assigned events across single- or multi-event orders.
+                    </p>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  {/* Search, Status & Date Filter Toolbar */}
+                  <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                    <div className="relative flex-1 max-w-md">
+                      <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        placeholder="Search Order ID, customer, event, role, venue..."
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                        className="w-full bg-zinc-900 border border-zinc-800 rounded-xl pl-8 pr-8 py-2 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-amber-500/50 font-mono"
+                      />
+                      {searchQuery && (
+                        <button
+                          type="button"
+                          onClick={() => setSearchQuery('')}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-white cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2 flex-wrap">
+                      {/* Status Filter */}
+                      <select
+                        value={statusFilter}
+                        onChange={(e) => setStatusFilter(e.target.value as any)}
+                        className="bg-zinc-900 border border-zinc-800 rounded-xl px-3 py-2 text-xs text-zinc-200 focus:outline-none focus:border-amber-500/50 font-mono cursor-pointer"
+                      >
+                        <option value="all">All Statuses ({modalStaffStats.total})</option>
+                        <option value="not_started">Not Started ({modalStaffStats.notStarted})</option>
+                        <option value="in_progress">In Progress ({modalStaffStats.inProgress})</option>
+                        <option value="completed">Completed ({modalStaffStats.completed})</option>
+                      </select>
+
+                      {/* Date Filter Dropdown */}
+                      <div className="relative" ref={filterRef}>
+                        <button
+                          type="button"
+                          onClick={() => setIsFilterOpen((prev) => !prev)}
+                          className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-mono font-bold border transition-colors cursor-pointer ${
+                            activeFilterType
+                              ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                              : 'bg-zinc-900 text-zinc-300 border-zinc-800 hover:text-white'
+                          }`}
+                        >
+                          <Filter className="w-3.5 h-3.5" />
+                          <span>{activeFilterType || 'All Dates'}</span>
+                          <ChevronDown className="w-3.5 h-3.5" />
+                        </button>
+
+                        {isFilterOpen && (
+                          <div className="absolute right-0 mt-2 w-64 bg-zinc-900 border border-zinc-800 rounded-xl shadow-2xl p-3 z-30 space-y-2">
+                            <div className="text-[10px] font-mono uppercase text-zinc-400 font-bold px-1">
+                              Reporting Date Filter
+                            </div>
+                            {(['This Month', 'Last Month', 'Last 3 Months'] as const).map((preset) => (
+                              <button
+                                key={preset}
+                                type="button"
+                                onClick={() => handleSelectPreset(preset)}
+                                className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs font-mono transition-colors cursor-pointer ${
+                                  activeFilterType === preset
+                                    ? 'bg-amber-500/20 text-amber-300 font-bold'
+                                    : 'text-zinc-300 hover:bg-zinc-800'
+                                }`}
+                              >
+                                {preset}
+                              </button>
+                            ))}
+
+                            <div className="pt-2 border-t border-zinc-800 space-y-2">
+                              <button
+                                type="button"
+                                onClick={() => setSelectedOption('Custom Date')}
+                                className={`w-full text-left px-2.5 py-1.5 rounded-lg text-xs font-mono transition-colors cursor-pointer ${
+                                  selectedOption === 'Custom Date' || activeFilterType === 'Custom Date'
+                                    ? 'bg-amber-500/20 text-amber-300 font-bold'
+                                    : 'text-zinc-300 hover:bg-zinc-800'
+                                }`}
+                              >
+                                Custom Date Range
+                              </button>
+                              {(selectedOption === 'Custom Date' || activeFilterType === 'Custom Date') && (
+                                <div className="space-y-2 px-1">
+                                  <input
+                                    type="date"
+                                    value={customStartDate}
+                                    onChange={(e) => setCustomStartDate(e.target.value)}
+                                    className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono"
+                                  />
+                                  <input
+                                    type="date"
+                                    value={customEndDate}
+                                    onChange={(e) => setCustomEndDate(e.target.value)}
+                                    className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-2.5 py-1.5 text-xs text-white font-mono"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={handleApplyCustomFilter}
+                                    className="w-full py-1.5 bg-amber-500 hover:bg-amber-400 text-black font-mono text-xs font-bold rounded-lg cursor-pointer"
+                                  >
+                                    Apply Range
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+
+                            {activeFilterType && (
+                              <button
+                                type="button"
+                                onClick={handleClearFilter}
+                                className="w-full py-1.5 text-xs font-mono text-rose-400 hover:bg-rose-500/10 rounded-lg cursor-pointer"
+                              >
+                                Clear Date Filter
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      {hasActiveModalFilters && (
+                        <button
+                          type="button"
+                          onClick={resetModalFilters}
+                          className="inline-flex items-center gap-1 px-2.5 py-2 bg-zinc-900 hover:bg-zinc-800 text-amber-300 border border-amber-500/30 rounded-xl text-xs font-mono font-bold cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                          <span>Reset Filters</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {modalFilteredEvents.length === 0 ? (
+                    <div className="py-12 px-4 bg-zinc-900/30 border border-dashed border-zinc-800 rounded-2xl flex flex-col items-center justify-center text-center gap-2.5">
+                      <Search className="w-6 h-6 text-zinc-500" />
+                      <div className="text-sm font-bold text-zinc-200 font-mono">
+                        No assigned events match current filters
+                      </div>
+                      <p className="text-xs text-zinc-500">
+                        Showing 0 of {modalStaffAllEvents.length} total assigned events.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={resetModalFilters}
+                        className="mt-1 px-3 py-1.5 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 rounded-xl text-xs font-mono font-bold cursor-pointer"
+                      >
+                        Reset Filters
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto rounded-xl border border-zinc-850 bg-zinc-950/60">
+                      <table className="w-full text-left border-collapse min-w-[960px] text-xs">
+                        <thead>
+                          <tr className="border-b border-zinc-850 bg-zinc-900/70 font-mono text-[10px] text-zinc-400 uppercase tracking-wider">
+                            <th className="px-3 py-3 font-bold text-center w-12">S.No</th>
+                            <th className="px-3.5 py-3 font-bold">Order ID</th>
+                            <th className="px-3.5 py-3 font-bold">Customer</th>
+                            <th className="px-3.5 py-3 font-bold">Event</th>
+                            <th className="px-3.5 py-3 font-bold">Assigned Role</th>
+                            <th className="px-3.5 py-3 font-bold">Reporting Date & Time</th>
+                            <th className="px-3.5 py-3 font-bold">Venue</th>
+                            <th className="px-3.5 py-3 font-bold text-center">Proofs</th>
+                            <th className="px-3.5 py-3 font-bold">Complete Date</th>
+                            <th className="px-3.5 py-3 font-bold">Status</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-zinc-900 text-zinc-300">
+                          {modalDisplayedEvents.map((ev, index) => {
+                            const serialNumber = showAllModalPages
+                              ? index + 1
+                              : (safeModalPage - 1) * MODAL_EVENTS_PAGE_SIZE + index + 1;
+                            const showDistinctEventName =
+                              ev.eventName &&
+                              ev.eventName.toLowerCase() !== ev.eventCategory.toLowerCase();
+
+                            return (
+                              <tr key={ev.key} className="hover:bg-zinc-900/50 transition-colors">
+                                <td className="px-3 py-3 text-center font-mono text-zinc-400 font-bold">
+                                  {serialNumber}
+                                </td>
+                                <td className="px-3.5 py-3 whitespace-nowrap">
+                                  <div className="font-mono font-bold text-violet-400">{ev.orderId}</div>
+                                  {ev.isMultiEvent && (
+                                    <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-purple-500/15 text-purple-300 border border-purple-500/30 font-mono text-[9px] font-bold uppercase">
+                                      Multi-Event
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="px-3.5 py-3">
+                                  <div className="font-bold text-white">{ev.customerName}</div>
+                                  {ev.customerMobile && (
+                                    <div className="text-[11px] font-mono text-zinc-400 mt-0.5">
+                                      📞 {ev.customerMobile}
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="px-3.5 py-3">
+                                  <div className="font-bold text-amber-300">{ev.eventCategory}</div>
+                                  {showDistinctEventName && (
+                                    <div className="text-[11px] text-zinc-400 mt-0.5">{ev.eventName}</div>
+                                  )}
+                                </td>
+                                <td className="px-3.5 py-3 whitespace-nowrap">
+                                  <span className="px-2 py-0.5 rounded bg-zinc-900 text-zinc-200 border border-zinc-800 font-mono text-[11px] font-bold">
+                                    {ev.staffRole || 'Crew'}
+                                  </span>
+                                </td>
+                                <td className="px-3.5 py-3 whitespace-nowrap font-mono">
+                                  <div className="text-zinc-200 font-bold">📅 {ev.reportingDate}</div>
+                                  <div className="text-[11px] text-amber-400 mt-0.5">⏰ {ev.reportingTime}</div>
+                                </td>
+                                <td className="px-3.5 py-3 max-w-[180px]">
+                                  <div className="flex items-start gap-1 text-zinc-300 text-xs">
+                                    {ev.venue && ev.venue !== '—' && (
+                                      <MapPin className="w-3.5 h-3.5 text-zinc-500 shrink-0 mt-0.5" />
+                                    )}
+                                    <span className="truncate" title={ev.venue}>
+                                      {ev.venue}
+                                    </span>
+                                  </div>
+                                </td>
+                                <td className="px-3.5 py-3 text-center whitespace-nowrap">
+                                  <button
+                                    type="button"
+                                    onClick={() => openProofModal(ev)}
+                                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-mono font-bold transition-colors cursor-pointer border ${
+                                      ev.proofs.length > 0
+                                        ? 'bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border-sky-500/30'
+                                        : 'bg-zinc-900 hover:bg-zinc-800 text-zinc-400 border-zinc-800'
+                                    }`}
+                                  >
+                                    <Camera className="w-3 h-3" />
+                                    <span>View ({ev.proofs.length})</span>
+                                  </button>
+                                </td>
+                                <td className="px-3.5 py-3 whitespace-nowrap font-mono text-[11px]">
+                                  <span className={ev.isCompleted ? 'text-emerald-400 font-bold' : 'text-zinc-500'}>
+                                    {ev.eventCompleteDate}
+                                  </span>
+                                </td>
+                                <td className="px-3.5 py-3 whitespace-nowrap">
+                                  <span
+                                    className={`px-2.5 py-0.5 rounded-full text-[10px] font-mono font-bold uppercase tracking-wider ${getStatusBadgeClass(
+                                      ev.currentStatus
+                                    )}`}
+                                  >
+                                    {ev.currentStatus}
+                                  </span>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+
+            {/* Modal Footer & Pagination Controls */}
+            <div className="p-3.5 sm:px-5 border-t border-zinc-800 bg-zinc-950 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="text-xs font-mono text-zinc-400">
+                {modalFilteredEvents.length > 0 ? (
+                  <span>
+                    Showing{' '}
+                    <strong className="text-white">
+                      {showAllModalPages
+                        ? `1–${modalFilteredEvents.length}`
+                        : `${(safeModalPage - 1) * MODAL_EVENTS_PAGE_SIZE + 1}–${Math.min(
+                            safeModalPage * MODAL_EVENTS_PAGE_SIZE,
+                            modalFilteredEvents.length
+                          )}`}
+                    </strong>{' '}
+                    of <strong className="text-white">{modalFilteredEvents.length}</strong> assigned{' '}
+                    {modalFilteredEvents.length === 1 ? 'event' : 'events'}
+                  </span>
+                ) : (
+                  <span>Total assigned: {modalStaffAllEvents.length}</span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2 flex-wrap justify-end">
+                {modalFilteredEvents.length > MODAL_EVENTS_PAGE_SIZE && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setShowAllModalPages((prev) => !prev)}
+                      className="px-2.5 py-1.5 bg-zinc-900 hover:bg-zinc-800 text-zinc-300 border border-zinc-800 rounded-lg text-xs font-mono font-bold cursor-pointer"
+                    >
+                      {showAllModalPages ? `Paginate (${MODAL_EVENTS_PAGE_SIZE}/page)` : `Show All (${modalFilteredEvents.length})`}
+                    </button>
+                    {!showAllModalPages && (
+                      <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setEventsModalPage((p) => Math.max(1, p - 1))}
+                          disabled={safeModalPage <= 1}
+                          className="p-1.5 bg-zinc-900 hover:bg-zinc-800 text-zinc-300 border border-zinc-800 rounded-lg cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                        >
+                          <ChevronLeft className="w-4 h-4" />
+                        </button>
+                        <span className="px-2.5 py-1 text-xs font-mono text-zinc-300">
+                          Page {safeModalPage} / {modalTotalPages}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setEventsModalPage((p) => Math.min(modalTotalPages, p + 1))}
+                          disabled={safeModalPage >= modalTotalPages}
+                          className="p-1.5 bg-zinc-900 hover:bg-zinc-800 text-zinc-300 border border-zinc-800 rounded-lg cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                        >
+                          <ChevronRight className="w-4 h-4" />
+                        </button>
+                      </div>
+                    )}
+                  </>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setEventsModalStaff(null)}
+                  className="px-4 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-mono font-bold rounded-xl cursor-pointer transition-colors"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* SINGLE EVENT PROOF MODAL FOR ASSIGNED EVENT */}
       {selectedProofEvent && (
         <div 
-          className="fixed inset-0 bg-black/85 backdrop-blur-md z-50 flex items-center justify-center p-4 animate-in fade-in duration-200"
+          className="fixed inset-0 bg-black/85 backdrop-blur-md z-[60] pointer-events-auto flex items-center justify-center p-4 animate-in fade-in duration-200"
           onClick={() => setSelectedProofEvent(null)}
         >
           <div 

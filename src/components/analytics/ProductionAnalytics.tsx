@@ -15,6 +15,7 @@ import {
 import { jsPDF } from 'jspdf';
 import { CameraLensStatsCard } from '../CameraLensStatsCard';
 import { formatDateDDMMYY } from '../../utils';
+import { scheduleObjectUrlRevoke } from '../../utils/runtimeResilience';
 import { DateFilterInput } from '../ui/DateFilterInput';
 
 export const ProductionAnalytics: React.FC = () => {
@@ -657,12 +658,14 @@ export const ProductionAnalytics: React.FC = () => {
             ];
             const csvString = '\uFEFF' + csvRows.map(row => row.map(val => `"${String(val).replace(/"/g, '""')}"`).join(',')).join('\n');
             const blob = new Blob([csvString], { type: 'text/csv;charset=utf-8;' });
+            const csvUrl = URL.createObjectURL(blob);
             const link = document.createElement('a');
-            link.href = URL.createObjectURL(blob);
+            link.href = csvUrl;
             link.download = `Production_Editors_Performance_Audit.csv`;
             document.body.appendChild(link);
             link.click();
             document.body.removeChild(link);
+            scheduleObjectUrlRevoke(csvUrl);
           };
 
           const downloadExcel = () => {
@@ -689,12 +692,14 @@ export const ProductionAnalytics: React.FC = () => {
             ];
             const xlsString = xlsHeader + xlsRows.map(row => row.map(v => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\r\n');
             const blob = new Blob([xlsString], { type: 'application/vnd.ms-excel;charset=utf-8;' });
+            const xlsUrl = URL.createObjectURL(blob);
             const link = document.createElement('a');
-            link.href = URL.createObjectURL(blob);
+            link.href = xlsUrl;
             link.download = `Production_Editors_Performance_Suite_${new Date().toISOString().split('T')[0]}.xls`;
             document.body.appendChild(link);
             link.click();
             document.body.removeChild(link);
+            scheduleObjectUrlRevoke(xlsUrl);
           };
 
           const downloadPDF = () => {

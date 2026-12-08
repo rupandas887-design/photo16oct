@@ -38,18 +38,20 @@ export const OwnerPasswordResetModule: React.FC = () => {
       if (!businessOwnerAccount?.id) return;
       try {
         const dbTargetId = mapToDbUserId(businessOwnerAccount.id);
-        const res = await fetch('/api/db/select', {
+        const { getErpAuthHeaders } = await import('../utils/authHeaders');
+        const authHeaders = await getErpAuthHeaders({ 'Content-Type': 'application/json' });
+        const res = await fetch('/api/auth/get-manager-password', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          headers: authHeaders,
           body: JSON.stringify({
-            table: 'users',
-            matchColumn: 'id',
-            matchValue: dbTargetId
+            userId: dbTargetId,
+            email: businessOwnerAccount.email
           })
         });
         const resData = await res.json();
-        if (isMounted && !hasUserEdited && resData.success && resData.data?.[0]?.password) {
-          setOwnerPassword(resData.data[0].password);
+        if (isMounted && !hasUserEdited && resData.success && resData.password) {
+          setOwnerPassword(resData.password);
         }
       } catch (err) {
         console.warn("Failed to fetch fresh owner password:", err);
@@ -77,38 +79,20 @@ export const OwnerPasswordResetModule: React.FC = () => {
     const fetchFreshOpsPassword = async () => {
       if (!operationsDashboardAccount?.id && !operationsDashboardAccount?.email) return;
       try {
-        let fetchedPwd = '';
-        if (operationsDashboardAccount?.id) {
-          const dbTargetId = mapToDbUserId(operationsDashboardAccount.id);
-          const res = await fetch('/api/db/select', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              table: 'users',
-              matchColumn: 'id',
-              matchValue: dbTargetId
-            })
-          });
-          const resData = await res.json();
-          if (resData.success && resData.data?.[0]?.password) {
-            fetchedPwd = resData.data[0].password;
-          }
-        }
-        if (!fetchedPwd && operationsDashboardAccount?.email) {
-          const res = await fetch('/api/db/select', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              table: 'users',
-              matchColumn: 'email',
-              matchValue: operationsDashboardAccount.email
-            })
-          });
-          const resData = await res.json();
-          if (resData.success && resData.data?.[0]?.password) {
-            fetchedPwd = resData.data[0].password;
-          }
-        }
+        const dbTargetId = operationsDashboardAccount?.id ? mapToDbUserId(operationsDashboardAccount.id) : undefined;
+        const { getErpAuthHeaders } = await import('../utils/authHeaders');
+        const authHeaders = await getErpAuthHeaders({ 'Content-Type': 'application/json' });
+        const res = await fetch('/api/auth/get-manager-password', {
+          method: 'POST',
+          credentials: 'include',
+          headers: authHeaders,
+          body: JSON.stringify({
+            userId: dbTargetId,
+            email: operationsDashboardAccount?.email
+          })
+        });
+        const resData = await res.json();
+        const fetchedPwd = resData.success && resData.password ? resData.password : '';
         if (isMounted && !hasOpsUserEdited && fetchedPwd) {
           setOpsPassword(fetchedPwd);
         }
@@ -138,38 +122,20 @@ export const OwnerPasswordResetModule: React.FC = () => {
     const fetchFreshProdPassword = async () => {
       if (!productionDashboardAccount?.id && !productionDashboardAccount?.email) return;
       try {
-        let fetchedPwd = '';
-        if (productionDashboardAccount?.id) {
-          const dbTargetId = mapToDbUserId(productionDashboardAccount.id);
-          const res = await fetch('/api/db/select', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              table: 'users',
-              matchColumn: 'id',
-              matchValue: dbTargetId
-            })
-          });
-          const resData = await res.json();
-          if (resData.success && resData.data?.[0]?.password) {
-            fetchedPwd = resData.data[0].password;
-          }
-        }
-        if (!fetchedPwd && productionDashboardAccount?.email) {
-          const res = await fetch('/api/db/select', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              table: 'users',
-              matchColumn: 'email',
-              matchValue: productionDashboardAccount.email
-            })
-          });
-          const resData = await res.json();
-          if (resData.success && resData.data?.[0]?.password) {
-            fetchedPwd = resData.data[0].password;
-          }
-        }
+        const dbTargetId = productionDashboardAccount?.id ? mapToDbUserId(productionDashboardAccount.id) : undefined;
+        const { getErpAuthHeaders } = await import('../utils/authHeaders');
+        const authHeaders = await getErpAuthHeaders({ 'Content-Type': 'application/json' });
+        const res = await fetch('/api/auth/get-manager-password', {
+          method: 'POST',
+          credentials: 'include',
+          headers: authHeaders,
+          body: JSON.stringify({
+            userId: dbTargetId,
+            email: productionDashboardAccount?.email
+          })
+        });
+        const resData = await res.json();
+        const fetchedPwd = resData.success && resData.password ? resData.password : '';
         if (isMounted && !hasProdUserEdited && fetchedPwd) {
           setProdPassword(fetchedPwd);
         }

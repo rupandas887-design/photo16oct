@@ -6,54 +6,203 @@ import { LoginScreen } from './components/LoginScreen';
 import { StudioLoader } from './components/StudioLoader';
 import { AppLogo } from './components/AppLogo';
 import { ModuleErrorBoundary } from './components/ModuleErrorBoundary';
-import { initGlobalModalViewportHandler, initGlobalErrorViewportHandler, getAllMatchingOrderIds, calculateStaffActiveBookingsCount } from './utils';
+import { GlobalToastPortal } from './components/ui/GlobalToastPortal';
+import { OperationsModule } from './components/OperationsModule';
+import { initGlobalModalViewportHandler, initGlobalErrorViewportHandler, getAllMatchingOrderIds, calculateStaffActiveBookingsCount, formatDateToDDMMYYYY } from './utils';
+import { normalizeDateRangeBounds } from './utils/dateSortingAndFiltering';
+import { cleanupRealtimeChannel } from './utils/runtimeResilience';
+import { fetchSharedTableRows, invalidateSharedLookupCache } from './utils/sharedLookupCache';
+import {
+  isSystemHealthAdminUser,
+  recordSlowScreenOrQuery,
+  SYSTEM_HEALTH_SLOW_THRESHOLD_MS,
+} from './utils/systemHealthLogger';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
   Briefcase, Camera, Video, Landmark, Shield, Users, User, Search, Info, Target, Sparkles, Menu, RefreshCw, Activity, Bell,
   UserPlus, Truck, Layers, CheckSquare, Clock, Play, BarChart3, LogOut, Calendar, TrendingUp, DollarSign, FileText, Package,
-  LayoutDashboard, ShieldCheck, ClipboardList
+  LayoutDashboard, ShieldCheck, ClipboardList, Filter, X
 } from 'lucide-react';
 
-function lazyWithRetry<T extends React.ComponentType<any>>(
-  importer: () => Promise<{ default: T }>,
-  retries = 3,
-  intervalMs = 400
-): React.LazyExoticComponent<T> {
-  return lazy(async () => {
-    let lastError: unknown;
-    for (let attempt = 0; attempt < retries; attempt++) {
-      try {
-        return await importer();
-      } catch (err) {
-        lastError = err;
-        await new Promise((resolve) => setTimeout(resolve, intervalMs * (attempt + 1)));
+const DYNAMIC_CHUNK_RELOAD_KEY = 'erp_dynamic_chunk_reload_at';
+const DYNAMIC_CHUNK_RELOAD_COOLDOWN_MS = 20_000;
+
+function isDynamicModuleFetchError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module|Loading chunk [\d\w-]+ failed|Unable to preload CSS/i.test(
+    msg
+  );
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('vite:preloadError', (event) => {
+    event.preventDefault();
+    try {
+      const lastReload = Number(window.sessionStorage.getItem(DYNAMIC_CHUNK_RELOAD_KEY) || '0');
+      const now = Date.now();
+      if (!lastReload || now - lastReload > DYNAMIC_CHUNK_RELOAD_COOLDOWN_MS) {
+        window.sessionStorage.setItem(DYNAMIC_CHUNK_RELOAD_KEY, String(now));
+        window.location.reload();
       }
+    } catch {
+      // Ignore storage access errors in restricted iframe contexts
     }
-    throw lastError;
   });
 }
 
-const SalesAnalytics = lazyWithRetry(() => import('./components/analytics/SalesAnalytics').then(m => ({ default: m.SalesAnalytics })));
-const OperationsAnalytics = lazyWithRetry(() => import('./components/analytics/OperationsAnalytics').then(m => ({ default: m.OperationsAnalytics })));
-const ProductionAnalytics = lazyWithRetry(() => import('./components/analytics/ProductionAnalytics').then(m => ({ default: m.ProductionAnalytics })));
-const BusinessOverviewAnalytics = lazyWithRetry(() => import('./components/analytics/BusinessOverviewAnalytics').then(m => ({ default: m.BusinessOverviewAnalytics })));
-const PendingPaymentsReport = lazyWithRetry(() => import('./components/analytics/PendingPaymentsReport').then(m => ({ default: m.PendingPaymentsReport })));
-const SalesDashboardModule = lazyWithRetry(() => import('./components/SalesDashboardModule').then(m => ({ default: m.SalesDashboardModule })));
-const OperationsModule = lazyWithRetry(() => import('./components/OperationsModule').then(m => ({ default: m.OperationsModule })));
-const StaffModule = lazyWithRetry(() => import('./components/StaffModule').then(m => ({ default: m.StaffModule })));
-const ProductionStaffModule = lazyWithRetry(() => import('./components/ProductionStaffModule').then(m => ({ default: m.ProductionStaffModule })));
-const OperationsStaffReport = lazyWithRetry(() => import('./components/OperationsStaffReport').then(m => ({ default: m.OperationsStaffReport })));
-const ProductionStaffReport = lazyWithRetry(() => import('./components/ProductionStaffReport').then(m => ({ default: m.ProductionStaffReport })));
-const ProductionModule = lazyWithRetry(() => import('./components/ProductionModule').then(m => ({ default: m.ProductionModule })));
-const ProductionExtensionContainer = lazyWithRetry(() => import('./components/ProductionDashboardUpdates').then(m => ({ default: m.ProductionExtensionContainer })));
-const StaffManagementModule = lazyWithRetry(() => import('./components/StaffManagementModule').then(m => ({ default: m.StaffManagementModule })));
-const PaymentsModule = lazyWithRetry(() => import('./components/PaymentsModule').then(m => ({ default: m.PaymentsModule })));
-const OrderSearch = lazyWithRetry(() => import('./components/OrderSearch').then(m => ({ default: m.OrderSearch })));
-const UserManagementModule = lazyWithRetry(() => import('./components/UserManagementModule').then(m => ({ default: m.UserManagementModule })));
-const SalesStaffManagementModule = lazyWithRetry(() => import('./components/SalesStaffManagementModule').then(m => ({ default: m.SalesStaffManagementModule })));
-const DatabaseHealthModule = lazyWithRetry(() => import('./components/DatabaseHealthModule').then(m => ({ default: m.DatabaseHealthModule })));
-const NotificationsModule = lazyWithRetry(() => import('./components/NotificationsModule').then(m => ({ default: m.NotificationsModule })));
-const BusinessOwnerDashboard = lazyWithRetry(() => import('./components/BusinessOwnerDashboard').then(m => ({ default: m.BusinessOwnerDashboard })));
+function lazyWithRetry<T extends React.ComponentType<any>>(
+  importer: () => Promise<{ default: T }>,
+  devModuleUrl?: string,
+  pickExport?: (mod: any) => T,
+  retries = 4
+): React.FC<React.ComponentProps<T>> {
+  const backoffSchedule = [500, 1000, 1800, 2800];
+
+  const createLazyInstance = () =>
+    lazy(async () => {
+      let lastError: unknown;
+      const isViteDev = Boolean((import.meta as any).env?.DEV);
+
+      for (let attempt = 0; attempt <= retries; attempt++) {
+        try {
+          if (attempt > 0 && isViteDev && devModuleUrl && isDynamicModuleFetchError(lastError)) {
+            const bustUrl = `${devModuleUrl}${devModuleUrl.includes('?') ? '&' : '?'}retry=${attempt}_${Date.now()}`;
+            const mod = await import(/* @vite-ignore */ bustUrl);
+            const resolved = pickExport ? pickExport(mod) : (mod.default as T);
+            if (resolved) {
+              return { default: resolved };
+            }
+          }
+          return await importer();
+        } catch (err) {
+          lastError = err;
+          if (attempt < retries) {
+            const delay = backoffSchedule[Math.min(attempt, backoffSchedule.length - 1)];
+            await new Promise((resolve) => setTimeout(resolve, delay));
+          }
+        }
+      }
+
+      // Replace the inner React.lazy instance so a failed fetch never remains permanently cached
+      InnerLazy = createLazyInstance();
+      throw lastError;
+    });
+
+  let InnerLazy = createLazyInstance();
+
+  const ResilientLazyComponent: React.FC<React.ComponentProps<T>> = (props) => {
+    const CurrentLazy = InnerLazy;
+    return <CurrentLazy {...props} />;
+  };
+
+  return ResilientLazyComponent;
+}
+
+const SalesAnalytics = lazyWithRetry(
+  () => import('./components/analytics/SalesAnalytics').then(m => ({ default: m.SalesAnalytics })),
+  '/src/components/analytics/SalesAnalytics.tsx',
+  m => m.SalesAnalytics
+);
+const OperationsAnalytics = lazyWithRetry(
+  () => import('./components/analytics/OperationsAnalytics').then(m => ({ default: m.OperationsAnalytics })),
+  '/src/components/analytics/OperationsAnalytics.tsx',
+  m => m.OperationsAnalytics
+);
+const ProductionAnalytics = lazyWithRetry(
+  () => import('./components/analytics/ProductionAnalytics').then(m => ({ default: m.ProductionAnalytics })),
+  '/src/components/analytics/ProductionAnalytics.tsx',
+  m => m.ProductionAnalytics
+);
+const BusinessOverviewAnalytics = lazyWithRetry(
+  () => import('./components/analytics/BusinessOverviewAnalytics').then(m => ({ default: m.BusinessOverviewAnalytics })),
+  '/src/components/analytics/BusinessOverviewAnalytics.tsx',
+  m => m.BusinessOverviewAnalytics
+);
+const PendingPaymentsReport = lazyWithRetry(
+  () => import('./components/analytics/PendingPaymentsReport').then(m => ({ default: m.PendingPaymentsReport })),
+  '/src/components/analytics/PendingPaymentsReport.tsx',
+  m => m.PendingPaymentsReport
+);
+const SalesDashboardModule = lazyWithRetry(
+  () => import('./components/SalesDashboardModule').then(m => ({ default: m.SalesDashboardModule })),
+  '/src/components/SalesDashboardModule.tsx',
+  m => m.SalesDashboardModule
+);
+const StaffModule = lazyWithRetry(
+  () => import('./components/StaffModule').then(m => ({ default: m.StaffModule })),
+  '/src/components/StaffModule.tsx',
+  m => m.StaffModule
+);
+const ProductionStaffModule = lazyWithRetry(
+  () => import('./components/ProductionStaffModule').then(m => ({ default: m.ProductionStaffModule })),
+  '/src/components/ProductionStaffModule.tsx',
+  m => m.ProductionStaffModule
+);
+const OperationsStaffReport = lazyWithRetry(
+  () => import('./components/OperationsStaffReport').then(m => ({ default: m.OperationsStaffReport })),
+  '/src/components/OperationsStaffReport.tsx',
+  m => m.OperationsStaffReport
+);
+const ProductionStaffReport = lazyWithRetry(
+  () => import('./components/ProductionStaffReport').then(m => ({ default: m.ProductionStaffReport })),
+  '/src/components/ProductionStaffReport.tsx',
+  m => m.ProductionStaffReport
+);
+const ProductionModule = lazyWithRetry(
+  () => import('./components/ProductionModule').then(m => ({ default: m.ProductionModule })),
+  '/src/components/ProductionModule.tsx',
+  m => m.ProductionModule
+);
+const ProductionExtensionContainer = lazyWithRetry(
+  () => import('./components/ProductionDashboardUpdates').then(m => ({ default: m.ProductionExtensionContainer })),
+  '/src/components/ProductionDashboardUpdates.tsx',
+  m => m.ProductionExtensionContainer
+);
+const StaffManagementModule = lazyWithRetry(
+  () => import('./components/StaffManagementModule').then(m => ({ default: m.StaffManagementModule })),
+  '/src/components/StaffManagementModule.tsx',
+  m => m.StaffManagementModule
+);
+const PaymentsModule = lazyWithRetry(
+  () => import('./components/PaymentsModule').then(m => ({ default: m.PaymentsModule })),
+  '/src/components/PaymentsModule.tsx',
+  m => m.PaymentsModule
+);
+const OrderSearch = lazyWithRetry(
+  () => import('./components/OrderSearch').then(m => ({ default: m.OrderSearch })),
+  '/src/components/OrderSearch.tsx',
+  m => m.OrderSearch
+);
+const UserManagementModule = lazyWithRetry(
+  () => import('./components/UserManagementModule').then(m => ({ default: m.UserManagementModule })),
+  '/src/components/UserManagementModule.tsx',
+  m => m.UserManagementModule
+);
+const SalesStaffManagementModule = lazyWithRetry(
+  () => import('./components/SalesStaffManagementModule').then(m => ({ default: m.SalesStaffManagementModule })),
+  '/src/components/SalesStaffManagementModule.tsx',
+  m => m.SalesStaffManagementModule
+);
+const DatabaseHealthModule = lazyWithRetry(
+  () => import('./components/DatabaseHealthModule').then(m => ({ default: m.DatabaseHealthModule })),
+  '/src/components/DatabaseHealthModule.tsx',
+  m => m.DatabaseHealthModule
+);
+const NotificationsModule = lazyWithRetry(
+  () => import('./components/NotificationsModule').then(m => ({ default: m.NotificationsModule })),
+  '/src/components/NotificationsModule.tsx',
+  m => m.NotificationsModule
+);
+const BusinessOwnerDashboard = lazyWithRetry(
+  () => import('./components/BusinessOwnerDashboard').then(m => ({ default: m.BusinessOwnerDashboard })),
+  '/src/components/BusinessOwnerDashboard.tsx',
+  m => m.BusinessOwnerDashboard
+);
+const SystemHealthMonitorModule = lazyWithRetry(
+  () => import('./components/SystemHealthMonitorModule').then(m => ({ default: m.SystemHealthMonitorModule })),
+  '/src/components/SystemHealthMonitorModule.tsx',
+  m => m.SystemHealthMonitorModule
+);
 
 const AccessDeniedView: React.FC<{ section: string }> = ({ section }) => {
   return (
@@ -149,29 +298,30 @@ const MainAppContent: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (currentRole !== 'Business Owner' || !supabaseClient) return;
+    if (currentRole !== 'Business Owner' || !supabaseClient || isSystemHealthAdminUser(currentUser)) return;
 
     let isMounted = true;
-    const fetchPending = async () => {
-      const { data: unlocks } = await supabaseClient.from('unlock_requests').select('*');
+    const fetchPending = async (forceRefresh = false) => {
+      const { data: unlocks } = await fetchSharedTableRows(supabaseClient, 'unlock_requests', { forceRefresh });
       if (isMounted && unlocks) {
         setUnlockRequests(unlocks);
       }
     };
-    fetchPending();
+    fetchPending(false);
 
     const channel = supabaseClient
       .channel('app_rt_unlock_requests')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'unlock_requests' }, () => {
-        fetchPending();
+        invalidateSharedLookupCache('unlock_requests');
+        fetchPending(true);
       })
       .subscribe();
 
     return () => {
       isMounted = false;
-      supabaseClient.removeChannel(channel);
+      void cleanupRealtimeChannel(supabaseClient, channel);
     };
-  }, [currentRole]);
+  }, [currentRole, currentUser]);
 
   const pendingApprovalCount = useMemo(() => {
     if (currentRole !== 'Business Owner' || !orders) return 0;
@@ -301,7 +451,13 @@ const MainAppContent: React.FC = () => {
     }
   }
 
+  const isSystemHealthAdmin = isSystemHealthAdminUser(currentUser);
+
   const isTabAllowed = (tab: string): boolean => {
+    if (tab === 'system_health') {
+      return isSystemHealthAdmin;
+    }
+
     if (currentRole === 'Business Owner') {
       return [
         'owner_overview',
@@ -432,12 +588,14 @@ const MainAppContent: React.FC = () => {
     | 'owner_operations_report'
     | 'owner_production_report'
     | 'password_reset'
+    | 'system_health'
     | 'notifications'
   >(() => {
     try {
       const savedUser = localStorage.getItem('erp_current_user');
       if (savedUser) {
         const user = JSON.parse(savedUser);
+        if (isSystemHealthAdminUser(user)) return 'system_health';
         if (user?.role === 'Sales Team') return 'sales';
         if (user?.role === 'Operations Team') return 'operations';
         if (user?.role === 'Production Team') return 'production';
@@ -453,8 +611,8 @@ const MainAppContent: React.FC = () => {
     if (window.innerWidth < 1024) {
       setSidebarOpen(false);
     }
-    // Refresh data immediately when dashboard opens/changes
-    refreshData();
+    // Refresh data if stale when dashboard opens/changes
+    refreshData(false);
   };
 
   const handleSubTabSelect = (subTab: any) => {
@@ -462,8 +620,8 @@ const MainAppContent: React.FC = () => {
     if (window.innerWidth < 1024) {
       setSidebarOpen(false);
     }
-    // Refresh data immediately when dashboard opens/changes
-    refreshData();
+    // Refresh data if stale when dashboard opens/changes
+    refreshData(false);
   };
 
   // Automatically dispatch close-all-popups event when any tab or sub-tab changes
@@ -515,12 +673,46 @@ const MainAppContent: React.FC = () => {
   const prevRoleRef = useRef<string>(currentRole);
   const prevUserRef = useRef<any>(null);
 
+  // Silently monitor workspace/screen hydration speed (> 2,500 ms) without ever interrupting UI
+  const screenLoadStartedAtRef = useRef<number | null>(null);
+  useEffect(() => {
+    try {
+      if (!currentUser || activeTab === 'system_health') {
+        screenLoadStartedAtRef.current = null;
+        return;
+      }
+      if (isDataLoading) {
+        if (screenLoadStartedAtRef.current === null) {
+          screenLoadStartedAtRef.current = Date.now();
+        }
+      } else if (screenLoadStartedAtRef.current !== null) {
+        const elapsedMs = Date.now() - screenLoadStartedAtRef.current;
+        screenLoadStartedAtRef.current = null;
+        if (elapsedMs > SYSTEM_HEALTH_SLOW_THRESHOLD_MS) {
+          const readableScreen = activeTab.split('_').join(' ');
+          recordSlowScreenOrQuery(
+            'Workspace Screen',
+            `Load ${readableScreen} screen`,
+            elapsedMs
+          );
+        }
+      }
+    } catch {
+      // silent guard
+    }
+  }, [isDataLoading, currentUser, activeTab]);
+
   // Guard direct unauthorized access by syncing active tabs with user roles
   useEffect(() => {
     if (currentUser) {
       // 1. Detect fresh login/session recovery and direct to appropriate landing tab
-      if (!prevUserRef.current) {
-        if (currentRole === 'Business Owner') {
+      if (!prevUserRef.current || isSystemHealthAdminUser(prevUserRef.current) !== isSystemHealthAdmin) {
+        if (isSystemHealthAdmin) {
+          setActiveTab('system_health');
+          prevUserRef.current = currentUser;
+          prevRoleRef.current = currentRole;
+          return;
+        } else if (currentRole === 'Business Owner') {
           setActiveTab('owner_overview');
         } else if (currentRole === 'Sales Team') {
           setActiveTab('sales');
@@ -534,9 +726,22 @@ const MainAppContent: React.FC = () => {
       }
       prevUserRef.current = currentUser;
 
+      if (!isSystemHealthAdmin && activeTab === 'system_health') {
+        if (currentRole === 'Business Owner') setActiveTab('owner_overview');
+        else if (currentRole === 'Sales Team') setActiveTab('sales');
+        else if (currentRole === 'Operations Team') setActiveTab('operations');
+        else if (currentRole === 'Production Team') setActiveTab('production');
+        else setActiveTab('staff_dashboard');
+        return;
+      }
+
       // 2. Detect on-the-fly role changes (e.g. from RoleSwitcher/Admin switch)
       if (prevRoleRef.current !== currentRole) {
         prevRoleRef.current = currentRole;
+        if (isSystemHealthAdmin) {
+          setActiveTab('system_health');
+          return;
+        }
         if (currentRole === 'Business Owner') {
           setActiveTab('owner_overview');
           return;
@@ -942,6 +1147,9 @@ const MainAppContent: React.FC = () => {
           </div>
           <nav className="space-y-1.5">
             {[
+              ...(isSystemHealthAdmin
+                ? [{ id: 'system_health', label: 'System Health', icon: Activity, color: 'text-emerald-400', badge: null }]
+                : []),
               { id: 'owner_overview', label: '1. Business Overview', icon: LayoutDashboard, color: 'text-amber-400' },
               { id: 'owner_calendar', label: '2. Event Calendar', icon: Calendar, color: 'text-purple-400' },
               { id: 'owner_approval', label: '3. Waiting Approval', icon: ShieldCheck, color: 'text-emerald-400', badge: pendingApprovalCount > 0 ? pendingApprovalCount : null },
@@ -1004,12 +1212,20 @@ const MainAppContent: React.FC = () => {
   return (
     <>
       {networkBanner && (
-        <div className={`fixed top-0 left-0 right-0 z-50 px-4 py-2 text-center text-xs font-mono font-bold tracking-wider shadow-lg flex items-center justify-center gap-2 ${
-          networkBanner.type === 'offline' ? 'bg-rose-600 text-white' : 'bg-amber-500 text-zinc-950 animate-pulse'
-        }`}>
-          <span>{networkBanner.type === 'offline' ? '⚠️' : '⏳'}</span>
-          <span>{networkBanner.text}</span>
-        </div>
+        <GlobalToastPortal>
+          <div className="fixed top-0 inset-x-0 z-[99999] pointer-events-none flex justify-center px-4 pt-2">
+            <div
+              className={`pointer-events-auto px-4 py-2 rounded-xl text-center text-xs font-mono font-bold tracking-wider shadow-2xl flex items-center justify-center gap-2 border ${
+                networkBanner.type === 'offline'
+                  ? 'bg-rose-600 text-white border-rose-400/40'
+                  : 'bg-amber-500 text-zinc-950 border-amber-600 animate-pulse'
+              }`}
+            >
+              <span>{networkBanner.type === 'offline' ? '⚠️' : '⏳'}</span>
+              <span>{networkBanner.text}</span>
+            </div>
+          </div>
+        </GlobalToastPortal>
       )}
       {showInitialLoader && (
         <StudioLoader 
@@ -1058,61 +1274,137 @@ const MainAppContent: React.FC = () => {
 
           {/* Dashboard Header - Global Filter Section */}
           {['sales_analytics', 'operations_analytics', 'production_analytics', 'business_overview_analytics', 'owner_team_performance', 'owner_revenue', 'owner_calendar', 'owner_reports'].includes(activeTab) && (
-            <div id="global_date_filter_header" className="bg-zinc-950/70 border border-zinc-900 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 shadow-xl">
-              <div className="flex items-center gap-3">
-                <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-500">
-                  <Calendar className="w-5 h-5" />
+            <div id="global_date_filter_header" className="bg-zinc-950/70 border border-zinc-900 rounded-2xl p-4 flex flex-col gap-3 shadow-xl">
+              <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+                <div className="flex items-center gap-3">
+                  <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-500">
+                    <Calendar className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-xs font-black uppercase tracking-wider text-zinc-300 font-mono">
+                      Global Temporal Range
+                    </h3>
+                    <p className="text-[10px] text-zinc-500 font-sans">
+                      Inclusive analytical date filter:{' '}
+                      {globalDateRange.start || globalDateRange.end ? (
+                        <>
+                          <span className="text-amber-400 font-bold font-mono">
+                            {globalDateRange.start ? (formatDateToDDMMYYYY(globalDateRange.start) || globalDateRange.start) : 'Any'}
+                          </span>{' '}
+                          to{' '}
+                          <span className="text-amber-400 font-bold font-mono">
+                            {globalDateRange.end ? (formatDateToDDMMYYYY(globalDateRange.end) || globalDateRange.end) : 'Any'}
+                          </span>
+                        </>
+                      ) : (
+                        <span className="text-emerald-400 font-bold font-mono">All Time (All Historical & Upcoming Dates)</span>
+                      )}
+                    </p>
+                  </div>
                 </div>
-                <div>
-                  <h3 className="text-xs font-black uppercase tracking-wider text-zinc-300 font-mono">
-                    Global Temporal Range
-                  </h3>
-                  <p className="text-[10px] text-zinc-500 font-sans">
-                    Refined analytical bound parameters: <span className="text-amber-400 font-bold font-mono">{globalDateRange.start}</span> to <span className="text-amber-400 font-bold font-mono">{globalDateRange.end}</span>
-                  </p>
+
+                <div className="flex flex-wrap items-center gap-3 text-xs font-mono">
+                  <div className="flex items-center gap-2">
+                    <span className="text-zinc-500 uppercase font-bold text-[10px]">Start Date:</span>
+                    <input
+                      type="date"
+                      id="filter_start_date"
+                      value={startInput}
+                      onChange={(e) => setStartInput(e.target.value)}
+                      className="bg-zinc-900/95 border border-zinc-800 rounded-xl px-3 py-1.5 text-zinc-200 focus:outline-none focus:border-amber-500 font-mono text-xs cursor-pointer"
+                    />
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-zinc-500 uppercase font-bold text-[10px]">End Date:</span>
+                    <input
+                      type="date"
+                      id="filter_end_date"
+                      value={endInput}
+                      onChange={(e) => setEndInput(e.target.value)}
+                      className="bg-zinc-900/95 border border-zinc-800 rounded-xl px-3 py-1.5 text-zinc-200 focus:outline-none focus:border-amber-500 font-mono text-xs cursor-pointer"
+                    />
+                  </div>
+                  <div className="flex gap-2">
+                    <button
+                      id="btn_apply_filter"
+                      type="button"
+                      onClick={() => {
+                        const bounds = normalizeDateRangeBounds(startInput, endInput);
+                        const nextStart = bounds.start || '';
+                        const nextEnd = bounds.end || '';
+                        setStartInput(nextStart);
+                        setEndInput(nextEnd);
+                        setGlobalDateRange({ start: nextStart, end: nextEnd });
+                      }}
+                      className="px-4 py-2 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-400 hover:bg-amber-500/25 hover:border-amber-500/50 transition-all font-bold cursor-pointer hover:shadow-[0_0_12px_rgba(245,158,11,0.08)] text-[11px] uppercase tracking-wider h-9"
+                    >
+                      Apply Filter
+                    </button>
+                    <button
+                      id="btn_all_time_filter"
+                      type="button"
+                      onClick={() => {
+                        setStartInput('');
+                        setEndInput('');
+                        setGlobalDateRange({ start: '', end: '' });
+                      }}
+                      className="px-3 py-2 rounded-xl bg-zinc-900 border border-zinc-800 text-zinc-300 hover:bg-zinc-850 hover:text-white hover:border-zinc-700 transition-all font-bold cursor-pointer text-[11px] uppercase tracking-wider h-9"
+                    >
+                      All Time
+                    </button>
+                    <button
+                      id="btn_reset_filter"
+                      type="button"
+                      onClick={() => {
+                        resetGlobalDateRange();
+                      }}
+                      className="px-4 py-2 rounded-xl bg-zinc-900 border border-zinc-800 text-zinc-400 hover:bg-zinc-850 hover:text-zinc-200 hover:border-zinc-700 transition-all font-bold cursor-pointer text-[11px] uppercase tracking-wider h-9"
+                    >
+                      Reset Month
+                    </button>
+                  </div>
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-3 text-xs font-mono">
-                <div className="flex items-center gap-2">
-                  <span className="text-zinc-500 uppercase font-bold text-[10px]">Start Date:</span>
-                  <input
-                    type="date"
-                    id="filter_start_date"
-                    value={startInput}
-                    onChange={(e) => setStartInput(e.target.value)}
-                    className="bg-zinc-900/95 border border-zinc-800 rounded-xl px-3 py-1.5 text-zinc-200 focus:outline-none focus:border-amber-500 font-mono text-xs cursor-pointer"
-                  />
-                </div>
-                <div className="flex items-center gap-2">
-                  <span className="text-zinc-500 uppercase font-bold text-[10px]">End Date:</span>
-                  <input
-                    type="date"
-                    id="filter_end_date"
-                    value={endInput}
-                    onChange={(e) => setEndInput(e.target.value)}
-                    className="bg-zinc-900/95 border border-zinc-800 rounded-xl px-3 py-1.5 text-zinc-200 focus:outline-none focus:border-amber-500 font-mono text-xs cursor-pointer"
-                  />
-                </div>
-                <div className="flex gap-2">
+              {(globalDateRange.start || globalDateRange.end) && (
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-zinc-900">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[10px] font-mono font-bold uppercase text-amber-400 flex items-center gap-1">
+                      <Filter className="w-3 h-3" /> Active Date Filter:
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-mono font-bold bg-amber-500/10 text-amber-300 border border-amber-500/30">
+                      <span>
+                        {globalDateRange.start ? (formatDateToDDMMYYYY(globalDateRange.start) || globalDateRange.start) : 'Any'} →{' '}
+                        {globalDateRange.end ? (formatDateToDDMMYYYY(globalDateRange.end) || globalDateRange.end) : 'Any'} (Inclusive)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setStartInput('');
+                          setEndInput('');
+                          setGlobalDateRange({ start: '', end: '' });
+                        }}
+                        className="text-zinc-400 hover:text-rose-400 transition-colors cursor-pointer"
+                        title="Clear date filter (show All Time)"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </span>
+                  </div>
                   <button
-                    id="btn_apply_filter"
-                    onClick={() => setGlobalDateRange({ start: startInput, end: endInput })}
-                    className="px-4 py-2 rounded-xl bg-amber-500/15 border border-amber-500/30 text-amber-400 hover:bg-amber-500/25 hover:border-amber-500/50 transition-all font-bold cursor-pointer hover:shadow-[0_0_12px_rgba(245,158,11,0.08)] text-[11px] uppercase tracking-wider h-9"
-                  >
-                    Apply Filter
-                  </button>
-                  <button
-                    id="btn_reset_filter"
+                    type="button"
                     onClick={() => {
-                      resetGlobalDateRange();
+                      setStartInput('');
+                      setEndInput('');
+                      setGlobalDateRange({ start: '', end: '' });
                     }}
-                    className="px-4 py-2 rounded-xl bg-zinc-900 border border-zinc-800 text-zinc-400 hover:bg-zinc-850 hover:text-zinc-200 hover:border-zinc-700 transition-all font-bold cursor-pointer text-[11px] uppercase tracking-wider h-9"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[10px] font-mono font-bold uppercase bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/30 transition-colors cursor-pointer"
                   >
-                    Reset Filter
+                    <RefreshCw className="w-3 h-3" />
+                    <span>Clear Filter</span>
                   </button>
                 </div>
-              </div>
+              )}
             </div>
           )}
 
@@ -1154,7 +1446,7 @@ const MainAppContent: React.FC = () => {
                       {activeTab === 'production_analytics' && <ProductionAnalytics />}
                       {activeTab === 'business_overview_analytics' && <BusinessOverviewAnalytics />}
                       {activeTab === 'revenue_analytics' && <BusinessOverviewAnalytics />}
-                      {activeTab === 'staff_performance_analytics' && <ProductionModule activeSubTab="staff_performance" />}
+                      {activeTab === 'staff_performance_analytics' && <ProductionModule activeSubTab="staff_performance" setActiveSubTab={setActiveSubTab} />}
                       {activeTab === 'dashboard' && currentRole === 'Business Owner' && <BusinessOwnerDashboard activeSection="overview" onSectionChange={(sec) => setActiveTab(sec as any)} />}
                       {activeTab === 'sales' && (currentRole === 'Business Owner' || currentRole === 'Sales Team') && <SalesDashboardModule activeSubTab={activeSalesSubTab} setActiveSubTab={setActiveSalesSubTab} />}
                       {activeTab === 'operations' && (currentRole === 'Business Owner' || currentRole === 'Operations Team') && (
@@ -1180,6 +1472,7 @@ const MainAppContent: React.FC = () => {
                       {activeTab === 'sales_staff_management' && currentRole === 'Business Owner' && <SalesStaffManagementModule />}
                       {activeTab === 'users' && currentRole === 'Business Owner' && <UserManagementModule />}
                       {activeTab === 'diagnostics' && currentRole === 'Business Owner' && <DatabaseHealthModule />}
+                      {activeTab === 'system_health' && isSystemHealthAdmin && <SystemHealthMonitorModule />}
                     </Suspense>
                   </ModuleErrorBoundary>
                 )}

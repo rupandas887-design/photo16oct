@@ -11,6 +11,7 @@ import { supabaseClient } from '../../supabaseClient';
 import { checkGlobalStaffUniqueness, formatStaffErrorMessage, verifyStaffDatabaseUniqueness, cleanPhone, cleanEmail, scrollToFirstError, formatDateDDMMYY, formatTime12Hour } from '../../utils';
 import { withTimeout } from '../../utils/asyncTimeout';
 import { parseDateTimeToTimestamp } from '../ui/ListSortFilter';
+import { appendImperativeToastToGlobalPortal } from '../ui/GlobalToastPortal';
 
 export const OperationsStaffManagement: React.FC = () => {
   const { currentRole, staff, productionStaff = [], users = [], addStaff, updateStaff, operations, leads, orders, staffAssignments, fetchStaffPasswordStatus } = useRole();
@@ -338,11 +339,11 @@ export const OperationsStaffManagement: React.FC = () => {
           setShowCurrentPassword(true);
         }
         const toast = document.createElement('div');
-        toast.className = 'fixed bottom-4 right-4 bg-emerald-600 text-white px-4 py-2 rounded-xl shadow-lg z-50 font-sans text-sm font-bold flex items-center gap-2 animate-in slide-in-from-bottom-5';
+        toast.className = 'fixed bottom-4 right-4 bg-emerald-600 text-white px-4 py-2 rounded-xl shadow-lg z-[99999] pointer-events-auto font-sans text-sm font-bold flex items-center gap-2 animate-in slide-in-from-bottom-5';
         toast.innerHTML = cleanPwd
           ? '✅ Staff details & login password updated successfully.'
           : '✅ Staff details updated successfully.';
-        document.body.appendChild(toast);
+        appendImperativeToastToGlobalPortal(toast);
         setTimeout(() => toast.remove(), 3000);
         handleCancel();
       } else {
@@ -351,9 +352,9 @@ export const OperationsStaffManagement: React.FC = () => {
           password: finalPassword
         } as any);
         const toast = document.createElement('div');
-        toast.className = 'fixed bottom-4 right-4 bg-emerald-600 text-white px-4 py-2 rounded-xl shadow-lg z-50 font-sans text-sm font-bold flex items-center gap-2 animate-in slide-in-from-bottom-5';
+        toast.className = 'fixed bottom-4 right-4 bg-emerald-600 text-white px-4 py-2 rounded-xl shadow-lg z-[99999] pointer-events-auto font-sans text-sm font-bold flex items-center gap-2 animate-in slide-in-from-bottom-5';
         toast.innerHTML = '✅ Staff onboarded successfully.';
-        document.body.appendChild(toast);
+        appendImperativeToastToGlobalPortal(toast);
         setTimeout(() => toast.remove(), 3000);
         handleCancel();
       }
@@ -391,15 +392,15 @@ export const OperationsStaffManagement: React.FC = () => {
       setOperatingId(staffId);
       await updateStaff(staffId, { status: newStatus });
       const toast = document.createElement('div');
-      toast.className = 'fixed bottom-4 right-4 bg-emerald-600 text-white px-4 py-2 rounded-xl shadow-lg z-50 font-sans text-sm font-bold flex items-center gap-2 animate-in slide-in-from-bottom-5';
+      toast.className = 'fixed bottom-4 right-4 bg-emerald-600 text-white px-4 py-2 rounded-xl shadow-lg z-[99999] pointer-events-auto font-sans text-sm font-bold flex items-center gap-2 animate-in slide-in-from-bottom-5';
       toast.innerHTML = `✅ Staff member successfully ${newStatus === 'Active' ? 'activated' : 'deactivated'}.`;
-      document.body.appendChild(toast);
+      appendImperativeToastToGlobalPortal(toast);
       setTimeout(() => toast.remove(), 3000);
     } catch (err: any) {
       const toast = document.createElement('div');
-      toast.className = 'fixed bottom-4 right-4 bg-rose-600 text-white px-4 py-2 rounded-xl shadow-lg z-50 font-sans text-sm font-bold flex items-center gap-2 animate-in slide-in-from-bottom-5';
+      toast.className = 'fixed bottom-4 right-4 bg-rose-600 text-white px-4 py-2 rounded-xl shadow-lg z-[99999] pointer-events-auto font-sans text-sm font-bold flex items-center gap-2 animate-in slide-in-from-bottom-5';
       toast.innerHTML = `❌ Failed to update status: ${err.message || err}`;
-      document.body.appendChild(toast);
+      appendImperativeToastToGlobalPortal(toast);
       setTimeout(() => toast.remove(), 3000);
     } finally {
       setOperatingId(null);

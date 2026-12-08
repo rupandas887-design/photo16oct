@@ -4,7 +4,7 @@ import { X, Search, Calendar, Info, Download, FileSpreadsheet, Filter, ChevronDo
 import { jsPDF } from 'jspdf';
 import * as XLSX from 'xlsx';
 import { formatINR, formatDateDDMMYY } from '../utils';
-import { compareRecordsByDate } from './ui/ListSortFilter';
+import { compareRecordsByEventDateOrder } from '../utils/dateSortingAndFiltering';
 import { formatReportDate } from './BusinessOwnerDashboard';
 import { useDropdownAutoClose } from './ui/useDropdownCoordinator';
 
@@ -54,7 +54,7 @@ export const BusinessOwnerCardDetailModal: React.FC<BusinessOwnerCardDetailModal
   const filterBtnRef = useRef<HTMLButtonElement>(null);
   const filterMenuRef = useRef<HTMLDivElement>(null);
 
-  const isEventEndModal = cardType === 'ops_event_end' || (typeof title === 'string' && title.toLowerCase().includes('event end'));
+  const isEventEndModal = cardType === 'ops_event_end';
 
   useDropdownAutoClose({
     isOpen: filterMenuOpen,
@@ -119,7 +119,7 @@ export const BusinessOwnerCardDetailModal: React.FC<BusinessOwnerCardDetailModal
         });
       });
     }
-    return [...list].sort((a, b) => compareRecordsByDate(a, b, 'latest'));
+    return [...list].sort((a, b) => compareRecordsByEventDateOrder(a, b, 'latest'));
   }, [data, searchTerm, isEventEndModal, eventEndFilter]);
 
   // Helper to detect date column or value
@@ -582,6 +582,47 @@ export const BusinessOwnerCardDetailModal: React.FC<BusinessOwnerCardDetailModal
 
         {/* Content Table Container */}
         <div className="flex-1 overflow-y-auto p-6">
+          {(searchTerm.trim() || (isEventEndModal && eventEndFilter !== 'all')) && (
+            <div className="mb-4 px-3.5 py-2.5 bg-amber-500/10 border border-amber-500/25 rounded-xl flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[10px] font-mono font-bold uppercase text-amber-400">Active Filters:</span>
+                {searchTerm.trim() && (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg text-[11px] font-mono font-bold bg-zinc-900 text-amber-300 border border-amber-500/30">
+                    <span>Search: "{searchTerm.trim()}"</span>
+                    <button
+                      type="button"
+                      onClick={() => setSearchTerm('')}
+                      className="text-zinc-400 hover:text-rose-400 cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
+                )}
+                {isEventEndModal && eventEndFilter !== 'all' && (
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg text-[11px] font-mono font-bold bg-zinc-900 text-purple-300 border border-purple-500/30">
+                    <span>Footage: {eventEndFilter === 'uploaded' ? 'Final Link Uploaded' : 'Final Link Not Uploaded'}</span>
+                    <button
+                      type="button"
+                      onClick={() => setEventEndFilter('all')}
+                      className="text-zinc-400 hover:text-rose-400 cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchTerm('');
+                  if (isEventEndModal) setEventEndFilter('all');
+                }}
+                className="px-2.5 py-1 rounded-lg text-[10px] font-mono font-bold uppercase bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 cursor-pointer"
+              >
+                Reset Filters
+              </button>
+            </div>
+          )}
           {filterDescription && (
             <div className="mb-4 p-3 bg-zinc-900/60 border border-zinc-850 rounded-xl flex items-start gap-2.5 text-xs text-zinc-400">
               <Info className={`w-4 h-4 ${activeColors.text} mt-0.5 flex-shrink-0`} />

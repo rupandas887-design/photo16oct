@@ -2,6 +2,7 @@ import React, { useState, useRef, useEffect, useId } from 'react';
 import { createPortal } from 'react-dom';
 import { formatTime12Hour, formatDateDDMMYY } from '../utils';
 import { broadcastDropdownOpen } from './ui/useDropdownCoordinator';
+import { normalizeToYMD, sortSubEventsChronologically } from '../utils/dateSortingAndFiltering';
 
 interface EventDropdownCellProps {
   type: 'name' | 'date' | 'time';
@@ -187,17 +188,7 @@ export const EventDropdownCell: React.FC<EventDropdownCellProps> = ({ type, item
           onClick={(e) => e.stopPropagation()}
         >
           {type === 'name' && events && events.length > 0 ? (
-            [...events].sort((a, b) => {
-              const tA = a.event_date ? new Date(a.event_date).getTime() : 0;
-              const tB = b.event_date ? new Date(b.event_date).getTime() : 0;
-              if (tA && tB && tA !== tB) return tB - tA;
-              if (tA && !tB) return -1;
-              if (!tA && tB) return 1;
-              const ca = new Date(a?.created_at || a?.createdAt || 0).getTime();
-              const cb = new Date(b?.created_at || b?.createdAt || 0).getTime();
-              if (ca && cb && ca !== cb) return cb - ca;
-              return String(b.id || '').localeCompare(String(a.id || ''));
-            }).map((ev, idx) => {
+            sortSubEventsChronologically(events).map((ev, idx) => {
               const name = ev.event_name || '';
               const date = ev.event_date ? formatDateDDMMYY(ev.event_date) : '—';
               const time = ev.event_start_time ? formatTime12Hour(ev.event_start_time) : '—';
@@ -220,7 +211,17 @@ export const EventDropdownCell: React.FC<EventDropdownCellProps> = ({ type, item
               );
             })
           ) : (
-            items.map((item, idx) => (
+            (type === 'date'
+              ? [...items].sort((a, b) => {
+                  const yA = normalizeToYMD(a);
+                  const yB = normalizeToYMD(b);
+                  if (yA && yB && yA !== yB) return yA.localeCompare(yB);
+                  if (yA && !yB) return -1;
+                  if (!yA && yB) return 1;
+                  return 0;
+                })
+              : items
+            ).map((item, idx) => (
               <div
                 key={idx}
                 className="px-4 py-2 text-[11px] font-medium text-zinc-300 border-b border-zinc-900/60 last:border-0 hover:bg-zinc-900/50 transition-colors text-left font-mono"

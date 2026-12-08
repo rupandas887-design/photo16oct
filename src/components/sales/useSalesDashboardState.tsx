@@ -4,6 +4,7 @@ import {
   FileText, Plus, Edit, CheckSquare, Search, Filter, Ban, X, Phone, Mail, MapPin, Calendar, DollarSign, Clock, Users, ArrowRight, ChevronDown, ChevronUp, Check, Package, Trash, Trash2, Eye, Loader2, CheckCircle2, RefreshCw, MessageSquare, AlertCircle
 } from 'lucide-react';
 import { useRole, mapUserFieldsFromDb, INITIAL_PACKAGES, getStatusRank, isFollowUpDateTimeReached } from '../RoleContext';
+import { getErpAuthHeaders } from '../../utils/authHeaders';
 import { supabaseClient } from '../../supabaseClient';
 import { Lead, CurrentStage, LeadPackage, EVENT_TYPES, PACKAGE_CATEGORIES, ACTIVE_STAGE_GROUPS, LeadEvent } from '../../types';
 import { formatINR, formatIndianPhoneNumber, validateIndianMobile, formatTime12Hour, getCustomers, triggerAutoScrollAndFocus, normalizeCategory, parseTeamMembers, formatQtyItem, formatQtyArray, formatQtyList, formatDateDDMMYY, getStoredCustomCategories, saveCustomCategoryToStorage, deserializeLeadEvents } from '../../utils';
@@ -21,6 +22,20 @@ import { TimePicker12Hour } from '../TimePicker12Hour';
 import { UpdatePaymentModal } from '../analytics/UpdatePaymentModal';
 import { SearchablePackageSelect } from './SearchablePackageSelect';
 import { withTimeout } from '../../utils/asyncTimeout';
+import { cleanupRealtimeChannel, revokeObjectUrlSafely, scheduleObjectUrlRevoke } from '../../utils/runtimeResilience';
+import {
+  checkSharedPackagesCategoryColumn,
+  fetchSharedTableRows,
+  invalidateSharedLookupCache,
+} from '../../utils/sharedLookupCache';
+import {
+  buildEventSortLookupContext,
+  compareByUpcomingEventDate,
+  compareRecordsByEventDateOrder,
+  extractRecordEventDates,
+  isWithinInclusiveDateRange,
+  normalizeToYMD
+} from '../../utils/dateSortingAndFiltering';
 
 export const useSalesDashboardState = (externalActiveTab?: string, externalSetActiveTab?: (tab: any) => void) => {
   const { 
@@ -81,12 +96,11 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
   useEffect(() => {
     if (!supabaseClient) return;
 
-    const fetchUnlockRequests = async () => {
-      const { data, error } = await supabaseClient
-        .from('unlock_requests')
-        .select('*');
+    let isMounted = true;
+    const fetchUnlockRequests = async (forceRefresh = false) => {
+      const { data, error } = await fetchSharedTableRows(supabaseClient, 'unlock_requests', { forceRefresh });
       
-      if (!error && data) {
+      if (isMounted && !error && data) {
         const normalized = data.map((r: any) => {
           const isApproved = r.request_status === 'Approved' || r.status === 'Approved';
           const isCompleted = r.request_status === 'Completed' || r.status === 'Completed';
@@ -105,17 +119,21 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
       }
     };
 
-    fetchUnlockRequests();
+    fetchUnlockRequests(false);
 
     const channel = supabaseClient
-      .channel('rt-unlock_requests-sales')
+      .channel('rt-unlock_requests-sales-dashboard')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'unlock_requests' }, () => {
-        fetchUnlockRequests();
+        invalidateSharedLookupCache('unlock_requests');
+        if (isMounted) {
+          fetchUnlockRequests(true);
+        }
       })
       .subscribe();
 
     return () => {
-      supabaseClient.removeChannel(channel);
+      isMounted = false;
+      void cleanupRealtimeChannel(supabaseClient, channel);
     };
   }, []);
 
@@ -129,20 +147,19 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
       let dList: string[] = [];
 
       if (supabaseClient) {
-        const { data: rData } = await supabaseClient
-          .from('custom_roles')
-          .select('role_name')
-          .eq('status', 'Active');
+        const [{ data: rData }, { data: dData }] = await Promise.all([
+          fetchSharedTableRows(supabaseClient, 'custom_roles'),
+          fetchSharedTableRows(supabaseClient, 'custom_deliverables'),
+        ]);
         if (rData && rData.length > 0) {
-          rList = rData.map((r: any) => r.role_name);
+          rList = rData
+            .filter((r: any) => r && r.status === 'Active' && r.role_name)
+            .map((r: any) => r.role_name);
         }
-
-        const { data: dData } = await supabaseClient
-          .from('custom_deliverables')
-          .select('deliverable_name')
-          .eq('status', 'Active');
         if (dData && dData.length > 0) {
-          dList = dData.map((d: any) => d.deliverable_name);
+          dList = dData
+            .filter((d: any) => d && d.status === 'Active' && d.deliverable_name)
+            .map((d: any) => d.deliverable_name);
         }
       }
 
@@ -259,6 +276,7 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    scheduleObjectUrlRevoke(url);
   };
 
   const handlePrintReport = () => {
@@ -366,7 +384,7 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
     const checkCategoryColumn = async () => {
       if (!supabaseClient) return;
       try {
-        const { error } = await supabaseClient.from('packages').select('category').limit(0);
+        const error = await checkSharedPackagesCategoryColumn(supabaseClient);
         if (error && (error.code === '42703' || error.message?.toLowerCase().includes('column') || error.message?.toLowerCase().includes('does not exist'))) {
           setDbCategoryError(
             `❌ Database Schema Alert: The 'category' column is missing from the 'packages' table in Supabase. Although the app is safely resolving categories using automated description serialization, categories are not stored as a dedicated column at the database level.`
@@ -377,7 +395,7 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
       }
     };
     checkCategoryColumn();
-  }, [packages]);
+  }, []);
 
   React.useEffect(() => {
     const handleClose = () => {
@@ -1430,6 +1448,11 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
     "7. Edited data will be shared via Google Drive link."
   );
   const [generatedPDFBlobUrl, setGeneratedPDFBlobUrl] = useState<string>('');
+  useEffect(() => {
+    return () => {
+      revokeObjectUrlSafely(generatedPDFBlobUrl);
+    };
+  }, [generatedPDFBlobUrl]);
   const [activeQuoteNum, setActiveQuoteNum] = useState<string>('');
   const [showStep3Popup, setShowStep3Popup] = useState<boolean>(false);
   const [step3Option, setStep3Option] = useState<'negotiation' | 'quotation_send'>('negotiation');
@@ -2591,8 +2614,12 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
 
     const currentLeadId = isEdit ? (selectedLead?.lead_id || wizardLeadData.lead_id) : (selectedLead?.lead_id || createForm.lead_id || '');
     const activeLead = selectedLead || leads?.find((l: any) => l.lead_id === currentLeadId);
-    const linkedOrder = orders?.find((o: any) => currentLeadId && (o.lead_id === currentLeadId || o.order_id === currentLeadId));
-    const resolvedOrderId = selectedLead?.order_id || (selectedLead as any)?.Order_ID || linkedOrder?.order_id || (activeLead as any)?.order_id || wizardLeadData.order_id || '';
+    const matchingOrders = (orders || []).filter((o: any) => currentLeadId && (o.lead_id === currentLeadId || o.order_id === currentLeadId));
+    const linkedOrder = matchingOrders.find((o: any) => o.status !== 'Cancelled' && (o as any).order_status !== 'Cancelled') || matchingOrders[0];
+    const rawCandidateOrderId = selectedLead?.order_id || (selectedLead as any)?.Order_ID || linkedOrder?.order_id || (activeLead as any)?.order_id || wizardLeadData.order_id || '';
+    const resolvedOrderId = (rawCandidateOrderId && rawCandidateOrderId !== currentLeadId && !/^LD[-_0-9]/i.test(String(rawCandidateOrderId)))
+      ? String(rawCandidateOrderId).trim()
+      : '';
     const linkedPayment = linkedOrder ? payments?.find((p: any) => p.order_id === linkedOrder.order_id) : payments?.find((p: any) => (resolvedOrderId && p.order_id === resolvedOrderId) || (currentLeadId && p.lead_id === currentLeadId));
 
     const isOrderConfirmed = Boolean(
@@ -2619,12 +2646,6 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
       if (saved) localPending = JSON.parse(saved) || [];
     } catch (_) {}
 
-    let approvedIds = new Set<string>();
-    try {
-      const appSaved = localStorage.getItem('approved_payment_history_ids');
-      if (appSaved) approvedIds = new Set(JSON.parse(appSaved));
-    } catch (_) {}
-
     let rejectedIds = new Set<string>();
     try {
       const rejSaved = localStorage.getItem('rejected_payment_history_ids');
@@ -2632,29 +2653,32 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
     } catch (_) {}
 
     const combinedHistMap = new Map<string, any>();
-    (paymentHistory || []).forEach((h: any) => {
+    localPending.forEach((h: any) => {
       const k = String(h.id || h.payment_history_id || '');
       if (k) combinedHistMap.set(k, h);
     });
-    localPending.forEach((h: any) => {
+    (paymentHistory || []).forEach((h: any) => {
       const k = String(h.id || h.payment_history_id || '');
-      if (k && !combinedHistMap.has(k)) combinedHistMap.set(k, h);
+      if (k) combinedHistMap.set(k, { ...combinedHistMap.get(k), ...h });
     });
 
-    const validOrderHistories = Array.from(combinedHistMap.values()).filter((h: any) => {
+    const allOrderHistories = Array.from(combinedHistMap.values()).filter((h: any) => {
       const hid = String(h.order_id || '').trim();
       if (!hid) return false;
-      const isMatch = (matchOrderId && hid === matchOrderId) || 
-                      (matchLeadId && (hid === matchLeadId || hid === `ORD-${matchLeadId}`));
-      if (!isMatch) return false;
+      return (matchOrderId && hid === matchOrderId) ||
+             (matchLeadId && (hid === matchLeadId || hid === `ORD-${matchLeadId}`));
+    });
 
+    const validOrderHistories = allOrderHistories.filter((h: any) => {
       const histId = String(h.id || h.payment_history_id || '');
-      const isRejected = h.approval_status === 'Rejected' || 
-        rejectedIds.has(histId) || 
+      const status = String(h.approval_status || '').trim();
+      const isRejected = status === 'Rejected' ||
+        status === 'Cancelled' ||
+        rejectedIds.has(histId) ||
         (typeof h.notes === 'string' && (
-          h.notes.includes('Rejected') || 
-          h.notes.includes('[REJECTED]') || 
-          h.notes.endsWith('- Rejected') || 
+          h.notes.includes('Rejected') ||
+          h.notes.includes('[REJECTED]') ||
+          h.notes.endsWith('- Rejected') ||
           h.notes.toLowerCase().includes('rejected by business owner')
         ));
       return !isRejected;
@@ -2667,13 +2691,13 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
       return false;
     });
 
-    if (advanceItems.length > 0) {
+    if (allOrderHistories.length > 0) {
       advanceAmt = advanceItems.reduce((sum: number, h: any) => sum + (Number(h.amount) || 0), 0);
     } else if (isOrderConfirmed) {
-      if (linkedOrder && linkedOrder.advance_received !== undefined && Number(linkedOrder.advance_received) > 0) {
-        advanceAmt = Number(linkedOrder.advance_received);
-      } else if (linkedPayment && linkedPayment.advance_received !== undefined && Number(linkedPayment.advance_received) > 0 && linkedPayment.payment_status !== 'Rejected' && linkedPayment.payment_status !== 'Cancelled') {
+      if (linkedPayment && linkedPayment.payment_status !== 'Rejected' && linkedPayment.payment_status !== 'Cancelled' && linkedPayment.advance_received !== undefined && Number(linkedPayment.advance_received) > 0) {
         advanceAmt = Number(linkedPayment.advance_received);
+      } else if (linkedOrder && linkedOrder.advance_received !== undefined && Number(linkedOrder.advance_received) > 0) {
+        advanceAmt = Number(linkedOrder.advance_received);
       } else if (wizardLeadData.advance_received !== undefined && Number(wizardLeadData.advance_received) > 0) {
         advanceAmt = Number(wizardLeadData.advance_received);
       } else if (activeLead?.advance_collected !== undefined && Number(activeLead.advance_collected) > 0) {
@@ -2702,6 +2726,12 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
         otherMap.set(label, (otherMap.get(label) || 0) + amt);
       }
     });
+    if (allOrderHistories.length === 0 && linkedPayment && linkedPayment.payment_status !== 'Rejected' && linkedPayment.payment_status !== 'Cancelled') {
+      const payFin = Number(linkedPayment.final_payment_received) || 0;
+      const payAdd = Number(linkedPayment.additional_received) || 0;
+      if (payFin > 0) otherMap.set('Final Payment', (otherMap.get('Final Payment') || 0) + payFin);
+      if (payAdd > 0) otherMap.set('Additional Payment', (otherMap.get('Additional Payment') || 0) + payAdd);
+    }
     otherMap.forEach((amt, lbl) => {
       paymentsBreakdown.push({ label: lbl, amount: amt });
     });
@@ -3095,18 +3125,13 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
         if (paymentData.exactOrderId && !leadObj.order_id) {
           leadObj.order_id = paymentData.exactOrderId;
         }
-        if (paymentData.hasAdvance || paymentData.advanceAmount > 0) {
-          leadObj.advance_received = paymentData.advanceAmount;
-          leadObj.advance_payment_received = paymentData.advanceAmount;
-          leadObj.advance_collected = paymentData.advanceAmount;
-          leadObj.is_order_confirmed = true;
-        }
-        if (paymentData.paymentsBreakdown && paymentData.paymentsBreakdown.length > 0) {
-          leadObj.payments_breakdown = paymentData.paymentsBreakdown;
-        }
+        leadObj.advance_received = paymentData.advanceAmount;
+        leadObj.advance_payment_received = paymentData.advanceAmount;
+        leadObj.advance_collected = paymentData.advanceAmount;
+        leadObj.payments_breakdown = paymentData.paymentsBreakdown || [];
         leadObj.total_paid_amount = paymentData.totalPaidAmount;
         leadObj.pending_amount = paymentData.pendingAmount;
-        if (paymentData.totalPaidAmount > 0) {
+        if (paymentData.hasAdvance || paymentData.advanceAmount > 0 || paymentData.totalPaidAmount > 0) {
           leadObj.is_order_confirmed = true;
         }
       } catch (pErr) {
@@ -3175,18 +3200,13 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
         if (paymentData.exactOrderId && !leadObj.order_id) {
           leadObj.order_id = paymentData.exactOrderId;
         }
-        if (paymentData.hasAdvance || paymentData.advanceAmount > 0) {
-          leadObj.advance_received = paymentData.advanceAmount;
-          leadObj.advance_payment_received = paymentData.advanceAmount;
-          leadObj.advance_collected = paymentData.advanceAmount;
-          leadObj.is_order_confirmed = true;
-        }
-        if (paymentData.paymentsBreakdown && paymentData.paymentsBreakdown.length > 0) {
-          leadObj.payments_breakdown = paymentData.paymentsBreakdown;
-        }
+        leadObj.advance_received = paymentData.advanceAmount;
+        leadObj.advance_payment_received = paymentData.advanceAmount;
+        leadObj.advance_collected = paymentData.advanceAmount;
+        leadObj.payments_breakdown = paymentData.paymentsBreakdown || [];
         leadObj.total_paid_amount = paymentData.totalPaidAmount;
         leadObj.pending_amount = paymentData.pendingAmount;
-        if (paymentData.totalPaidAmount > 0) {
+        if (paymentData.hasAdvance || paymentData.advanceAmount > 0 || paymentData.totalPaidAmount > 0) {
           leadObj.is_order_confirmed = true;
         }
       } catch (pErr) {
@@ -3246,18 +3266,13 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
         if (paymentData.exactOrderId && !leadObj.order_id) {
           leadObj.order_id = paymentData.exactOrderId;
         }
-        if (paymentData.hasAdvance || paymentData.advanceAmount > 0) {
-          leadObj.advance_received = paymentData.advanceAmount;
-          leadObj.advance_payment_received = paymentData.advanceAmount;
-          leadObj.advance_collected = paymentData.advanceAmount;
-          leadObj.is_order_confirmed = true;
-        }
-        if (paymentData.paymentsBreakdown && paymentData.paymentsBreakdown.length > 0) {
-          leadObj.payments_breakdown = paymentData.paymentsBreakdown;
-        }
+        leadObj.advance_received = paymentData.advanceAmount;
+        leadObj.advance_payment_received = paymentData.advanceAmount;
+        leadObj.advance_collected = paymentData.advanceAmount;
+        leadObj.payments_breakdown = paymentData.paymentsBreakdown || [];
         leadObj.total_paid_amount = paymentData.totalPaidAmount;
         leadObj.pending_amount = paymentData.pendingAmount;
-        if (paymentData.totalPaidAmount > 0) {
+        if (paymentData.hasAdvance || paymentData.advanceAmount > 0 || paymentData.totalPaidAmount > 0) {
           leadObj.is_order_confirmed = true;
         }
       } catch (pErr) {
@@ -3284,7 +3299,10 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
       console.log("✔ PDF generated");
       const pdfBlob = doc.output('blob');
       const blobUrl = URL.createObjectURL(pdfBlob);
-      setGeneratedPDFBlobUrl(blobUrl);
+      setGeneratedPDFBlobUrl((prevUrl) => {
+        revokeObjectUrlSafely(prevUrl);
+        return blobUrl;
+      });
 
       // Download the PDF automatically as requested
       const pdfFileName = generateQuotationPdfFileName(leadObj);
@@ -3718,6 +3736,7 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
     }
     const selectedPkgId = selectedPkg?.package_id || 'Custom Package';
     const rawEvents = isEdit ? crmEvents : createEvents;
+    const origEventIndexMap = new Map((Array.isArray(rawEvents) ? rawEvents : []).map((e, i) => [e, i]));
     const currentEvents = sortEventsAscending(rawEvents);
     const isMulti = currentEvents && currentEvents.length > 1;
     const inclusionsList = (!isMulti && (editableInclusions[selectedPkgId] || editableInclusions['Custom Package'] || editableInclusions['custom_package'])) || [];
@@ -3826,9 +3845,10 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
             {currentEvents && currentEvents.length > 0 ? (() => {
               const isMulti = currentEvents.length > 1;
               return currentEvents.map((event, eventIdx) => {
-                const evId = String(event.id || event.event_id || `EV-${eventIdx + 1}`);
-                const evAltId = String(event.event_id || event.id || `EVT-0${eventIdx + 1}`);
-                const evIdxKey = `EV-${eventIdx + 1}`;
+                const origIdx = origEventIndexMap.get(event) ?? eventIdx;
+                const evId = String(event.id || event.event_id || `EV-${origIdx + 1}`);
+                const evAltId = String(event.event_id || event.id || `EVT-0${origIdx + 1}`);
+                const evIdxKey = `EV-${origIdx + 1}`;
                 const eventKey = `${selectedPkgId}_${evId}`;
                 const altKey = `Custom Package_${evId}`;
                 const customKey = `custom_package_${evId}`;
@@ -4879,6 +4899,12 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
           showToastMsg("❌ Please complete all required fields before saving.", "error");
           return false;
         }
+        if (Number(wizardLeadData.advance_received) > Number(wizardLeadData.final_amount) + 0.01) {
+          const msg = `Payment exceeds the remaining quotation amount. Maximum payable amount is ₹${Math.max(0, Number(wizardLeadData.final_amount)).toLocaleString('en-IN')}.`;
+          showValidationError("input_advance_received", msg);
+          showToastMsg(msg, "error");
+          return false;
+        }
 
         if (crmEvents && crmEvents.length > 0) {
           for (const ev of crmEvents) {
@@ -4953,9 +4979,11 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
           }
 
           // Proxy call fallback
+          const authHeaders = await getErpAuthHeaders();
           await fetch('/api/db/update', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            credentials: 'include',
+            headers: authHeaders,
             body: JSON.stringify({
               table: 'unlock_requests',
               matchColumn: 'lead_id',
@@ -4967,7 +4995,8 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
           if (orderId && orderId !== leadId) {
             await fetch('/api/db/update', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              credentials: 'include',
+              headers: authHeaders,
               body: JSON.stringify({
                 table: 'unlock_requests',
                 matchColumn: 'order_id',
@@ -8228,8 +8257,12 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
       showToastMsg("Please enter Final Amount.", "error");
       return;
     }
-    if (advanceReceived === undefined || isNaN(advanceReceived)) {
+    if (advanceReceived === undefined || isNaN(advanceReceived) || Number(advanceReceived) < 0) {
       showToastMsg("Please enter Advance Paid Amount.", "error");
+      return;
+    }
+    if (Number(advanceReceived) > Number(finalPackageAmount) + 0.01) {
+      showToastMsg(`Payment exceeds the remaining quotation amount. Maximum payable amount is ₹${Math.max(0, Number(finalPackageAmount)).toLocaleString('en-IN')}.`, "error");
       return;
     }
 
@@ -8329,6 +8362,10 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
       }
       if (followUpForm.advance_received === undefined || isNaN(followUpForm.advance_received) || Number(followUpForm.advance_received) <= 0) {
         showToastMsg("Please enter Advance Paid Amount.", "error");
+        return;
+      }
+      if (Number(followUpForm.advance_received) > Number(followUpForm.quotation_amount) + 0.01) {
+        showToastMsg(`Payment exceeds the remaining quotation amount. Maximum payable amount is ₹${Math.max(0, Number(followUpForm.quotation_amount)).toLocaleString('en-IN')}.`, "error");
         return;
       }
       if (!followUpForm.transaction_id || !followUpForm.transaction_id.trim()) {
@@ -8677,6 +8714,11 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
     const numAdvance = (confirmForm.advance_received !== '' && confirmForm.advance_received !== undefined && confirmForm.advance_received !== null) ? Number(confirmForm.advance_received) : 0;
     if (isNaN(numAdvance) || numAdvance < 0) {
       showToastMsg("Please enter a valid Advance Paid Amount.", "error");
+      inFlightConfirmRef.current = false;
+      return;
+    }
+    if (numAdvance > effectiveFinalAmt + 0.01) {
+      showToastMsg(`Payment exceeds the remaining quotation amount. Maximum payable amount is ₹${Math.max(0, effectiveFinalAmt).toLocaleString('en-IN')}.`, "error");
       inFlightConfirmRef.current = false;
       return;
     }
@@ -9059,55 +9101,27 @@ export const useSalesDashboardState = (externalActiveTab?: string, externalSetAc
             return statusLower === filterLower;
           })();
     const matchesSales = filterSalesPerson === '' || lead.sales_person === filterSalesPerson;
-    const matchesDate = filterDate === '' || lead.event_date === filterDate;
+    const normalizedFilterDate = filterDate ? normalizeToYMD(filterDate) : null;
+    const matchesDate =
+      !normalizedFilterDate ||
+      normalizeToYMD(lead.event_date) === normalizedFilterDate ||
+      extractRecordEventDates(lead).some((e) => e.ymd === normalizedFilterDate);
 
-    let matchesDateRange = true;
-    if (appliedStartDate) {
-      matchesDateRange = matchesDateRange && (lead.created_date >= appliedStartDate);
-    }
-    if (appliedEndDate) {
-      matchesDateRange = matchesDateRange && (lead.created_date <= appliedEndDate);
-    }
+    const matchesDateRange = isWithinInclusiveDateRange(
+      lead.created_date || lead.created_at,
+      appliedStartDate,
+      appliedEndDate
+    );
 
     return matchesSearch && matchesSource && matchesStatus && matchesSales && matchesDate && matchesDateRange;
-  }).sort((a, b) => {
-    const parseRegistrationTimestamp = (leadObj: Lead): number => {
-      const raw = leadObj.created_at || (leadObj as any).timestamp || (leadObj as any).created_time || leadObj.created_date || (leadObj as any).registered_date || (leadObj as any).registration_date || leadObj.updated_at;
-      if (!raw) return 0;
-      if (typeof raw === 'number') return raw;
-      const s = String(raw).trim();
-      if (!s) return 0;
-      const parsed = new Date(s).getTime();
-      if (!isNaN(parsed) && parsed > 0) return parsed;
-      if (/^\d{1,2}[-/]\d{1,2}[-/]\d{4}/.test(s)) {
-        const parts = s.split(/[-/]/);
-        const day = parseInt(parts[0], 10);
-        const month = parseInt(parts[1], 10) - 1;
-        const year = parseInt(parts[2], 10);
-        const d = new Date(year, month, day);
-        if (!isNaN(d.getTime())) return d.getTime();
-      }
-      return 0;
-    };
-
-    const timeB = parseRegistrationTimestamp(b);
-    const timeA = parseRegistrationTimestamp(a);
-    if (timeA !== timeB && timeA > 0 && timeB > 0) {
-      return sortOrder === 'oldest' ? timeA - timeB : timeB - timeA;
-    }
-    if (timeB > 0 && timeA === 0) return sortOrder === 'oldest' ? -1 : 1;
-    if (timeA > 0 && timeB === 0) return sortOrder === 'oldest' ? 1 : -1;
-
-    const idA = (a.lead_id || '').trim();
-    const idB = (b.lead_id || '').trim();
-    const numA = parseInt(idA.replace(/\D/g, ''), 10);
-    const numB = parseInt(idB.replace(/\D/g, ''), 10);
-    if (!isNaN(numA) && !isNaN(numB) && numA !== numB) {
-      return sortOrder === 'oldest' ? numA - numB : numB - numA;
-    }
-    const comp = idA.localeCompare(idB, undefined, { numeric: true, sensitivity: 'base' });
-    return sortOrder === 'oldest' ? comp : -comp;
   });
+
+  const salesEventSortCtx = React.useMemo(
+    () => buildEventSortLookupContext({ leads, orders }),
+    [leads, orders]
+  );
+
+  filteredLeads.sort((a, b) => compareRecordsByEventDateOrder(a, b, sortOrder, salesEventSortCtx));
 
     return {
     PACKAGES_LIST,

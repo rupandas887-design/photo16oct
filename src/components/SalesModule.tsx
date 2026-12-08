@@ -2,6 +2,13 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { AddNoteModal } from "./AddNoteModal";
 import { createPortal } from 'react-dom';
 import { useRole, mapUserFieldsFromDb, INITIAL_PACKAGES, getStatusRank, isFollowUpDateTimeReached } from './RoleContext';
+import { getErpAuthHeaders } from '../utils/authHeaders';
+import { cleanupRealtimeChannel, revokeObjectUrlSafely, scheduleObjectUrlRevoke } from '../utils/runtimeResilience';
+import {
+  checkSharedPackagesCategoryColumn,
+  fetchSharedTableRows,
+  invalidateSharedLookupCache,
+} from '../utils/sharedLookupCache';
 import { supabaseClient } from '../supabaseClient';
 import { AnimatedSalesGreeting } from './sales/AnimatedSalesGreeting';
 import { DashboardGreetingHeader } from './DashboardGreetingHeader';
@@ -10,6 +17,7 @@ import {
 } from 'lucide-react';
 import { Lead, CurrentStage, LeadPackage, EVENT_TYPES, PACKAGE_CATEGORIES, ACTIVE_STAGE_GROUPS, LeadEvent } from '../types';
 import { StatusText } from './ui/StatusText';
+import { GlobalToastPortal } from './ui/GlobalToastPortal';
 import { EventDropdownCell } from './EventDropdownCell';
 import { UnifiedEventDropdownCell } from './UnifiedEventDropdownCell';
 import { EventCategoryCell } from './EventCategoryCell';
@@ -42,6 +50,11 @@ import { TimePicker12Hour } from './TimePicker12Hour';
 import { jsPDF } from 'jspdf';
 import { SearchablePackageSelect } from './sales/SearchablePackageSelect';
 import { fetchAndResolveLatestPaymentData, verifyAndFormatLeadPackagePayload, getStep3FinalQuotationAmount, checkIsLeadCrmLocked, parseTeamMembersJsonToRecord, parseDeliverablesJsonToRecord } from './SalesUtils';
+import {
+  buildEventSortLookupContext,
+  compareRecordsByEventDateOrder,
+  sortSubEventsChronologically,
+} from '../utils/dateSortingAndFiltering';
 
 interface LocalEditableInputProps {
   value: string;
@@ -1955,12 +1968,11 @@ export const SalesModule: React.FC<SalesModuleProps> = ({ activeSubTab: external
   useEffect(() => {
     if (!supabaseClient) return;
 
-    const fetchUnlockRequests = async () => {
-      const { data, error } = await supabaseClient
-        .from('unlock_requests')
-        .select('*');
+    let isMounted = true;
+    const fetchUnlockRequests = async (forceRefresh = false) => {
+      const { data, error } = await fetchSharedTableRows(supabaseClient, 'unlock_requests', { forceRefresh });
       
-      if (!error && data) {
+      if (isMounted && !error && data) {
         const normalized = data.map((r: any) => {
           const isApproved = r.request_status === 'Approved' || r.status === 'Approved';
           const isCompleted = r.request_status === 'Completed' || r.status === 'Completed';
@@ -1979,17 +1991,21 @@ export const SalesModule: React.FC<SalesModuleProps> = ({ activeSubTab: external
       }
     };
 
-    fetchUnlockRequests();
+    fetchUnlockRequests(false);
 
     const channel = supabaseClient
-      .channel('rt-unlock_requests-sales')
+      .channel('rt-unlock_requests-sales-module')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'unlock_requests' }, () => {
-        fetchUnlockRequests();
+        invalidateSharedLookupCache('unlock_requests');
+        if (isMounted) {
+          fetchUnlockRequests(true);
+        }
       })
       .subscribe();
 
     return () => {
-      supabaseClient.removeChannel(channel);
+      isMounted = false;
+      void cleanupRealtimeChannel(supabaseClient, channel);
     };
   }, []);
 
@@ -2003,20 +2019,19 @@ export const SalesModule: React.FC<SalesModuleProps> = ({ activeSubTab: external
       let dList: string[] = [];
 
       if (supabaseClient) {
-        const { data: rData } = await supabaseClient
-          .from('custom_roles')
-          .select('role_name')
-          .eq('status', 'Active');
+        const [{ data: rData }, { data: dData }] = await Promise.all([
+          fetchSharedTableRows(supabaseClient, 'custom_roles'),
+          fetchSharedTableRows(supabaseClient, 'custom_deliverables'),
+        ]);
         if (rData && rData.length > 0) {
-          rList = rData.map((r: any) => r.role_name);
+          rList = rData
+            .filter((r: any) => r && r.status === 'Active' && r.role_name)
+            .map((r: any) => r.role_name);
         }
-
-        const { data: dData } = await supabaseClient
-          .from('custom_deliverables')
-          .select('deliverable_name')
-          .eq('status', 'Active');
         if (dData && dData.length > 0) {
-          dList = dData.map((d: any) => d.deliverable_name);
+          dList = dData
+            .filter((d: any) => d && d.status === 'Active' && d.deliverable_name)
+            .map((d: any) => d.deliverable_name);
         }
       }
 
@@ -2132,6 +2147,7 @@ export const SalesModule: React.FC<SalesModuleProps> = ({ activeSubTab: external
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    scheduleObjectUrlRevoke(url);
   };
 
   const handlePrintReport = () => {
@@ -2238,7 +2254,7 @@ export const SalesModule: React.FC<SalesModuleProps> = ({ activeSubTab: external
     const checkCategoryColumn = async () => {
       if (!supabaseClient) return;
       try {
-        const { error } = await supabaseClient.from('packages').select('category').limit(0);
+        const error = await checkSharedPackagesCategoryColumn(supabaseClient);
         if (error && (error.code === '42703' || error.message?.toLowerCase().includes('column') || error.message?.toLowerCase().includes('does not exist'))) {
           setDbCategoryError(
             `❌ Database Schema Alert: The 'category' column is missing from the 'packages' table in Supabase. Although the app is safely resolving categories using automated description serialization, categories are not stored as a dedicated column at the database level.`
@@ -2249,7 +2265,7 @@ export const SalesModule: React.FC<SalesModuleProps> = ({ activeSubTab: external
       }
     };
     checkCategoryColumn();
-  }, [packages]);
+  }, []);
 
   React.useEffect(() => {
     const handleClose = () => {
@@ -3269,6 +3285,11 @@ export const SalesModule: React.FC<SalesModuleProps> = ({ activeSubTab: external
     "7. Edited data will be shared via Google Drive link."
   );
   const [generatedPDFBlobUrl, setGeneratedPDFBlobUrl] = useState<string>('');
+  useEffect(() => {
+    return () => {
+      revokeObjectUrlSafely(generatedPDFBlobUrl);
+    };
+  }, [generatedPDFBlobUrl]);
   const [activeQuoteNum, setActiveQuoteNum] = useState<string>('');
   const [showStep3Popup, setShowStep3Popup] = useState<boolean>(false);
   const [step3Option, setStep3Option] = useState<'negotiation' | 'quotation_send'>('negotiation');
@@ -5064,7 +5085,10 @@ export const SalesModule: React.FC<SalesModuleProps> = ({ activeSubTab: external
       console.log("✔ PDF generated");
       const pdfBlob = doc.output('blob');
       const blobUrl = URL.createObjectURL(pdfBlob);
-      setGeneratedPDFBlobUrl(blobUrl);
+      setGeneratedPDFBlobUrl((prevUrl) => {
+        revokeObjectUrlSafely(prevUrl);
+        return blobUrl;
+      });
 
       // Download the PDF automatically as requested
       const pdfFileName = generateQuotationPdfFileName(leadObj);
@@ -5364,7 +5388,9 @@ export const SalesModule: React.FC<SalesModuleProps> = ({ activeSubTab: external
     const selectedPkgId = selectedPkg?.package_id || 'Custom Package';
     const inclusionsList = editableInclusions[selectedPkgId] || editableInclusions['Custom Package'] || editableInclusions['custom_package'] || (Object.values(editableInclusions).find(v => Array.isArray(v) && v.length > 0) || []);
     const deliverablesList = editableDeliverables[selectedPkgId] || editableDeliverables['Custom Package'] || editableDeliverables['custom_package'] || (Object.values(editableDeliverables).find(v => Array.isArray(v) && v.length > 0) || []);
-    const currentEvents = isEdit ? crmEvents : createEvents;
+    const rawStep3Events = isEdit ? crmEvents : createEvents;
+    const origStep3IdxMap = new Map((Array.isArray(rawStep3Events) ? rawStep3Events : []).map((e, i) => [e, i]));
+    const currentEvents = sortSubEventsChronologically(rawStep3Events || []);
 
     return (
       <div className="space-y-4 animate-fade-in text-left">
@@ -5469,7 +5495,8 @@ export const SalesModule: React.FC<SalesModuleProps> = ({ activeSubTab: external
             {currentEvents && currentEvents.length > 0 ? (
               currentEvents.map((event, eventIdx) => {
                 const isMulti = currentEvents && currentEvents.length > 1;
-                const evId = String(event.id || event.event_id || `EV-${eventIdx + 1}`);
+                const origIdx = origStep3IdxMap.get(event) ?? eventIdx;
+                const evId = String(event.id || event.event_id || `EV-${origIdx + 1}`);
                 const eventKey = `${selectedPkgId}_${evId}`;
                 const nameKey = `${selectedPkgId}_${event.event_name || event.event_type || 'Unnamed Event'}`;
                 const altKey = `Custom Package_${evId}`;
@@ -6496,9 +6523,11 @@ export const SalesModule: React.FC<SalesModuleProps> = ({ activeSubTab: external
           }
 
           // Proxy call fallback
+          const authHeaders = await getErpAuthHeaders();
           await fetch('/api/db/update', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            credentials: 'include',
+            headers: authHeaders,
             body: JSON.stringify({
               table: 'unlock_requests',
               matchColumn: 'lead_id',
@@ -6510,7 +6539,8 @@ export const SalesModule: React.FC<SalesModuleProps> = ({ activeSubTab: external
           if (orderId && orderId !== leadId) {
             await fetch('/api/db/update', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              credentials: 'include',
+              headers: authHeaders,
               body: JSON.stringify({
                 table: 'unlock_requests',
                 matchColumn: 'order_id',
@@ -9504,8 +9534,12 @@ export const SalesModule: React.FC<SalesModuleProps> = ({ activeSubTab: external
       showToastMsg("Please enter Final Amount.", "error");
       return;
     }
-    if (advanceReceived === undefined || isNaN(advanceReceived)) {
+    if (advanceReceived === undefined || isNaN(advanceReceived) || Number(advanceReceived) < 0) {
       showToastMsg("Please enter Advance Paid Amount.", "error");
+      return;
+    }
+    if (Number(advanceReceived) > Number(finalPackageAmount) + 0.01) {
+      showToastMsg(`Payment exceeds the remaining quotation amount. Maximum payable amount is ₹${Math.max(0, Number(finalPackageAmount)).toLocaleString('en-IN')}.`, "error");
       return;
     }
 
@@ -9590,6 +9624,10 @@ export const SalesModule: React.FC<SalesModuleProps> = ({ activeSubTab: external
       }
       if (followUpForm.advance_received === undefined || isNaN(followUpForm.advance_received) || Number(followUpForm.advance_received) <= 0) {
         showToastMsg("Please enter Advance Paid Amount.", "error");
+        return;
+      }
+      if (Number(followUpForm.advance_received) > Number(followUpForm.quotation_amount) + 0.01) {
+        showToastMsg(`Payment exceeds the remaining quotation amount. Maximum payable amount is ₹${Math.max(0, Number(followUpForm.quotation_amount)).toLocaleString('en-IN')}.`, "error");
         return;
       }
       if (!followUpForm.transaction_id || !followUpForm.transaction_id.trim()) {
@@ -9826,6 +9864,10 @@ export const SalesModule: React.FC<SalesModuleProps> = ({ activeSubTab: external
     const numAdvance = (confirmForm.advance_received !== '' && confirmForm.advance_received !== undefined && confirmForm.advance_received !== null) ? Number(confirmForm.advance_received) : 0;
     if (isNaN(numAdvance) || numAdvance < 0) {
       showToastMsg("Please enter a valid Advance Paid Amount.", "error");
+      return;
+    }
+    if (numAdvance > effectiveFinalAmt + 0.01) {
+      showToastMsg(`Payment exceeds the remaining quotation amount. Maximum payable amount is ₹${Math.max(0, effectiveFinalAmt).toLocaleString('en-IN')}.`, "error");
       return;
     }
     if (!confirmForm.transaction_id || !confirmForm.transaction_id.trim()) {
@@ -10081,6 +10123,11 @@ export const SalesModule: React.FC<SalesModuleProps> = ({ activeSubTab: external
     return st === 'Lead Lost' || st === 'Lost Lead';
   }).length;
 
+  const salesModuleSortCtx = useMemo(
+    () => buildEventSortLookupContext({ leads, orders }),
+    [leads, orders]
+  );
+
   // Filter Leads List
   const filteredLeads = leads.filter((lead) => {
     const matchesSearch = 
@@ -10151,39 +10198,7 @@ export const SalesModule: React.FC<SalesModuleProps> = ({ activeSubTab: external
     }
 
     return matchesSearch && matchesSource && matchesStatus && matchesSales && matchesDate && matchesDateRange;
-  }).sort((a, b) => {
-    const parseRegistrationTimestamp = (leadObj: Lead): number => {
-      const raw = leadObj.created_at || leadObj.created_date || (leadObj as any).registered_date || (leadObj as any).registration_date || leadObj.updated_at;
-      if (!raw) return 0;
-      if (typeof raw === 'number') return raw;
-      const s = String(raw).trim();
-      if (!s) return 0;
-      const parsed = new Date(s).getTime();
-      if (!isNaN(parsed) && parsed > 0) return parsed;
-      if (/^\d{1,2}[-/]\d{1,2}[-/]\d{4}/.test(s)) {
-        const parts = s.split(/[-/]/);
-        const day = parseInt(parts[0], 10);
-        const month = parseInt(parts[1], 10) - 1;
-        const year = parseInt(parts[2], 10);
-        const d = new Date(year, month, day);
-        if (!isNaN(d.getTime())) return d.getTime();
-      }
-      return 0;
-    };
-
-    const timeB = parseRegistrationTimestamp(b);
-    const timeA = parseRegistrationTimestamp(a);
-    if (timeA !== timeB && timeA > 0 && timeB > 0) {
-      return sortOrder === 'latest' ? timeB - timeA : timeA - timeB;
-    }
-    if (timeB > 0 && timeA === 0) return sortOrder === 'latest' ? 1 : -1;
-    if (timeA > 0 && timeB === 0) return sortOrder === 'latest' ? -1 : 1;
-
-    const idA = (a.lead_id || '').trim();
-    const idB = (b.lead_id || '').trim();
-    const comp = idA.localeCompare(idB, undefined, { numeric: true, sensitivity: 'base' });
-    return sortOrder === 'latest' ? -comp : comp;
-  });
+  }).sort((a, b) => compareRecordsByEventDateOrder(a, b, sortOrder, salesModuleSortCtx));
 
   return (
     <div id="sales_module" className="space-y-6">
@@ -11914,14 +11929,18 @@ export const SalesModule: React.FC<SalesModuleProps> = ({ activeSubTab: external
             </button>
 
             {crmToast && (
-              <div id="crm-create-toast-container" className={`mx-4 mt-4 p-3 rounded-xl shadow-lg flex items-center gap-2.5 animate-in fade-in slide-in-from-top-2 duration-200 shrink-0 ${
-                crmToast.type === 'success' 
-                  ? 'bg-emerald-950/90 border border-emerald-500/20 text-emerald-400' 
-                  : 'bg-red-950/90 border border-red-500/20 text-red-400'
-              }`}>
-                <span>{crmToast.type === 'success' ? '⚡' : '⚠️'}</span>
-                <span className="text-[11px] font-mono font-bold whitespace-pre-wrap">{crmToast.message}</span>
-              </div>
+              <GlobalToastPortal>
+                <div className="fixed top-4 right-4 z-[99999] pointer-events-none max-w-md w-[calc(100vw-2rem)] flex justify-end">
+                  <div id="crm-create-toast-container" className={`pointer-events-auto p-3.5 rounded-xl shadow-2xl flex items-start gap-2.5 animate-in fade-in slide-in-from-top-2 duration-200 border backdrop-blur-md ${
+                    crmToast.type === 'success' 
+                      ? 'bg-emerald-950/95 border-emerald-500/35 text-emerald-300' 
+                      : 'bg-red-950/95 border-red-500/35 text-red-300'
+                  }`}>
+                    <span className="shrink-0 mt-0.5">{crmToast.type === 'success' ? '⚡' : '⚠️'}</span>
+                    <span className="text-xs font-mono font-bold whitespace-pre-wrap flex-1">{crmToast.message}</span>
+                  </div>
+                </div>
+              </GlobalToastPortal>
             )}
 
             {/* Wizard Progress Bar */}
@@ -12577,13 +12596,13 @@ export const SalesModule: React.FC<SalesModuleProps> = ({ activeSubTab: external
                           return { name: name || 'Event', timestamp };
                         });
                         parsedEvents.sort((a, b) => {
-                          if (a.timestamp && b.timestamp) return b.timestamp - a.timestamp;
+                          if (a.timestamp && b.timestamp) return a.timestamp - b.timestamp;
                           if (a.timestamp) return -1;
                           if (b.timestamp) return 1;
                           return 0;
                         });
-                        const mostRecentName = parsedEvents[0]?.name || 'Event';
-                        eventDisplay = parsedEvents.length > 1 ? `${mostRecentName} +${parsedEvents.length - 1}` : mostRecentName;
+                        const firstEventName = parsedEvents[0]?.name || 'Event';
+                        eventDisplay = parsedEvents.length > 1 ? `${firstEventName} +${parsedEvents.length - 1}` : firstEventName;
                       }
 
                       return (
@@ -13901,14 +13920,18 @@ export const SalesModule: React.FC<SalesModuleProps> = ({ activeSubTab: external
 
             {/* Custom Toast Alert */}
             {crmToast && (
-              <div id="crm-toast-container" className={`mx-4 mt-1.5 p-1.5 rounded-lg shadow-lg flex items-center gap-2 animate-in fade-in slide-in-from-top-2 duration-200 shrink-0 ${
-                crmToast.type === 'success' 
-                  ? 'bg-emerald-950 border border-emerald-500/20 text-emerald-400' 
-                  : 'bg-red-950 border border-red-500/20 text-red-400'
-              }`}>
-                <span>{crmToast.type === 'success' ? '⚡' : '⚠️'}</span>
-                <span className="text-[10px] font-mono font-bold whitespace-pre-wrap">{crmToast.message}</span>
-              </div>
+              <GlobalToastPortal>
+                <div className="fixed top-4 right-4 z-[99999] pointer-events-none max-w-md w-[calc(100vw-2rem)] flex justify-end">
+                  <div id="crm-toast-container" className={`pointer-events-auto p-3.5 rounded-xl shadow-2xl flex items-start gap-2.5 animate-in fade-in slide-in-from-top-2 duration-200 border backdrop-blur-md ${
+                    crmToast.type === 'success' 
+                      ? 'bg-emerald-950/95 border-emerald-500/35 text-emerald-300' 
+                      : 'bg-red-950/95 border-red-500/35 text-red-300'
+                  }`}>
+                    <span className="shrink-0 mt-0.5">{crmToast.type === 'success' ? '⚡' : '⚠️'}</span>
+                    <span className="text-xs font-mono font-bold whitespace-pre-wrap flex-1">{crmToast.message}</span>
+                  </div>
+                </div>
+              </GlobalToastPortal>
             )}
 
             {/* Event Completion CRM Lock Banner */}
@@ -14915,7 +14938,13 @@ export const SalesModule: React.FC<SalesModuleProps> = ({ activeSubTab: external
                                     value={wizardLeadData.advance_received ?? ""}
                                     onChange={(e) => {
                                       const val = e.target.value;
-                                      setWizardLeadData({ ...wizardLeadData, advance_received: val === "" ? ("" as any) : Math.max(0, parseInt(val) || 0) });
+                                      const numVal = val === "" ? ("" as any) : Math.max(0, parseInt(val) || 0);
+                                      const maxAmt = Number(wizardLeadData.final_amount || 0);
+                                      if (typeof numVal === 'number' && maxAmt > 0 && numVal > maxAmt) {
+                                        showToastMsg(`Payment exceeds the remaining quotation amount. Maximum payable amount is ₹${maxAmt.toLocaleString('en-IN')}.`, "error");
+                                        return;
+                                      }
+                                      setWizardLeadData({ ...wizardLeadData, advance_received: numVal });
                                     }}
                                     className="w-full bg-slate-950 border border-slate-850 rounded-lg py-1.5 px-3 text-xs text-emerald-400 font-mono font-bold"
                                     required

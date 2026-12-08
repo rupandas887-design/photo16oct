@@ -12,19 +12,40 @@ import {
 } from 'recharts';
 import { CameraLensStatsCard } from '../../CameraLensStatsCard';
 import { calculateTotalOutstandingBalance } from '../../../utils/paymentCalculations';
+import { isWithinInclusiveDateRange, normalizeToYMD } from '../../../utils/dateSortingAndFiltering';
 
 export const OwnerRevenueDetailed: React.FC = () => {
   const { leads, orders, payments, quotations, globalDateRange, paymentHistory } = useRole();
 
+  const filteredOrders = useMemo(() => {
+    return orders.filter(o =>
+      isWithinInclusiveDateRange(o.event_date || o.created_at, globalDateRange.start, globalDateRange.end)
+    );
+  }, [orders, globalDateRange]);
+
+  const filteredLeads = useMemo(() => {
+    return leads.filter(l =>
+      isWithinInclusiveDateRange(l.created_date || l.created_at || l.event_date, globalDateRange.start, globalDateRange.end)
+    );
+  }, [leads, globalDateRange]);
+
+  const filteredPayments = useMemo(() => {
+    return payments.filter(p => {
+      const linkedOrder = orders.find(o => o.order_id === p.order_id);
+      const dateCandidate = p.payment_date || (p as any).created_at || linkedOrder?.event_date || linkedOrder?.created_at;
+      return isWithinInclusiveDateRange(dateCandidate, globalDateRange.start, globalDateRange.end);
+    });
+  }, [payments, orders, globalDateRange]);
+
   const metrics = useMemo(() => {
-    const totalCollected = payments.reduce((sum, p) => sum + (p.advance_received || 0) + (p.final_payment_received || 0), 0);
-    const outstandingBalance = calculateTotalOutstandingBalance(orders, leads, payments, paymentHistory);
+    const totalCollected = filteredPayments.reduce((sum, p) => sum + (p.advance_received || 0) + (p.final_payment_received || 0), 0);
+    const outstandingBalance = calculateTotalOutstandingBalance(filteredOrders, filteredLeads, filteredPayments, paymentHistory);
     const totalPending = outstandingBalance;
-    const totalConfirmed = orders.length;
-    const totalPipeline = leads.length;
-    const totalQuotation = orders.reduce((sum, o) => sum + (o.quotation_amount || 0), 0);
-    const totalAdvance = payments.reduce((sum, p) => sum + (p.advance_received || 0), 0);
-    const totalFinal = payments.reduce((sum, p) => sum + (p.final_payment_received || 0), 0);
+    const totalConfirmed = filteredOrders.length;
+    const totalPipeline = filteredLeads.length;
+    const totalQuotation = filteredOrders.reduce((sum, o) => sum + (o.quotation_amount || 0), 0);
+    const totalAdvance = filteredPayments.reduce((sum, p) => sum + (p.advance_received || 0), 0);
+    const totalFinal = filteredPayments.reduce((sum, p) => sum + (p.final_payment_received || 0), 0);
 
     return {
       totalCollected,
@@ -36,80 +57,79 @@ export const OwnerRevenueDetailed: React.FC = () => {
       totalConfirmed,
       totalPipeline
     };
-  }, [leads, orders, payments, quotations, paymentHistory]);
+  }, [filteredLeads, filteredOrders, filteredPayments, quotations, paymentHistory]);
 
   // Chart Data: Monthly Revenue Trend
   const monthlyRevenueData = useMemo(() => {
     const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
     const data = months.map(m => ({ name: m, revenue: 0, collected: 0 }));
-    
-    orders.forEach(o => {
-      if (!o.event_date) return;
-      const date = new Date(o.event_date);
-      const year = date.getFullYear();
-      if (!isNaN(year) && year === new Date().getFullYear()) {
-        const monthIndex = date.getMonth();
-        if (!isNaN(monthIndex) && data[monthIndex]) {
-          data[monthIndex].revenue += (o.quotation_amount || 0);
-        }
+    const activeYear = normalizeToYMD(globalDateRange.end || globalDateRange.start)?.slice(0, 4) || String(new Date().getFullYear());
+
+    filteredOrders.forEach(o => {
+      const ymd = normalizeToYMD(o.event_date || o.created_at);
+      if (!ymd) return;
+      if (!globalDateRange.start && !globalDateRange.end && ymd.slice(0, 4) !== activeYear) return;
+      const monthIndex = parseInt(ymd.slice(5, 7), 10) - 1;
+      if (monthIndex >= 0 && monthIndex < 12 && data[monthIndex]) {
+        data[monthIndex].revenue += (o.quotation_amount || 0);
       }
     });
 
-    payments.forEach(p => {
-      const date = p.created_at ? new Date(p.created_at) : new Date();
-      const year = date.getFullYear();
-      if (!isNaN(year) && year === new Date().getFullYear()) {
-        const monthIndex = date.getMonth();
-        if (!isNaN(monthIndex) && data[monthIndex]) {
-          data[monthIndex].collected += (p.advance_received || 0) + (p.final_payment_received || 0);
-        }
+    filteredPayments.forEach(p => {
+      const linkedOrder = orders.find(o => o.order_id === p.order_id);
+      const ymd = normalizeToYMD(p.payment_date || (p as any).created_at || linkedOrder?.event_date || linkedOrder?.created_at);
+      if (!ymd) return;
+      if (!globalDateRange.start && !globalDateRange.end && ymd.slice(0, 4) !== activeYear) return;
+      const monthIndex = parseInt(ymd.slice(5, 7), 10) - 1;
+      if (monthIndex >= 0 && monthIndex < 12 && data[monthIndex]) {
+        data[monthIndex].collected += (p.advance_received || 0) + (p.final_payment_received || 0);
       }
     });
 
     return data;
-  }, [orders, payments]);
+  }, [filteredOrders, filteredPayments, orders, globalDateRange]);
 
   // Revenue by Event Type
   const revenueByEventType = useMemo(() => {
     const types: Record<string, number> = {};
-    orders.forEach(o => {
+    filteredOrders.forEach(o => {
       const type = o.event_type || 'Other';
       types[type] = (types[type] || 0) + (o.quotation_amount || 0);
     });
     return Object.entries(types).map(([name, value]) => ({ name, value })).sort((a, b) => b.value - a.value);
-  }, [orders]);
+  }, [filteredOrders]);
 
   // Revenue by Sales Person
   const revenueBySalesPerson = useMemo(() => {
     const persons: Record<string, number> = {};
-    leads.forEach(l => {
+    filteredLeads.forEach(l => {
       if (l.status === 'Order Confirmed' || l.status === 'Approved') {
         const person = l.assigned_to_name || 'Unassigned';
         persons[person] = (persons[person] || 0) + (l.budget || 0);
       }
     });
     return Object.entries(persons).map(([name, value]) => ({ name, value })).sort((a, b) => b.value - a.value);
-  }, [leads]);
+  }, [filteredLeads]);
 
   // Payment Status Distribution
   const paymentStatusData = useMemo(() => {
     const counts: Record<string, number> = { 'Fully Paid': 0, 'Partially Paid': 0, 'Advance Received': 0, 'No Payment': 0 };
-    payments.forEach(p => {
+    filteredPayments.forEach(p => {
       const status = p.payment_status || 'No Payment';
       if (counts[status] !== undefined) counts[status]++;
     });
     return Object.entries(counts).map(([name, value]) => ({ name, value }));
-  }, [payments]);
+  }, [filteredPayments]);
 
   // Revenue by Package
   const revenueByPackage = useMemo(() => {
     const packages: Record<string, number> = {};
-    orders.forEach(o => {
+    filteredOrders.forEach(o => {
       const pkg = o.package_name || 'Custom Package';
       packages[pkg] = (packages[pkg] || 0) + (o.quotation_amount || 0);
     });
     return Object.entries(packages).map(([name, value]) => ({ name, value })).sort((a, b) => b.value - a.value).slice(0, 8);
-  }, [orders]);
+  }, [filteredOrders]);
 
   const [recentTransactions, setRecentTransactions] = useState<{
     date: string;

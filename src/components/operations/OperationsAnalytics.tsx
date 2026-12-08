@@ -11,6 +11,7 @@ import { formatDateDDMMYY, formatDateToDDMMYYYY } from '../../utils';
 import { DateFilterInput } from '../ui/DateFilterInput';
 
 import { formatTime12Hour } from "../../utils";
+import { scheduleObjectUrlRevoke } from "../../utils/runtimeResilience";
 
 export const OperationsAnalytics: React.FC = () => {
   const { 
@@ -284,6 +285,7 @@ export const OperationsAnalytics: React.FC = () => {
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    scheduleObjectUrlRevoke(url);
   };
 
   const handlePrintReport = () => {

@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useState, useEffect, useMemo, useRef } from 'react';
-import { createPortal } from 'react-dom';
+import { GlobalToastPortal } from './ui/GlobalToastPortal';
 import { User, Lead, LeadPackage, Order, Operation, RawFootage, Production, Payment, ActivityLog, UserRole, CurrentStage, EditingStatus, Staff, Notification, Equipment, Package, StaffAssignment, LeadStaffAssignmentHistory, LeadEquipmentHistory, ProductionSpeciality, EditorAssignment, PaymentStatus, EquipmentHandover, UnlockOverride, DEPARTMENT_STAGES, ROLE_DEPARTMENT_MAP, Department, LeadEvent, CalendarMemo, ClientAcceptanceVerification, TaskAssignmentDetail } from '../types';
 import { INITIAL_USERS, INITIAL_LEADS, INITIAL_ORDERS, INITIAL_OPERATIONS, INITIAL_RAW_FOOTAGE, INITIAL_PRODUCTION, INITIAL_PAYMENTS, INITIAL_LOGS, INITIAL_EQUIPMENT } from '../data';
 import { INITIAL_PACKAGES } from '../data/initialPackages';
@@ -9,7 +9,20 @@ import { supabaseClient, updateDiagnosticMetric } from '../supabaseClient';
 import { serializeLeadEvents, deserializeLeadEvents, cleanPhone, cleanEmail, parseDeliverablesWithQty, parseTeamMembers, checkGlobalMobileUnique, checkGlobalStaffUniqueness, normalizeMobileNumber, saveCustomCategoryToStorage, getStoredCustomCategories, getAllMatchingOrderIds, isPasswordHashOrToken, isValidPlaintextPassword } from '../utils';
 import { performBusinessOwnerReview } from '../utils/businessOwnerReview';
 import { executeSaveStaffAssignments } from '../services/operationsAssignmentService';
-import { fetchWithTimeout, withTimeout } from '../utils/asyncTimeout';
+import { fetchWithTimeout, fetchWriteWithRetry, withTimeout } from '../utils/asyncTimeout';
+import { getErpAuthHeaders, getInMemoryAccessToken, refreshErpAuthSession, setInMemoryAccessToken } from '../utils/authHeaders';
+import { LOCAL_CACHE_TTL_MS, cleanupRealtimeChannel, purgeExpiredLocalCaches } from '../utils/runtimeResilience';
+import { buildEventSortLookupContext, getCurrentMonthRangeYMD, normalizeDateRangeBounds, sortRecordsByUpcomingEventDate } from '../utils/dateSortingAndFiltering';
+import {
+  clearNotificationSignatureCache,
+  extractLogicalNotificationId,
+  registerLoadedNotificationsInSignatureCache,
+  shouldSkipNotificationWrites,
+  toDeterministicNotificationUuid,
+  upsertSanitizedNotifications,
+} from '../utils/notificationDbHelper';
+import { isSystemHealthAdminUser } from '../utils/systemHealthLogger';
+import { SHARED_LOOKUP_TABLES, invalidateSharedLookupCache } from '../utils/sharedLookupCache';
 
 export const generateUUID = (): string => {
   if (typeof crypto !== 'undefined' && crypto.randomUUID) {
@@ -123,17 +136,17 @@ interface RoleContextType {
   rejectPayment: (historyId: string, orderId: string) => Promise<void>;
   logs: ActivityLog[];
   staff: Staff[];
-  addStaff: (member: Omit<Staff, 'staff_id'>) => Promise<void>;
-  updateStaff: (staffId: string, updates: Partial<Staff>) => Promise<void>;
-  deleteStaff: (staffId: string) => Promise<void>;
+  addStaff: (member: Omit<Staff, 'staff_id'>) => Promise<any>;
+  updateStaff: (staffId: string, updates: Partial<Staff>) => Promise<any>;
+  deleteStaff: (staffId: string) => Promise<any>;
   productionStaff: Staff[];
   addProductionStaff: (member: Omit<Staff, 'staff_id'>) => Promise<any>;
   updateProductionStaff: (staffId: string, updates: Partial<Staff>) => Promise<any>;
   deleteProductionStaff: (staffId: string) => Promise<any>;
   equipment: Equipment[];
-  addEquipment: (equip: Omit<Equipment, 'equipment_id'>) => Promise<void>;
-  updateEquipment: (equipmentId: string, updates: Partial<Equipment>) => Promise<void>;
-  deleteEquipment: (equipmentId: string) => Promise<void>;
+  addEquipment: (equip: Omit<Equipment, 'equipment_id'>) => Promise<any>;
+  updateEquipment: (equipmentId: string, updates: Partial<Equipment>) => Promise<any>;
+  deleteEquipment: (equipmentId: string) => Promise<any>;
   notifications: Notification[];
   addNotification: (payload: Omit<Notification, 'notification_id' | 'created_at' | 'read_status'> & { notification_id?: string; read_status?: boolean }) => Promise<void>;
   markNotificationRead: (notificationId: string) => Promise<void>;
@@ -158,7 +171,7 @@ interface RoleContextType {
   addLead: (
     lead: Omit<Lead, 'lead_id' | 'status' | 'created_by' | 'sales_person' | 'created_date'>,
     packages?: Omit<LeadPackage, 'lead_package_id' | 'lead_id'>[]
-  ) => string;
+  ) => Promise<string>;
   updateLeadFollowUp: (
     leadId: string, 
     status: CurrentStage, 
@@ -178,7 +191,7 @@ interface RoleContextType {
     notes?: string,
     reportingTime?: string,
     transactionId?: string
-  ) => string;
+  ) => Promise<string>;
   assignOperations: (
     orderId: string, 
     opData: {
@@ -222,13 +235,14 @@ interface RoleContextType {
     paymentNotes?: string,
     paymentType?: string
   ) => Promise<void>;
-  resetAllData: () => Promise<void>;
-  refreshData: () => Promise<void>;
+  resetAllData: () => void | Promise<void>;
+  refreshData: (force?: boolean) => Promise<void>;
   pushInsert: (table: string, record: any) => Promise<{ success: boolean; error?: string; localFallback?: boolean }>;
   pushUpsert: (table: string, record: any) => Promise<{ success: boolean; error?: string }>;
   pushUpdate: (table: string, matchColumn: string, matchValue: any, updates: any) => Promise<{ success: boolean; error?: string; localFallback?: boolean }>;
   pushDelete: (table: string, matchColumn: string, matchValue: any) => Promise<{ success: boolean; error?: string }>;
   statusHistory: any[];
+  syncStatusHistoryEntries: (entries: any[]) => void;
   getLeadCurrentStatus: (lead: Lead) => string;
   getLeadCurrentStage: (lead: Lead) => 'Sales' | 'Operations' | 'Production' | 'Completed';
   
@@ -407,6 +421,7 @@ const isSystemDivisionAccount = (userRecord: any): boolean => {
   const userId = String(userRecord.id ?? '').trim();
   const mappedUserId = userId ? mapFromDbUserId(userId) : '';
   const systemEmails = new Set([
+    'system@admin.com',
     'owner@photocrew.com',
     'founder@photocrew.com',
     'sales@photocrew.com',
@@ -499,6 +514,7 @@ export const resolveAuthoritativeRole = (
 
   // 1. Dedicated System Accounts always map to their specific roles
   if (
+    email === 'system@admin.com' ||
     email === 'owner@photocrew.com' ||
     email === 'founder@photocrew.com' ||
     userId === '00000000-0000-0000-0000-000000000001' ||
@@ -607,29 +623,7 @@ export const resolveAuthoritativeRole = (
 };
 
 const getAuthRequestHeaders = async (): Promise<Record<string, string>> => {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  try {
-    if (supabaseClient) {
-      let { data: { session } } = await supabaseClient.auth.getSession();
-      if (session?.expires_at && session.expires_at * 1000 < Date.now() + 30_000) {
-        const refreshed = await supabaseClient.auth.refreshSession().catch(() => null);
-        if (refreshed?.data?.session) {
-          session = refreshed.data.session;
-        }
-      }
-      if (session?.access_token) {
-        headers['Authorization'] = `Bearer ${session.access_token}`;
-      }
-    }
-  } catch (_) {}
-  try {
-    const erpToken = localStorage.getItem('erp_manager_token');
-    if (erpToken) {
-      headers['X-ERP-Session'] = erpToken;
-      headers['X-ERP-Session-Token'] = erpToken;
-    }
-  } catch (_) {}
-  return headers;
+  return getErpAuthHeaders({ 'Content-Type': 'application/json' });
 };
 
 export const getStaffCurrentPassword = (
@@ -703,6 +697,7 @@ const mapNotificationFromDb = (notif: any): Notification => {
   let task_id = notif.task_id;
   let notification_type = notif.notification_type || 'System Notification';
   let read_status = notif.read_status !== undefined ? notif.read_status : notif.is_read;
+  const logical_id = extractLogicalNotificationId(notif);
 
   if (notif.action_url && notif.action_url.startsWith('extra:')) {
     try {
@@ -719,7 +714,7 @@ const mapNotificationFromDb = (notif: any): Notification => {
     }
   }
 
-  return {
+  const mapped: any = {
     notification_id: notif.notification_id,
     user_id,
     project_id,
@@ -744,72 +739,28 @@ const mapNotificationFromDb = (notif: any): Notification => {
     read_at: notif.read_at,
     expires_at: notif.expires_at,
   };
+  if (logical_id) {
+    mapped.logical_id = logical_id;
+  }
+  return mapped as Notification;
 };
 
-const saveNotificationToSupabase = async (notif: Notification) => {
+const saveNotificationToSupabase = async (
+  notif: Notification,
+  opts?: { currentUser?: any; hasStaffProfile?: boolean }
+) => {
   if (!supabaseClient) return;
-  
-  const payload = {
-    notification_id: notif.notification_id,
-    recipient_role: notif.recipient_role || 'All',
-    title: notif.title,
-    message: notif.message,
-    is_read: notif.read_status,
-    user_id: notif.user_id,
-    project_id: notif.project_id,
-    task_id: notif.task_id,
-    notification_type: notif.notification_type,
-    read_status: notif.read_status,
-    priority: notif.priority || 'Medium',
-    recipient_user_id: notif.recipient_user_id,
-    recipient_email: notif.recipient_email,
-    sender_user_id: notif.sender_user_id,
-    sender_name: notif.sender_name,
-    related_table: notif.related_table,
-    related_record_id: notif.related_record_id,
-    action_url: notif.action_url,
-    is_archived: notif.is_archived ?? false,
-    read_at: notif.read_at,
-    expires_at: notif.expires_at,
-    created_at: notif.created_at || new Date().toISOString()
+  const rawRecord: Record<string, any> = {
+    ...notif,
+    notification_id: (notif as any).logical_id || notif.notification_id,
   };
-
-  const { error } = await supabaseClient.from('notifications').insert(payload);
-  
-  if (error) {
-    console.warn("Failed inserting notification with all fields, trying fallback:", error);
-    const encodedExtra = JSON.stringify({
-      user_id: notif.user_id,
-      project_id: notif.project_id,
-      task_id: notif.task_id,
-      notification_type: notif.notification_type,
-      read_status: notif.read_status,
-      priority: notif.priority,
-      recipient_user_id: notif.recipient_user_id,
-      recipient_email: notif.recipient_email,
-      sender_user_id: notif.sender_user_id,
-      sender_name: notif.sender_name,
-      related_table: notif.related_table,
-      related_record_id: notif.related_record_id,
-      is_archived: notif.is_archived,
-      read_at: notif.read_at,
-      expires_at: notif.expires_at
-    });
-    
-    const fallbackPayload = {
-      notification_id: notif.notification_id,
-      recipient_role: notif.recipient_role || 'All',
-      title: notif.title,
-      message: notif.message,
-      is_read: notif.read_status,
-      action_url: `extra:${encodedExtra}`
-    };
-    
-    const { error: fallbackError } = await supabaseClient.from('notifications').insert(fallbackPayload);
-    if (fallbackError) {
-      // Suppress error since notifications table may not exist
-      // console.error("Fallback insert failed too:", fallbackError);
-    }
+  const res = await upsertSanitizedNotifications(supabaseClient, [rawRecord], {
+    currentUser: opts?.currentUser,
+    hasStaffProfile: opts?.hasStaffProfile,
+    ignoreDuplicates: false,
+  });
+  if (res.error) {
+    console.warn('[Notifications] Upsert notification warning:', res.error);
   }
 };
 
@@ -883,72 +834,55 @@ export const mapDbRecordToPackage = (record: any): Package => {
   };
 };
 
+let packagesSchemaValidated = false;
+
 export const validatePackagesDatabase = async (operation: 'SELECT' | 'INSERT' | 'UPDATE', payload?: any) => {
   if (!supabaseClient) {
     throw new Error('Supabase client is not initialized.');
   }
 
-  // 1. Verify if the table exists
-  const { error: tableError } = await supabaseClient.from('packages').select('package_id').limit(0);
-  if (tableError) {
-    if (tableError.code === '42P01' || tableError.message?.toLowerCase().includes('relation "packages" does not exist')) {
-      const errorMsg = `❌ Database Error\n\nTable: packages\n\nReason: The table does not exist.\n\nSuggested Fix: Create the **packages** table in Supabase.`;
-      window.alert(errorMsg);
-      throw new Error(errorMsg);
-    }
-  }
-
-  // 2. Verify if every required column exists
-  const requiredCols = ['package_id', 'name', 'description', 'price', 'status', 'created_at'];
-  for (const col of requiredCols) {
-    const { error: colError } = await supabaseClient.from('packages').select(col).limit(0);
-    if (colError) {
-      if (colError.code === '42703' || colError.message?.toLowerCase().includes('column') || colError.message?.toLowerCase().includes('does not exist')) {
-        const errorMsg = `❌ Database Error\n\nTable: packages\n\nMissing Column: ${col}\n\nReason: The column does not exist in the Supabase database.\n\nSuggested Fix: Create the column: ${col} in the table: packages`;
-        window.alert(errorMsg);
+  if (!packagesSchemaValidated) {
+    // 1. Verify if the table exists (cached once per session)
+    const { error: tableError } = await supabaseClient.from('packages').select('package_id').limit(0);
+    if (tableError) {
+      if (tableError.code === '42P01' || tableError.message?.toLowerCase().includes('relation "packages" does not exist')) {
+        const errorMsg = `Database Error — Table: packages does not exist in Supabase.`;
         throw new Error(errorMsg);
       }
     }
+
+    // 2. Verify if every required column exists (single combined select)
+    const requiredCols = ['package_id', 'name', 'description', 'price', 'status', 'created_at'];
+    const { error: colError } = await supabaseClient.from('packages').select(requiredCols.join(',')).limit(0);
+    if (colError) {
+      if (colError.code === '42703' || colError.message?.toLowerCase().includes('column') || colError.message?.toLowerCase().includes('does not exist')) {
+        const errorMsg = `Database Error — Missing required column in packages table: ${colError.message}`;
+        throw new Error(errorMsg);
+      }
+    }
+    packagesSchemaValidated = true;
   }
 
   // 3. For INSERT/UPDATE operations, check the payload
   if (operation === 'INSERT' || operation === 'UPDATE') {
     if (!payload) {
-      const errorMsg = `❌ Mapping Error\n\nReason: Payload is missing.`;
-      window.alert(errorMsg);
-      throw new Error(errorMsg);
+      throw new Error('Mapping Error — Payload is missing.');
     }
 
-    if (operation === 'INSERT') {
-      if (!payload.package_id) {
-        const errorMsg = `❌ Mapping Error\n\nField: Package ID\n\nReason: The frontend is not sending this value to Supabase.\n\nSuggested Fix: Include the **package_id** field in the INSERT and UPDATE payload.`;
-        window.alert(errorMsg);
-        throw new Error(errorMsg);
-      }
+    if (operation === 'INSERT' && !payload.package_id) {
+      throw new Error('Mapping Error — package_id is required.');
     }
-
     if (!payload.name) {
-      const errorMsg = `❌ Mapping Error\n\nField: Package Name\n\nReason: The frontend form is not sending this value to Supabase.\n\nSuggested Fix: Include the **name** field in the INSERT and UPDATE payload.`;
-      window.alert(errorMsg);
-      throw new Error(errorMsg);
+      throw new Error('Mapping Error — Package Name (name) is required.');
     }
-
     if (payload.price === undefined || payload.price === null) {
-      const errorMsg = `❌ Mapping Error\n\nField: Price\n\nReason: The frontend form is not sending this value to Supabase.\n\nSuggested Fix: Include the **price** field in the INSERT and UPDATE payload.`;
-      window.alert(errorMsg);
-      throw new Error(errorMsg);
+      throw new Error('Mapping Error — Price is required.');
     }
-
     if (!payload.status) {
-      const errorMsg = `❌ Mapping Error\n\nField: Status\n\nReason: The frontend form is not sending this value to Supabase.\n\nSuggested Fix: Include the **status** field in the INSERT and UPDATE payload.`;
-      window.alert(errorMsg);
-      throw new Error(errorMsg);
+      throw new Error('Mapping Error — Status is required.');
     }
-
     if (payload.description === undefined || payload.description === null) {
-      const errorMsg = `❌ Mapping Error\n\nField: Description\n\nReason: The frontend form is not sending this value to Supabase.\n\nSuggested Fix: Include the **description** field in the INSERT and UPDATE payload.`;
-      window.alert(errorMsg);
-      throw new Error(errorMsg);
+      throw new Error('Mapping Error — Description is required.');
     }
   }
 };
@@ -1200,24 +1134,45 @@ export const RoleProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, []);
 
   const [globalDateRange, setGlobalDateRangeState] = useState<{ start: string; end: string }>(() => {
+    const currentMonth = getCurrentMonthRangeYMD();
     const savedStart = sessionStorage.getItem('erp_global_start_date');
     const savedEnd = sessionStorage.getItem('erp_global_end_date');
+    // Clear legacy hardcoded June 2026 placeholder if current month is no longer June 2026
+    const isLegacyJunePlaceholder =
+      savedStart === '2026-06-01' &&
+      savedEnd === '2026-06-30' &&
+      currentMonth.start !== '2026-06-01';
+    if (isLegacyJunePlaceholder) {
+      sessionStorage.removeItem('erp_global_start_date');
+      sessionStorage.removeItem('erp_global_end_date');
+      return currentMonth;
+    }
+    const normalized = normalizeDateRangeBounds(
+      savedStart || currentMonth.start,
+      savedEnd || currentMonth.end
+    );
     return {
-      start: savedStart || '2026-06-01',
-      end: savedEnd || '2026-06-30'
+      start: normalized.start || currentMonth.start,
+      end: normalized.end || currentMonth.end
     };
   });
 
   const setGlobalDateRange = (range: { start: string; end: string }) => {
-    sessionStorage.setItem('erp_global_start_date', range.start);
-    sessionStorage.setItem('erp_global_end_date', range.end);
-    setGlobalDateRangeState(range);
+    const normalized = normalizeDateRangeBounds(range.start, range.end);
+    const nextRange = {
+      start: normalized.start ?? range.start ?? '',
+      end: normalized.end ?? range.end ?? ''
+    };
+    sessionStorage.setItem('erp_global_start_date', nextRange.start);
+    sessionStorage.setItem('erp_global_end_date', nextRange.end);
+    setGlobalDateRangeState(nextRange);
   };
 
   const resetGlobalDateRange = () => {
+    const currentMonth = getCurrentMonthRangeYMD();
     sessionStorage.removeItem('erp_global_start_date');
     sessionStorage.removeItem('erp_global_end_date');
-    setGlobalDateRangeState({ start: '2026-06-01', end: '2026-06-30' });
+    setGlobalDateRangeState(currentMonth);
   };
 
   // Initialize state arrays as empty so data is always loaded directly from Supabase (the single source of truth) without relying on cached or stale demo data
@@ -1235,12 +1190,16 @@ export const RoleProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const currentUserRef = useRef<User | null>(null);
   const isLoggingInRef = useRef<boolean>(false);
+  const lastFastLoginAtRef = useRef<number>(0);
   const isFetchingRef = useRef<boolean>(false);
   const fetchPendingRef = useRef<boolean>(false);
   const lastFetchTimeRef = useRef<number>(0);
   const activeFetchPromiseRef = useRef<Promise<void> | null>(null);
   const isCheckingRemindersRef = useRef<boolean>(false);
   const inFlightPaymentActionsRef = useRef<Set<string>>(new Set());
+  const inFlightOrderConfirmRef = useRef<Set<string>>(new Set());
+  const inFlightRecordPaymentRef = useRef<Set<string>>(new Set());
+  const mutationVersionRef = useRef<number>(0);
 
   useEffect(() => {
     currentUserRef.current = currentUser;
@@ -1355,6 +1314,55 @@ export const RoleProvider: React.FC<{ children: React.ReactNode }> = ({ children
     console.log("[CACHE SYNC EVENT] Stored current role and username");
   }, [currentRole, currentUserName]);
 
+  const syncStatusHistoryEntries = (entries: any[]) => {
+    if (!Array.isArray(entries) || entries.length === 0) return;
+    const valid = entries.filter(Boolean);
+    if (valid.length === 0) return;
+    mutationVersionRef.current += 1;
+    setStatusHistory((prev) => {
+      const base = Array.isArray(prev) ? prev : [];
+      const incomingRealKeys = new Set<string>();
+      for (const item of valid) {
+        const idStr = String(item.id || item.history_id || '');
+        if (idStr && !idStr.startsWith('local-hist-') && !idStr.startsWith('local-note-')) {
+          incomingRealKeys.add(`${item.order_id || ''}|${item.lead_id || ''}|${item.new_status || ''}|${item.old_status || ''}`);
+        }
+      }
+      const byId = new Map<string, any>();
+      const withoutId: any[] = [];
+      for (const existing of base) {
+        if (!existing) continue;
+        const idStr = String(existing.id || existing.history_id || '');
+        if (idStr.startsWith('local-hist-') || idStr.startsWith('local-note-')) {
+          const composite = `${existing.order_id || ''}|${existing.lead_id || ''}|${existing.new_status || ''}|${existing.old_status || ''}`;
+          if (incomingRealKeys.has(composite)) continue;
+        }
+        if (idStr) {
+          byId.set(idStr, existing);
+        } else {
+          withoutId.push(existing);
+        }
+      }
+      for (const item of valid) {
+        const idStr = String(item.id || item.history_id || '');
+        if (idStr) {
+          byId.set(idStr, { ...(byId.get(idStr) || {}), ...item });
+        } else {
+          withoutId.push(item);
+        }
+      }
+      const merged = [...Array.from(byId.values()), ...withoutId].sort((a, b) => {
+        const ta = a?.created_at ? new Date(a.created_at).getTime() : 0;
+        const tb = b?.created_at ? new Date(b.created_at).getTime() : 0;
+        return (isNaN(ta) ? 0 : ta) - (isNaN(tb) ? 0 : tb);
+      });
+      try {
+        localStorage.setItem('erp_status_history', JSON.stringify(merged));
+      } catch (_) {}
+      return merged;
+    });
+  };
+
   // Pre-indexed O(1) lookup map for the latest status history record per order_id / lead_id
   const latestHistoryMap = useMemo(() => {
     const map = new Map<string, { newStatus: string; oldStatus: string; createdAt: string; _t: number; _id: string }>();
@@ -1372,7 +1380,7 @@ export const RoleProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     for (let i = 0; i < statusHistory.length; i++) {
       const h = statusHistory[i];
-      if (!h || !h.new_status || h.old_status === 'NOTE') continue;
+      if (!h || !h.new_status || h.old_status === 'NOTE' || h.new_status === 'NOTE') continue;
       const hNew = String(h.new_status).trim();
       if (!hNew) continue;
 
@@ -1585,27 +1593,120 @@ export const RoleProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     });
 
-    // Make sure we override fields so that the leads table remains the single source of truth for status, dates, etc.,
-    // while honoring the authoritative production table status if present
+    // Pre-index lookup Maps for O(1) resolution instead of O(N²) nested scans
+    const leadByLeadId = new Map<string, Lead>();
+    for (let i = 0; i < leads.length; i++) {
+      const l = leads[i];
+      if (l?.lead_id) leadByLeadId.set(l.lead_id, l);
+    }
+
+    const prodsByKey = new Map<string, Production[]>();
+    const pushProdKey = (k: string | undefined | null, p: Production) => {
+      if (!k) return;
+      const arr = prodsByKey.get(k);
+      if (arr) {
+        if (!arr.includes(p)) arr.push(p);
+      } else {
+        prodsByKey.set(k, [p]);
+      }
+    };
+    for (let i = 0; i < production.length; i++) {
+      const p = production[i];
+      pushProdKey((p as any).order_id, p);
+      pushProdKey(p.tracking_id, p);
+      pushProdKey((p as any).lead_id, p);
+    }
+
+    const assignsByKey = new Map<string, EditorAssignment[]>();
+    const pushAssignKey = (k: string | undefined | null, a: EditorAssignment) => {
+      if (!k) return;
+      const arr = assignsByKey.get(k);
+      if (arr) {
+        if (!arr.includes(a)) arr.push(a);
+      } else {
+        assignsByKey.set(k, [a]);
+      }
+    };
+    for (let i = 0; i < (editorAssignments || []).length; i++) {
+      const a = editorAssignments[i];
+      pushAssignKey(a.order_id, a);
+      pushAssignKey(a.production_id, a);
+    }
+
+    const getWorkflowProgressionRank = (stage?: string | null): number => {
+      const s = String(stage || '').trim();
+      if (!s || s === 'Pending') return 0;
+      if (['Order Closed', 'Delivered', 'Closed', 'Project Closed', 'Project Delivered'].includes(s)) return 110;
+      if (['Client Acceptance', 'Client Accepted'].includes(s)) return 100;
+      if (['Editing Completed', 'Editing Complete', 'Final Approval', 'Ready for Delivery'].includes(s)) return 90;
+      if ([
+        'Editing Started', 'Editing Start', 'Editing In Progress',
+        'Internal QC Review', 'Internal Review', 'Customer Review',
+        'Client Review', 'Client Review Sent', 'Revision Required',
+        'Revision In Progress', 'Revision'
+      ].includes(s)) return 80;
+      if (['Editor Assigned', 'Assigned Editor'].includes(s)) return 70;
+      if (['Verified Footage', 'Footage Handover Verified', 'Raw Footage Received'].includes(s)) return 60;
+      if (['Footage Handover', 'Equipment Handover'].includes(s)) return 50;
+      if (['Event Completed', 'Event Ended', 'Completed'].includes(s)) return 40;
+      if (['Event Started'].includes(s)) return 30;
+      if (['Assigned Crew', 'Operations Assigned', 'Assigned', 'Staff Assigned', 'Crew Assigned', 'Event Scheduled'].includes(s)) return 20;
+      if (['Order Confirmed', 'Confirm Order', 'Confirmed Order', 'Confirmed', 'New Order Received'].includes(s)) return 10;
+      return 0;
+    };
+
+    // Make sure we override fields so that leads/orders stay monotonic across Operations -> Production
+    // without stale pre-assignment history rows reverting 'Assigned Crew' back to 'Order Confirmed'
     return list.map(o => {
-      const parentLead = leads.find(l => l.lead_id === o.lead_id);
-      let effectiveStage = (o.current_stage === 'Verified Footage' || parentLead?.status === 'Verified Footage' || parentLead?.current_status === 'Verified Footage')
-        ? 'Verified Footage'
-        : (parentLead?.status || o.current_stage);
+      const parentLead = leadByLeadId.get(o.lead_id);
+      const stageCandidates = [
+        parentLead?.current_status,
+        parentLead?.status,
+        o.current_stage
+      ].filter((st): st is string => Boolean(st && String(st).trim()));
 
-      const matchingProds = production.filter(p => p.order_id === o.order_id || p.tracking_id === o.order_id || (p as any).lead_id === o.lead_id || p.tracking_id === o.lead_id);
+      let effectiveStage: any = parentLead?.status || o.current_stage;
+      let highestCandidateRank = -1;
+      for (const cand of stageCandidates) {
+        const r = getWorkflowProgressionRank(cand);
+        if (r > highestCandidateRank) {
+          highestCandidateRank = r;
+          effectiveStage = cand;
+        }
+      }
+      if (o.current_stage === 'Verified Footage' || parentLead?.status === 'Verified Footage' || parentLead?.current_status === 'Verified Footage') {
+        if (highestCandidateRank <= 60) {
+          effectiveStage = 'Verified Footage';
+          highestCandidateRank = 60;
+        }
+      }
+
+      const matchingProdsSet = new Set<Production>([
+        ...(prodsByKey.get(o.order_id) || []),
+        ...(o.lead_id ? (prodsByKey.get(o.lead_id) || []) : [])
+      ]);
+      const matchingProds = Array.from(matchingProdsSet);
       const latestHist = getLatestHistoryStatus(o.order_id, o.lead_id);
-      const matchingAssigns = (editorAssignments || []).filter(a => 
-        (o.order_id && (a.order_id === o.order_id || a.production_id === o.order_id)) ||
-        (o.lead_id && (a.order_id === o.lead_id || a.production_id === o.lead_id))
-      );
+      const matchingAssignsSet = new Set<EditorAssignment>([
+        ...(o.order_id ? (assignsByKey.get(o.order_id) || []) : []),
+        ...(o.lead_id ? (assignsByKey.get(o.lead_id) || []) : [])
+      ]);
+      const matchingAssigns = Array.from(matchingAssignsSet);
 
-      if (matchingProds.length > 0 || latestHist || matchingAssigns.length > 0) {
+      // Only allow status history to drive Production stage normalization when it represents a Production-level transition (>= 60)
+      // and never downgrades the order's current Operations/Production stage
+      const effectiveRank = getWorkflowProgressionRank(effectiveStage);
+      const histRank = getWorkflowProgressionRank(latestHist?.newStatus);
+      const safeHistForProd = (latestHist?.newStatus && histRank >= Math.max(60, effectiveRank))
+        ? latestHist.newStatus
+        : undefined;
+
+      if (matchingProds.length > 0 || safeHistForProd || matchingAssigns.length > 0) {
         let bestNorm = normalizeProductionStatus(
           matchingProds[0]?.editing_status,
           matchingProds[0]?.current_status,
           matchingProds[0]?.production_status,
-          latestHist?.newStatus
+          safeHistForProd
         );
 
         for (const mp of matchingProds) {
@@ -1613,7 +1714,7 @@ export const RoleProvider: React.FC<{ children: React.ReactNode }> = ({ children
             mp.editing_status,
             mp.current_status,
             mp.production_status,
-            latestHist?.newStatus
+            safeHistForProd
           );
           if (candidateNorm.editing_status === 'Order Closed') {
             bestNorm = candidateNorm;
@@ -1654,7 +1755,12 @@ export const RoleProvider: React.FC<{ children: React.ReactNode }> = ({ children
           }
         }
 
-        if (bestNorm.editing_status) {
+        const normRank = getWorkflowProgressionRank(bestNorm.editing_status);
+        if (
+          bestNorm.editing_status &&
+          String(bestNorm.editing_status) !== 'Pending' &&
+          normRank >= Math.max(60, effectiveRank)
+        ) {
           effectiveStage = bestNorm.editing_status as any;
         }
       }
@@ -1683,12 +1789,12 @@ export const RoleProvider: React.FC<{ children: React.ReactNode }> = ({ children
       };
     }).filter(o => {
       // STOLID FIX: Ensure ONLY confirmed bookings with valid post-sales stages stay in the orders list
-      const parentLead = leads.find(l => l.lead_id === o.lead_id);
+      const parentLead = leadByLeadId.get(o.lead_id);
       if (!parentLead) return true; // Keep orphaned orders just in case
       const isBookingConfirmed = parentLead.booking_status === 'Confirmed' || o.order_status === 'Confirmed' || o.order_status === 'Completed' || o.order_status === 'Delivered' || o.order_status === 'Closed';
       return postSalesStages.includes(parentLead.status) && isBookingConfirmed;
     });
-  }, [orders, leads, production, statusHistory]);
+  }, [orders, leads, production, statusHistory, editorAssignments, latestHistoryMap]);
 
   const augmentedOperations = useMemo(() => {
     const list = [...operations];
@@ -1735,20 +1841,75 @@ export const RoleProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, [operations, augmentedOrders, rawFootage]);
 
   const augmentedProduction = useMemo(() => {
+    // Pre-index lookup Maps for O(1) resolution across augmentedProduction
+    const ordById = new Map<string, Order>();
+    for (let i = 0; i < augmentedOrders.length; i++) {
+      const o = augmentedOrders[i];
+      if (o.order_id && !ordById.has(o.order_id)) ordById.set(o.order_id, o);
+      if (o.lead_id && !ordById.has(o.lead_id)) ordById.set(o.lead_id, o);
+    }
+    const leadById = new Map<string, Lead>();
+    for (let i = 0; i < leads.length; i++) {
+      const l = leads[i];
+      if (l?.lead_id) leadById.set(l.lead_id, l);
+    }
+    const opByOrdId = new Map<string, Operation>();
+    for (let i = 0; i < operations.length; i++) {
+      const op = operations[i];
+      if (op?.order_id) opByOrdId.set(op.order_id, op);
+    }
+    const rfByKey = new Map<string, RawFootage>();
+    for (let i = 0; i < rawFootage.length; i++) {
+      const rf = rawFootage[i];
+      if (rf?.order_id && !rfByKey.has(rf.order_id)) rfByKey.set(rf.order_id, rf);
+      if (rf?.tracking_id && !rfByKey.has(rf.tracking_id)) rfByKey.set(rf.tracking_id, rf);
+    }
+    const caByKey = new Map<string, ClientAcceptanceVerification[]>();
+    const pushCa = (k: string | undefined | null, v: ClientAcceptanceVerification) => {
+      const clean = String(k || '').trim().toLowerCase();
+      if (!clean) return;
+      const arr = caByKey.get(clean);
+      if (arr) {
+        if (!arr.includes(v)) arr.push(v);
+      } else {
+        caByKey.set(clean, [v]);
+      }
+    };
+    for (let i = 0; i < (clientAcceptanceVerifications || []).length; i++) {
+      const v = clientAcceptanceVerifications[i];
+      pushCa(v.final_image_production_id, v);
+      pushCa(v.order_id, v);
+    }
+    const eaByKey = new Map<string, EditorAssignment[]>();
+    const pushEa = (k: string | undefined | null, a: EditorAssignment) => {
+      if (!k) return;
+      const arr = eaByKey.get(k);
+      if (arr) {
+        if (!arr.includes(a)) arr.push(a);
+      } else {
+        eaByKey.set(k, [a]);
+      }
+    };
+    for (let i = 0; i < (editorAssignments || []).length; i++) {
+      const a = editorAssignments[i];
+      pushEa(a.production_id, a);
+      pushEa(a.order_id, a);
+    }
+
     // 1. Map existing production records to ensure order_id and lead_id are resolved
     const rawList: Production[] = production.map(p => {
       let order_id = (p as any).order_id;
       let lead_id = (p as any).lead_id;
 
       if (!order_id) {
-        const matchingOrd = augmentedOrders.find(o => o.order_id === p.tracking_id || o.lead_id === p.tracking_id);
+        const matchingOrd = ordById.get(p.tracking_id);
         if (matchingOrd) {
           order_id = matchingOrd.order_id;
           lead_id = lead_id || matchingOrd.lead_id;
         }
       }
       if (!lead_id && order_id) {
-        const matchingOrd = augmentedOrders.find(o => o.order_id === order_id);
+        const matchingOrd = ordById.get(order_id);
         if (matchingOrd) {
           lead_id = matchingOrd.lead_id;
         }
@@ -1760,12 +1921,12 @@ export const RoleProvider: React.FC<{ children: React.ReactNode }> = ({ children
         : {};
       const effOrderId = order_id || (p as any).order_id || p.tracking_id;
       const effEventId = String(p.event_id || '').trim().toLowerCase();
-      const orderCaVerifs = (clientAcceptanceVerifications || []).filter(v =>
-        (v.final_image_production_id && p.production_id && String(v.final_image_production_id).trim().toLowerCase() === String(p.production_id).trim().toLowerCase()) ||
-        (effOrderId && String(v.order_id || '').trim().toLowerCase() === String(effOrderId).trim().toLowerCase()) ||
-        (p.tracking_id && String(v.order_id || '').trim().toLowerCase() === String(p.tracking_id).trim().toLowerCase()) ||
-        (p.production_id && String(v.order_id || '').trim().toLowerCase() === String(p.production_id).trim().toLowerCase())
-      );
+      const orderCaSet = new Set<ClientAcceptanceVerification>([
+        ...(p.production_id ? (caByKey.get(String(p.production_id).trim().toLowerCase()) || []) : []),
+        ...(effOrderId ? (caByKey.get(String(effOrderId).trim().toLowerCase()) || []) : []),
+        ...(p.tracking_id ? (caByKey.get(String(p.tracking_id).trim().toLowerCase()) || []) : [])
+      ]);
+      const orderCaVerifs = Array.from(orderCaSet);
       const matchingCaVerif =
         orderCaVerifs.find(v => v.final_image_production_id && p.production_id && String(v.final_image_production_id).trim().toLowerCase() === String(p.production_id).trim().toLowerCase()) ||
         orderCaVerifs.find(v => effEventId && effEventId !== 'multiple' && (String(v.final_image_event_id || v.event_id || '').trim().toLowerCase() === effEventId)) ||
@@ -1808,22 +1969,32 @@ export const RoleProvider: React.FC<{ children: React.ReactNode }> = ({ children
       'Client Acceptance', 'Client Accepted', 'Order Closed', 'Closed', 'Completed', 'Project Closed', 'Approved', 'Payment Pending'
     ];
 
+    const existingProdKeys = new Set<string>();
+    const existingProdIds: string[] = [];
+    for (let i = 0; i < rawList.length; i++) {
+      const p = rawList[i];
+      if (p.tracking_id) existingProdKeys.add(p.tracking_id);
+      if ((p as any).order_id) existingProdKeys.add((p as any).order_id);
+      if ((p as any).lead_id) existingProdKeys.add((p as any).lead_id);
+      if (p.production_id) {
+        existingProdKeys.add(p.production_id);
+        existingProdIds.push(p.production_id);
+      }
+    }
+
     augmentedOrders.forEach(o => {
-      const prodExists = rawList.some(p => 
-        p.tracking_id === o.order_id || 
-        p.tracking_id === o.lead_id ||
-        (p as any).order_id === o.order_id ||
-        (p as any).lead_id === o.lead_id ||
-        p.production_id === `PRD-${o.lead_id}` ||
-        p.production_id === `PRD-${o.order_id}` ||
-        (p.production_id && (p.production_id.includes(o.order_id) || (o.lead_id && p.production_id.includes(o.lead_id))))
-      );
+      const prodExists =
+        existingProdKeys.has(o.order_id) ||
+        (o.lead_id ? existingProdKeys.has(o.lead_id) : false) ||
+        existingProdKeys.has(`PRD-${o.lead_id}`) ||
+        existingProdKeys.has(`PRD-${o.order_id}`) ||
+        existingProdIds.some(pid => pid.includes(o.order_id) || (o.lead_id && pid.includes(o.lead_id)));
       if (!prodExists) {
-        const parentLeadForO = leads.find(l => l.lead_id === o.lead_id);
+        const parentLeadForO = leadById.get(o.lead_id);
         const stageNorm = (o.current_stage || parentLeadForO?.status || (parentLeadForO as any)?.current_status || '').trim();
-        const rfForO = rawFootage.find(rf => rf.order_id === o.order_id || rf.tracking_id === o.order_id);
+        const rfForO = rfByKey.get(o.order_id);
         const hasVerifiedRf = !!rfForO && (rfForO.raw_received === true || rfForO.status === 'Received');
-        const hasEditorAssignments = (editorAssignments || []).some(ea => ea.order_id === o.order_id || (o.lead_id && ea.order_id === o.lead_id));
+        const hasEditorAssignments = (eaByKey.get(o.order_id)?.length || 0) > 0 || (o.lead_id ? (eaByKey.get(o.lead_id)?.length || 0) > 0 : false);
         const isPostVerifiedStage = productionWorkflowStages.includes(stageNorm);
 
         // Critical: Do NOT synthesize production records for leads still in Sales or Operations stages
@@ -1832,7 +2003,7 @@ export const RoleProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
 
         const defaultTargetDate = parentLeadForO?.delivery_target_date || '';
-        const opForO = operations.find(op => op.order_id === o.order_id);
+        const opForO = opByOrdId.get(o.order_id);
         
         const extractVerifiedFromText = (text?: string | null): string => {
           if (!text || typeof text !== 'string') return '';
@@ -1871,9 +2042,24 @@ export const RoleProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     });
 
-    // 3. For any project that has multiple production records (e.g. PRD-LD002 and PRD-123232),
-    // find the authoritative status from the production table and lead_status_history,
-    // and synchronize all records of that project.
+    // 3. Index rawList by order/lead/tracking keys for O(1) lookup, then synchronize project status
+    const rawProdsByKey = new Map<string, Production[]>();
+    const pushRawProdKey = (k: string | undefined | null, p: Production) => {
+      if (!k) return;
+      const arr = rawProdsByKey.get(k);
+      if (arr) {
+        if (!arr.includes(p)) arr.push(p);
+      } else {
+        rawProdsByKey.set(k, [p]);
+      }
+    };
+    for (let i = 0; i < rawList.length; i++) {
+      const p = rawList[i];
+      pushRawProdKey((p as any).order_id, p);
+      pushRawProdKey((p as any).lead_id, p);
+      pushRawProdKey(p.tracking_id, p);
+    }
+
     const projectStatusMap = new Map<string, { editing_status: EditingStatus; current_status: string; production_status: string; is_closed: boolean }>();
 
     rawList.forEach(p => {
@@ -1881,11 +2067,12 @@ export const RoleProvider: React.FC<{ children: React.ReactNode }> = ({ children
       const leadId = (p as any).lead_id || (p.tracking_id?.startsWith('LD') ? p.tracking_id : undefined);
       const trackingId = p.tracking_id;
 
-      const matchingProds = rawList.filter(other => 
-        (orderId && ((other as any).order_id === orderId || other.tracking_id === orderId)) ||
-        (leadId && ((other as any).lead_id === leadId || other.tracking_id === leadId)) ||
-        (trackingId && (other.tracking_id === trackingId || (other as any).order_id === trackingId || (other as any).lead_id === trackingId))
-      );
+      const matchingProdsSet = new Set<Production>([
+        ...(orderId ? (rawProdsByKey.get(orderId) || []) : []),
+        ...(leadId ? (rawProdsByKey.get(leadId) || []) : []),
+        ...(trackingId ? (rawProdsByKey.get(trackingId) || []) : [])
+      ]);
+      const matchingProds = Array.from(matchingProdsSet);
 
       const latestHist = getLatestHistoryStatus(orderId, leadId, trackingId);
 
@@ -1914,12 +2101,13 @@ export const RoleProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
 
       // Also check editor assignments for this project/order
-      const matchingAssigns = (editorAssignments || []).filter(a => 
-        a.production_id === p.production_id ||
-        (orderId && (a.order_id === orderId || a.production_id === orderId)) ||
-        (leadId && (a.order_id === leadId || a.production_id === leadId)) ||
-        (trackingId && (a.order_id === trackingId || a.production_id === trackingId))
-      );
+      const matchingAssignsSet = new Set<EditorAssignment>([
+        ...(p.production_id ? (eaByKey.get(p.production_id) || []) : []),
+        ...(orderId ? (eaByKey.get(orderId) || []) : []),
+        ...(leadId ? (eaByKey.get(leadId) || []) : []),
+        ...(trackingId ? (eaByKey.get(trackingId) || []) : [])
+      ]);
+      const matchingAssigns = Array.from(matchingAssignsSet);
 
       if (matchingAssigns.length > 0 && bestNorm.editing_status !== 'Order Closed' && bestNorm.editing_status !== 'Client Acceptance') {
         const getTaskStageRank = (st: string, driveLink?: string) => {
@@ -2026,10 +2214,10 @@ export const RoleProvider: React.FC<{ children: React.ReactNode }> = ({ children
         getLatestHistoryStatus(orderId, leadId, trackingId)?.newStatus
       );
 
-      const ord = augmentedOrders.find(o => o.order_id === p.tracking_id || o.lead_id === p.tracking_id || o.order_id === (p as any).order_id || o.lead_id === (p as any).lead_id);
-      const parentLead = leads.find(l => l.lead_id === p.tracking_id || (ord && l.lead_id === ord.lead_id) || l.lead_id === (p as any).lead_id);
-      const op = operations.find(o => (ord && o.order_id === ord.order_id) || o.order_id === p.tracking_id || (p as any).order_id === o.order_id);
-      const rf = rawFootage.find(f => (ord && f.order_id === ord.order_id) || f.order_id === p.tracking_id || f.tracking_id === p.tracking_id);
+      const ord = ordById.get(p.tracking_id) || (orderId ? ordById.get(orderId) : undefined) || (leadId ? ordById.get(leadId) : undefined);
+      const parentLead = leadById.get(p.tracking_id) || (ord ? leadById.get(ord.lead_id) : undefined) || (leadId ? leadById.get(leadId) : undefined);
+      const op = (ord ? opByOrdId.get(ord.order_id) : undefined) || opByOrdId.get(p.tracking_id) || (orderId ? opByOrdId.get(orderId) : undefined);
+      const rf = (ord ? rfByKey.get(ord.order_id) : undefined) || rfByKey.get(p.tracking_id);
       
       const leadEditor = parentLead?.assigned_editor;
       const leadEditors = parentLead?.assigned_editors;
@@ -2092,7 +2280,7 @@ export const RoleProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       return updatedP;
     });
-  }, [production, augmentedOrders, leads, operations, rawFootage, statusHistory, editorAssignments]);
+  }, [production, augmentedOrders, leads, operations, rawFootage, statusHistory, editorAssignments, clientAcceptanceVerifications, latestHistoryMap]);
 
   const augmentedEditorAssignments = useMemo(() => {
     return (editorAssignments || []).map(a => {
@@ -2273,8 +2461,19 @@ export const RoleProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     if (table === 'equipment') {
-      cloned.Equipment_Category = cloned.equipment_type || cloned.Equipment_Category || 'Camera';
-      cloned.Equipment_Status = cloned.status || cloned.Equipment_Status || 'Active';
+      if ('equipment_type' in cloned || 'Equipment_Category' in cloned || 'category' in cloned) {
+        const eqType = String(cloned.equipment_type || cloned.Equipment_Category || cloned.category || 'Camera').trim() || 'Camera';
+        cloned.equipment_type = eqType;
+        cloned.Equipment_Category = eqType;
+      }
+      if ('status' in cloned || 'Equipment_Status' in cloned) {
+        const eqStatus = String(cloned.status || cloned.Equipment_Status || 'Active').trim() || 'Active';
+        cloned.status = eqStatus;
+        cloned.Equipment_Status = eqStatus;
+      }
+      if (cloned.purchase_date === '') {
+        delete cloned.purchase_date;
+      }
     }
 
     if (table === 'leads') {
@@ -2406,7 +2605,10 @@ export const RoleProvider: React.FC<{ children: React.ReactNode }> = ({ children
         'is_read', 'recipient_role'
       ],
       equipment: [
-        'equipment_id', 'id', 'name', 'equipment_name', 'category', 'brand', 'model', 'serial_number', 'status', 'current_holder_name', 'current_order_id', 'condition', 'notes', 'Equipment_Category', 'Equipment_Status', 'created_at', 'updated_at'
+        'equipment_id', 'equipment_name', 'equipment_type', 'brand', 'model', 'serial_number',
+        'quantity', 'available_quantity', 'status', 'purchase_date', 'purchase_price',
+        'storage_location', 'notes', 'created_by', 'updated_by', 'created_at', 'updated_at',
+        'Equipment_Category', 'Equipment_Status'
       ],
       editor_assignments: [
         'assignment_id', 'production_id', 'staff_id', 'staff_name', 'speciality', 
@@ -2683,6 +2885,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
 
   const pushInsert = async (table: string, record: any): Promise<{ success: boolean; data?: any; error?: string; localFallback?: boolean }> => {
     if (!supabaseClient || NON_EXISTENT_LOG_TABLES.has(table)) return { success: true, localFallback: true };
+    mutationVersionRef.current += 1;
     try {
       let sanitized: any;
       if (Array.isArray(record)) {
@@ -2767,13 +2970,14 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
           }
         }
       }
-      // Try sending to server-side proxy first to bypass client RLS issues
+      // Try sending to server-side proxy first (15s timeout + 2 retries on transient/rate-limit errors)
       try {
-        const response = await fetchWithTimeout('/api/db/insert', {
+        const response = await fetchWriteWithRetry('/api/db/insert', async () => ({
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          headers: await getAuthRequestHeaders(),
           body: JSON.stringify({ table, record: sanitized })
-        }, 18000);
+        }));
         const parsed = await safeParseResponse(response);
         if (parsed.isJson && parsed.data && typeof parsed.data === 'object') {
           const resJson = parsed.data;
@@ -2816,9 +3020,10 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       }
 
       try {
+        // supabaseClient transport enforces 15s per-attempt timeout + 2 retries
         const { data: fallbackInsData, error } = await withTimeout(
           supabaseClient.from(table).insert(sanitized).select(),
-          18000,
+          55000,
           `Insert into ${table}`
         );
         if (error) {
@@ -2871,6 +3076,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
 
   const pushUpdate = async (table: string, matchColumn: string, matchValue: any, updates: any): Promise<{ success: boolean; data?: any; error?: string; localFallback?: boolean }> => {
     if (!supabaseClient || NON_EXISTENT_LOG_TABLES.has(table)) return { success: true, localFallback: true };
+    mutationVersionRef.current += 1;
     try {
       const sanitized = sanitizeTimeFieldsForDb(stripClientOnlyFields(table, updates), table);
       let finalMatchValue = matchValue;
@@ -2938,13 +3144,14 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
 
       console.log(`[pushUpdate EXECUTING] on ${table}:`, sanitized);
       
-      // Try sending to server-side proxy first to bypass client RLS issues
+      // Try sending to server-side proxy first (15s timeout + 2 retries on transient/rate-limit errors)
       try {
-        const response = await fetchWithTimeout('/api/db/update', {
+        const response = await fetchWriteWithRetry('/api/db/update', async () => ({
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          headers: await getAuthRequestHeaders(),
           body: JSON.stringify({ table, matchColumn, matchValue: finalMatchValue, updates: sanitized })
-        }, 18000);
+        }));
         const parsed = await safeParseResponse(response);
         if (parsed.isJson && parsed.data && typeof parsed.data === 'object') {
           const resJson = parsed.data;
@@ -3069,10 +3276,24 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
                   remarks: sanitized.remarks || updates.remarks || ''
                 };
                 
-                pushInsert('lead_status_history', historyPayload).catch(e => console.warn("Failed to insert status history:", e));
+                const optimisticHist = {
+                  id: `local-hist-${leadId}-${Date.now()}`,
+                  ...historyPayload,
+                  created_at: timestamp
+                };
+                syncStatusHistoryEntries([optimisticHist]);
+                pushInsert('lead_status_history', historyPayload)
+                  .then((insRes) => {
+                    const rows = Array.isArray(insRes?.data) ? insRes.data : (insRes?.data ? [insRes.data] : []);
+                    if (rows.length > 0) {
+                      syncStatusHistoryEntries(rows);
+                    }
+                  })
+                  .catch(e => console.warn("Failed to insert status history:", e));
               }
             }
 
+            mutationVersionRef.current += 1;
             broadcastSyncPing();
             return { success: true, data: resJson.data };
           } else {
@@ -3087,9 +3308,10 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       }
 
       try {
+        // supabaseClient transport enforces 15s per-attempt timeout + 2 retries
         let { error, data } = await withTimeout(
           supabaseClient.from(table).update(sanitized).eq(matchColumn, finalMatchValue).select(),
-          18000,
+          55000,
           `Update ${table}`
         );
         
@@ -3197,11 +3419,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
                 if (insertRes.error) {
                   console.warn("Failed to insert lead status history in pushUpdate:", insertRes.error?.message || insertRes.error);
                 } else {
-                  setStatusHistory(prev => {
-                    const updatedHist = [...prev, newHist];
-                    localStorage.setItem('erp_status_history', JSON.stringify(updatedHist));
-                    return updatedHist;
-                  });
+                  syncStatusHistoryEntries([newHist]);
                 }
               } catch (e: any) {
                 console.warn("Failed to insert lead status history in pushUpdate (exception):", e?.message || e);
@@ -3274,6 +3492,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
 
   const pushDelete = async (table: string, matchColumn: string, matchValue: any): Promise<{ success: boolean; error?: string }> => {
     if (!supabaseClient || NON_EXISTENT_LOG_TABLES.has(table)) return { success: true };
+    mutationVersionRef.current += 1;
     try {
       let finalMatchValue = matchValue;
       if (table === 'operations_staff' && matchColumn === 'staff_id' && matchValue) {
@@ -3293,13 +3512,14 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
         } catch (e) {}
       }
 
-      // Try sending to server-side proxy first to bypass client RLS issues
+      // Try sending to server-side proxy first (15s timeout + 2 retries on transient/rate-limit errors)
       try {
-        const response = await fetchWithTimeout('/api/db/delete', {
+        const response = await fetchWriteWithRetry('/api/db/delete', async () => ({
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          headers: await getAuthRequestHeaders(),
           body: JSON.stringify({ table, matchColumn, matchValue: finalMatchValue })
-        }, 15000);
+        }));
         const parsed = await safeParseResponse(response);
         if (parsed.ok && parsed.isJson) {
           const resJson = parsed.data;
@@ -3319,9 +3539,9 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       }
 
       try {
-        const { data: fallbackDelData, error } = await withTimeout(
+        const { error } = await withTimeout(
           supabaseClient.from(table).delete().eq(matchColumn, finalMatchValue).select(),
-          15000,
+          55000,
           `Delete from ${table}`
         );
         if (error) {
@@ -3333,13 +3553,16 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
           return { success: false, error: `[Table: ${table}] ${error?.message || String(error)}` };
         } else {
           updateDiagnosticMetric('delete', 'ok');
-          // Realtime subscription will handle syncing deleted records
           broadcastSyncPing();
           return { success: true };
         }
       } catch (sbErr: any) {
-        console.warn(`Supabase delete exception in ${table} (handled gracefully):`, sbErr?.message || String(sbErr));
-        return { success: true };
+        if (['activity_logs', 'notifications', 'analytics_snapshots'].includes(table)) {
+          return { success: true };
+        }
+        console.warn(`Supabase delete exception in ${table}:`, sbErr?.message || String(sbErr));
+        updateDiagnosticMetric('delete', 'fail', sbErr?.message || String(sbErr));
+        return { success: false, error: sbErr?.message || String(sbErr) };
       }
     } catch (err: any) {
       updateDiagnosticMetric('delete', 'fail', err?.message || String(err));
@@ -3349,16 +3572,18 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
 
   const pushUpsert = async (table: string, record: any) => {
     if (!supabaseClient || NON_EXISTENT_LOG_TABLES.has(table)) return { success: true };
+    mutationVersionRef.current += 1;
     try {
       const sanitized = stripClientOnlyFields(table, record);
       
-      // Try proxy first
+      // Try proxy first (15s timeout + 2 retries on transient/rate-limit errors)
       try {
-        const response = await fetchWithTimeout('/api/db/upsert', {
+        const response = await fetchWriteWithRetry('/api/db/upsert', async () => ({
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          headers: await getAuthRequestHeaders(),
           body: JSON.stringify({ table, record: sanitized })
-        }, 18000);
+        }));
         const parsed = await safeParseResponse(response);
         if (parsed.isJson && parsed.data && typeof parsed.data === 'object') {
           const resJson = parsed.data;
@@ -3378,22 +3603,28 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       try {
         const { error } = await withTimeout(
           supabaseClient.from(table).upsert(sanitized),
-          18000,
+          55000,
           `Upsert ${table}`
         );
         if (error) {
+          if (['activity_logs', 'notifications', 'analytics_snapshots'].includes(table)) {
+            return { success: true };
+          }
           console.warn(`Supabase Upsert error in ${table}:`, error?.message || String(error));
           updateDiagnosticMetric('insert', 'fail', error?.message || String(error));
           return { success: false, error: `[Table: ${table}] ${error?.message || String(error)}` };
         } else {
           updateDiagnosticMetric('insert', 'ok');
-          // Realtime subscription will handle syncing
           broadcastSyncPing();
           return { success: true };
         }
       } catch (sbErr: any) {
-        console.warn(`Supabase upsert exception in ${table} (handled gracefully):`, sbErr?.message || String(sbErr));
-        return { success: true };
+        if (['activity_logs', 'notifications', 'analytics_snapshots'].includes(table)) {
+          return { success: true };
+        }
+        console.warn(`Supabase upsert exception in ${table}:`, sbErr?.message || String(sbErr));
+        updateDiagnosticMetric('insert', 'fail', sbErr?.message || String(sbErr));
+        return { success: false, error: sbErr?.message || String(sbErr) };
       }
     } catch (err: any) {
       updateDiagnosticMetric('insert', 'fail', err?.message || String(err));
@@ -3467,18 +3698,25 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       lastFetchTimeRef.current = Date.now();
       try {
         let runAgain = true;
+        let staleRetryCount = 0;
         while (runAgain) {
           fetchPendingRef.current = false;
+          const fetchStartMutationVersion = mutationVersionRef.current;
 
           let results: any[];
           let usedServerSelectAll = false;
-          const caPromise = fetchWithTimeout('/api/client-acceptance/list', {}, 12000)
+          const authHeaders = await getAuthRequestHeaders();
+          const caPromise = fetchWithTimeout('/api/client-acceptance/list', {
+            credentials: 'include',
+            headers: authHeaders
+          }, 12000)
             .then(safeParseResponse)
             .catch(() => null);
           try {
             const proxyRes = await fetchWithTimeout('/api/db/select-all', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' }
+              credentials: 'include',
+              headers: authHeaders
             }, 22000);
             const parsed = await safeParseResponse(proxyRes);
             if (parsed.ok && parsed.isJson && parsed.data && parsed.data.success) {
@@ -3510,7 +3748,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
               supabaseClient.from('packages').select('*').order('created_at', { ascending: false }),
               supabaseClient.from('staff_assignments').select('*'),
               supabaseClient.from('quotations').select('*'),
-              supabaseClient.from('lead_status_history').select('*').order('created_at', { ascending: true }),
+              supabaseClient.from('lead_status_history').select('*').order('created_at', { ascending: false }).limit(5000),
               supabaseClient.from('lead_staff_assignment_history').select('*').order('assigned_at', { ascending: false }),
               supabaseClient.from('lead_equipment_history').select('*').order('returned_at', { ascending: false }),
               supabaseClient.from('lead_events').select('*').order('created_at', { ascending: true }),
@@ -3591,6 +3829,12 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
           await seedDatabase();
           fetchPendingRef.current = true;
           break;
+        }
+        if (mutationVersionRef.current !== fetchStartMutationVersion && staleRetryCount < 3) {
+          staleRetryCount += 1;
+          fetchPendingRef.current = true;
+          runAgain = true;
+          continue;
         }
         if (dbUsers) {
           setUsers(dbUsers.map(mapUserFieldsFromDb));
@@ -3691,11 +3935,25 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
               events: evts 
             };
           });
-          setLeads(parsedLeads);
-        }
-        
-        if (dbOrders) {
-           setOrders(dbOrders.map((o: any) => ({ ...o, current_stage: o.current_stage || o.order_status })));
+          const mappedDbOrders = dbOrders
+            ? dbOrders.map((o: any) => ({ ...o, current_stage: o.current_stage || o.order_status }))
+            : null;
+          const initialSortCtx = buildEventSortLookupContext({
+            leads: parsedLeads,
+            orders: mappedDbOrders || [],
+            leadEvents: dbLeadEvents || []
+          });
+          setLeads(sortRecordsByUpcomingEventDate(parsedLeads, initialSortCtx));
+          if (mappedDbOrders) {
+            setOrders(sortRecordsByUpcomingEventDate(mappedDbOrders, initialSortCtx));
+          }
+        } else if (dbOrders) {
+          const mappedDbOrders = dbOrders.map((o: any) => ({ ...o, current_stage: o.current_stage || o.order_status }));
+          const initialSortCtx = buildEventSortLookupContext({
+            orders: mappedDbOrders,
+            leadEvents: dbLeadEvents || []
+          });
+          setOrders(sortRecordsByUpcomingEventDate(mappedDbOrders, initialSortCtx));
         }
         if (dbOperations) setOperations(dbOperations);
         if (dbRawFootage) setRawFootage(dbRawFootage);
@@ -3894,31 +4152,46 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
         }
         
         if (dbNotifications) {
+          registerLoadedNotificationsInSignatureCache(dbNotifications);
           setNotifications(dbNotifications.map(mapNotificationFromDb));
         }
         if (dbEquipment && dbEquipment.length > 0) {
           const mappedEquipment = dbEquipment.map((item: any) => ({
             ...item,
             equipment_id: mapFromDbEquipmentId(item.equipment_id || item.id),
-            equipment_name: item.equipment_name || 'Unnamed Gear',
-            equipment_type: item.equipment_type || 'Other'
+            equipment_name: item.equipment_name || item.name || 'Unnamed Gear',
+            equipment_type: item.equipment_type || item.Equipment_Category || item.category || 'Other',
+            brand: item.brand ?? '',
+            model: item.model ?? '',
+            serial_number: item.serial_number ?? '',
+            status: item.status || item.Equipment_Status || 'Active'
           }));
           setEquipment(mappedEquipment);
           try {
             localStorage.setItem('erp_equipment', JSON.stringify(mappedEquipment));
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(new CustomEvent('equipment-inventory-updated', { detail: mappedEquipment }));
+            }
           } catch (_) {}
         } else if (dbEquipment && dbEquipment.length === 0) {
           setEquipment([]);
-        } else {
+          try {
+            localStorage.setItem('erp_equipment', JSON.stringify([]));
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(new CustomEvent('equipment-inventory-updated', { detail: [] }));
+            }
+          } catch (_) {}
         }
         if (dbLeadPackages) setLeadPackages(dbLeadPackages);
         
         let finalPackagesData = dbPackages || [];
         if (!usedServerSelectAll && (!finalPackagesData || finalPackagesData.length < 10)) {
           try {
+            const authHeaders = await getAuthRequestHeaders();
             const proxyRes = await fetch('/api/db/select', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              credentials: 'include',
+              headers: authHeaders,
               body: JSON.stringify({ table: 'packages' })
             });
             const parsed = await safeParseResponse(proxyRes);
@@ -4071,7 +4344,17 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
           }));
         }
         
-        if (dbStatusHistory) setStatusHistory(dbStatusHistory);
+        if (dbStatusHistory) {
+          const sortedStatusHistory = [...dbStatusHistory].sort((a: any, b: any) => {
+            const ta = a?.created_at ? new Date(a.created_at).getTime() : 0;
+            const tb = b?.created_at ? new Date(b.created_at).getTime() : 0;
+            return (isNaN(ta) ? 0 : ta) - (isNaN(tb) ? 0 : tb);
+          });
+          setStatusHistory(sortedStatusHistory);
+          try {
+            localStorage.setItem('erp_status_history', JSON.stringify(sortedStatusHistory));
+          } catch (_) {}
+        }
         if (dbLeadStaffAssignmentHistory) setLeadStaffAssignmentHistory(dbLeadStaffAssignmentHistory);
         if (dbLeadEquipmentHistory) setLeadEquipmentHistory(dbLeadEquipmentHistory);
 
@@ -4109,13 +4392,22 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
   useEffect(() => {
     if (!supabaseClient) return;
 
+    const inFlightProfileSyncs = new Map<string, Promise<any>>();
+
     const syncProfileAndSession = async (session: any) => {
       if (!session || !session.user) {
         return;
       }
       const authUser = session.user;
       const email = authUser.email?.toLowerCase().trim();
-      
+      const syncKey = String(authUser.id || email || 'active-session');
+
+      const existingSync = inFlightProfileSyncs.get(syncKey);
+      if (existingSync) {
+        return existingSync;
+      }
+
+      const runSync = (async () => {
       // Skip DB fetch only if an explicit login() submission is currently in progress
       if (isLoggingInRef.current) {
         console.log(`[SYNC SESSION] Skipping fetch for ${email} because login is in progress.`);
@@ -4124,36 +4416,39 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
 
       console.log(`[SYNC SESSION] Verifying authenticated profile for ${email} / Auth ID: ${authUser.id}`);
       
-      // Look up profile in public.users, production_staff, and operations_staff tables
+      // Look up profile in public.users, and only query staff tables when account is not a system division account
       let dbUser: any = null;
       let matchedProdStaff: any[] = [];
       let matchedOpStaff: any[] = [];
 
       try {
         const cleanMobile = String(authUser.user_metadata?.mobile || '').replace(/[^\d+]/g, '');
-        const orClauses: string[] = [];
-        if (authUser.id) {
-          orClauses.push(`staff_id.eq.${authUser.id}`);
-          orClauses.push(`notes.ilike.%${authUser.id}%`);
-        }
-        if (email) orClauses.push(`email.ilike.${email}`);
-        if (cleanMobile && cleanMobile.length >= 7 && !/^\+?0+$/.test(cleanMobile)) {
-          orClauses.push(`mobile.eq."${cleanMobile}"`);
-        }
-        const filterStr = orClauses.join(',');
+        const isSysEarly = isSystemDivisionAccount({ id: authUser.id, email });
+        const matchesAuthStaffRow = (row: any): boolean => {
+          if (!row) return false;
+          if (authUser.id) {
+            if (String(row.staff_id || '') === String(authUser.id)) return true;
+            if (String(row.notes || '').toLowerCase().includes(String(authUser.id).toLowerCase())) return true;
+          }
+          if (email && String(row.email || '').trim().toLowerCase() === email) return true;
+          if (cleanMobile && cleanMobile.length >= 7 && !/^\+?0+$/.test(cleanMobile) && String(row.mobile || '').trim() === cleanMobile) {
+            return true;
+          }
+          return false;
+        };
 
         const [userRes, prodRes, opRes] = await Promise.all([
           supabaseClient.from('users').select('*').eq('id', authUser.id).maybeSingle(),
-          filterStr ? supabaseClient.from('production_staff').select('*').or(filterStr) : Promise.resolve({ data: [] }),
-          filterStr ? supabaseClient.from('operations_staff').select('*').or(filterStr) : Promise.resolve({ data: [] })
+          isSysEarly ? Promise.resolve({ data: [] }) : supabaseClient.from('production_staff').select('*'),
+          isSysEarly ? Promise.resolve({ data: [] }) : supabaseClient.from('operations_staff').select('*')
         ]);
 
         dbUser = userRes?.data;
         if (prodRes && prodRes.data && Array.isArray(prodRes.data)) {
-          matchedProdStaff = prodRes.data.map(mapProductionStaffFromDb);
+          matchedProdStaff = prodRes.data.filter(matchesAuthStaffRow).map(mapProductionStaffFromDb);
         }
         if (opRes && opRes.data && Array.isArray(opRes.data)) {
-          matchedOpStaff = opRes.data.map((os: any) => ({
+          matchedOpStaff = opRes.data.filter(matchesAuthStaffRow).map((os: any) => ({
             ...os,
             staff_id: mapFromDbStaffId(os.staff_id),
             mobile: os.mobile != null ? String(os.mobile).trim() : '',
@@ -4220,9 +4515,10 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
             const guessedRole: UserRole = isSys
               ? resolveAuthoritativeRole({ id: authUser.id, email, role: authUser.user_metadata?.role }, [], [])
               : (prodDirect ? 'Production Staff' : 'Operation Staff');
+            const defaultDisplayName = email === 'system@admin.com' ? 'System Administrator' : 'User';
             finalProfileUser = mapUserFieldsFromDb({
               id: authUser.id,
-              name: staffSrc?.name || authUser.user_metadata?.name || 'User',
+              name: staffSrc?.name || authUser.user_metadata?.name || defaultDisplayName,
               email: email || staffSrc?.email || '',
               username: email || staffSrc?.email || '',
               mobile: String(staffSrc?.mobile ?? authUser.user_metadata?.mobile ?? ''),
@@ -4279,6 +4575,14 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
         return { user: finalProfileUser, role: verifiedRole };
       }
       return null;
+      })();
+
+      inFlightProfileSyncs.set(syncKey, runSync);
+      try {
+        return await runSync;
+      } finally {
+        inFlightProfileSyncs.delete(syncKey);
+      }
     };
 
     const MANAGER_ROLES = new Set<UserRole>(['Business Owner', 'Operations Team', 'Production Team', 'Sales Team']);
@@ -4377,6 +4681,17 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
                     const { data } = await supabaseClient!.from('users').select('*').ilike('email', vData.email).maybeSingle();
                     if (data) restoredRow = data;
                   }
+                  if (!restoredRow && String(vData.email || '').trim().toLowerCase() === 'system@admin.com') {
+                    restoredRow = {
+                      id: vData.userId || 'system-admin',
+                      name: 'System Administrator',
+                      email: 'system@admin.com',
+                      username: 'system@admin.com',
+                      mobile: '',
+                      role: 'Business Owner',
+                      active: true
+                    };
+                  }
                   if (restoredRow) {
                     const mapped = mapUserFieldsFromDb(restoredRow);
                     mapped.role = (vData.role as UserRole) || mapped.role;
@@ -4409,7 +4724,13 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     // Subscribe to auth state changes
     const { data: { subscription } } = supabaseClient.auth.onAuthStateChange(async (event, session) => {
       console.log(`[SUPABASE AUTH EVENT]: ${event}`);
+      if (isLoggingInRef.current) {
+        return;
+      }
       if (session) {
+        if ((event === 'SIGNED_IN' || event === 'INITIAL_SESSION') && Date.now() - lastFastLoginAtRef.current < 5000) {
+          return;
+        }
         const synced = await syncProfileAndSession(session);
         if (synced && MANAGER_ROLES.has(synced.role) && !isLoggingInRef.current && (event === 'TOKEN_REFRESHED' || !localStorage.getItem('erp_manager_token'))) {
           await syncManagerSessionFromAuth(session, synced.user?.email);
@@ -4417,6 +4738,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       } else {
         // Ignore stale SIGNED_OUT events emitted during an active login transition
         if (event === 'SIGNED_OUT' && !isLoggingInRef.current) {
+          setInMemoryAccessToken(null);
           setCurrentUser(null);
           localStorage.removeItem('erp_current_user');
           localStorage.removeItem('erp_role');
@@ -4434,7 +4756,8 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
 
   // Synchronous database fetching and real-time subscription channels
   useEffect(() => {
-    fetchFromDb(true);
+    if (!currentUser) return;
+    fetchFromDb(lastFetchTimeRef.current === 0).catch(e => console.warn('fetchFromDb initial failed:', e?.message || e));
 
     if (!supabaseClient) return;
 
@@ -4463,14 +4786,31 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       { table: 'payment_history', key: 'id', setter: setPaymentHistory }
     ];
 
-    const unifiedChannel = supabaseClient.channel('erp-realtime-all');
-    tableSpecs.forEach(({ table, key, setter }) => {
-      unifiedChannel.on(
+    let isEffectActive = true;
+    let activeChannel: any = null;
+    let channelStatus = 'INITIAL';
+    let isSubscribingChannel = false;
+    let channelEpoch = 0;
+
+    const createAndSubscribeUnifiedChannel = () => {
+      if (!isEffectActive || !supabaseClient) return;
+      isSubscribingChannel = true;
+      channelEpoch += 1;
+      const channel = supabaseClient.channel(`erp-realtime-all-${channelEpoch}`);
+      activeChannel = channel;
+      tableSpecs.forEach(({ table, key, setter }) => {
+        channel.on(
         'postgres_changes',
         { event: '*', schema: 'public', table },
         (payload) => {
           updateDiagnosticMetric('realtime', 'ok');
+          if (SHARED_LOOKUP_TABLES.has(table)) {
+            invalidateSharedLookupCache(table);
+          }
           if (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') {
+            if (table === 'notifications' && payload.new) {
+              registerLoadedNotificationsInSignatureCache([payload.new]);
+            }
             setter((prev: any[]) => {
               const item = payload.new;
               let mappedItem = table === 'users' ? { ...item, id: mapFromDbUserId(item.id) } : item;
@@ -4516,11 +4856,56 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
                   };
                 });
 
+                const preservedTeam = mappedItem.Team_member ?? mappedItem.Team_Members ?? mappedItem.team_members ?? existingLead?.Team_member ?? existingLead?.Team_Members ?? existingLead?.team_members;
                 mappedItem = { 
+                  ...(existingLead || {}),
                   ...mappedItem, 
                   status: mappedItem.current_status || mappedItem.status || 'New Lead', 
                   current_status: mappedItem.current_status || mappedItem.status || 'New Lead',
-                  events: finalEvents
+                  events: finalEvents,
+                  ...(preservedTeam !== undefined ? { Team_member: preservedTeam, Team_Members: preservedTeam, team_members: preservedTeam } : {})
+                };
+              }
+              if (table === 'staff_assignments') {
+                const existingSa = prev.find((x: any) => x[key] === item[key]);
+                let staffName = item.staff_name || '';
+                if (staffName.includes('__SLOT__')) {
+                  staffName = staffName.split('__SLOT__')[0];
+                }
+                let resolvedEq: string[] = [];
+                const rawDbEq = item.equipment || item.assigned_equipment;
+                if (Array.isArray(rawDbEq) && rawDbEq.length > 0) {
+                  resolvedEq = rawDbEq.filter((eqItem: any) => typeof eqItem === 'string' && eqItem.trim());
+                } else if (typeof rawDbEq === 'string' && rawDbEq.trim()) {
+                  try {
+                    const parsed = JSON.parse(rawDbEq);
+                    if (Array.isArray(parsed)) resolvedEq = parsed.filter((eqItem: any) => typeof eqItem === 'string' && eqItem.trim());
+                  } catch (_) {
+                    const cleaned = rawDbEq.replace(/^\{|\}$/g, '');
+                    if (cleaned) resolvedEq = cleaned.split(',').map((s: string) => s.trim().replace(/^"|"$/g, '')).filter(Boolean);
+                  }
+                } else if (existingSa && Array.isArray(existingSa.equipment)) {
+                  resolvedEq = existingSa.equipment;
+                }
+                let resolvedEventId = item.event_id || '';
+                if (!resolvedEventId && item.assignment_id && String(item.assignment_id).startsWith('ASST-')) {
+                  const parts = String(item.assignment_id).split('-');
+                  if (parts.length >= 3 && parts[2]) resolvedEventId = parts[2];
+                }
+                if (!resolvedEventId && item.task_id && String(item.task_id).startsWith('TASK_')) {
+                  const parts = String(item.task_id).split('_');
+                  if (parts.length >= 3 && parts[2]) resolvedEventId = parts[2];
+                }
+                if (!resolvedEventId && existingSa?.event_id) {
+                  resolvedEventId = existingSa.event_id;
+                }
+                mappedItem = {
+                  ...(existingSa || {}),
+                  ...item,
+                  staff_name: staffName,
+                  staff_role: item.staff_role ? String(item.staff_role).trim() : item.staff_role,
+                  equipment: resolvedEq,
+                  event_id: resolvedEventId
                 };
               }
               if (table === 'orders') mappedItem = { ...mappedItem, current_stage: mappedItem.current_stage || mappedItem.order_status };
@@ -4577,83 +4962,206 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
               if (table === 'production_staff') {
                 mappedItem = mapProductionStaffFromDb(item);
               }
+              if (table === 'production') {
+                const valUploads = (item.validated_server_uploads && typeof item.validated_server_uploads === 'object') ? item.validated_server_uploads : {};
+                mappedItem = {
+                  ...item,
+                  delivery_method: item.delivery_method || valUploads.delivery_method || undefined,
+                  server_link: item.server_link || valUploads.server_link || (valUploads.delivery_method === 'server_link' ? item.delivery_link : undefined),
+                  physical_drive_details: item.physical_drive_details || valUploads.physical_drive_details || undefined,
+                  final_image_url: item.final_image_url || valUploads.final_image_url || undefined,
+                  final_image_name: item.final_image_name || valUploads.final_image_name || undefined,
+                  final_image_uploaded_at: item.final_image_uploaded_at || valUploads.final_image_uploaded_at || undefined,
+                  final_image_event_id: item.final_image_event_id || valUploads.final_image_event_id || undefined,
+                  final_image_event_name: item.final_image_event_name || valUploads.final_image_event_name || undefined
+                };
+              }
               if (table === 'packages') mappedItem = mapDbRecordToPackage(item);
-              if (table === 'equipment') mappedItem = { ...item, equipment_id: mapFromDbEquipmentId(item.equipment_id) };
+              if (table === 'equipment') {
+                mappedItem = {
+                  ...item,
+                  equipment_id: mapFromDbEquipmentId(item.equipment_id || item.id),
+                  equipment_name: item.equipment_name || item.name || 'Unnamed Gear',
+                  equipment_type: item.equipment_type || item.Equipment_Category || item.category || 'Other',
+                  brand: item.brand ?? '',
+                  model: item.model ?? '',
+                  serial_number: item.serial_number ?? '',
+                  status: item.status || item.Equipment_Status || 'Active'
+                };
+              }
               
               const exists = prev.some((x: any) => x[key] === mappedItem[key]);
+              let nextList: any[];
               if (exists) {
-                return prev.map((x: any) => (x[key] === mappedItem[key] ? mappedItem : x));
+                nextList = prev.map((x: any) => (x[key] === mappedItem[key] ? mappedItem : x));
+              } else if (['leads', 'orders', 'activity_logs', 'notifications', 'equipment'].includes(table)) {
+                nextList = [mappedItem, ...prev];
               } else {
-                if (['leads', 'orders', 'activity_logs', 'notifications'].includes(table)) {
-                  return [mappedItem, ...prev];
-                } else {
-                  return [...prev, mappedItem];
-                }
+                nextList = [...prev, mappedItem];
               }
+              if (table === 'staff_assignments') {
+                try { localStorage.setItem('erp_staff_assignments', JSON.stringify(nextList)); } catch (_) {}
+              } else if (table === 'lead_status_history') {
+                try { localStorage.setItem('erp_status_history', JSON.stringify(nextList)); } catch (_) {}
+              } else if (table === 'equipment') {
+                try {
+                  localStorage.setItem('erp_equipment', JSON.stringify(nextList));
+                  if (typeof window !== 'undefined') {
+                    window.dispatchEvent(new CustomEvent('equipment-inventory-updated', { detail: nextList }));
+                  }
+                } catch (_) {}
+              }
+              return nextList;
             });
           } else if (payload.eventType === 'DELETE') {
             setter((prev: any[]) => {
               const oldItem = payload.old;
-              const matchVal = table === 'users' ? mapFromDbUserId(oldItem.id) : oldItem[key];
-              return prev.filter(x => x[key] !== matchVal);
+              const matchVal = table === 'users'
+                ? mapFromDbUserId(oldItem.id)
+                : (table === 'equipment' ? mapFromDbEquipmentId(oldItem.equipment_id || oldItem.id) : oldItem[key]);
+              const nextList = prev.filter(x => x[key] !== matchVal);
+              if (table === 'staff_assignments') {
+                try { localStorage.setItem('erp_staff_assignments', JSON.stringify(nextList)); } catch (_) {}
+              } else if (table === 'equipment') {
+                try {
+                  localStorage.setItem('erp_equipment', JSON.stringify(nextList));
+                  if (typeof window !== 'undefined') {
+                    window.dispatchEvent(new CustomEvent('equipment-inventory-updated', { detail: nextList }));
+                  }
+                } catch (_) {}
+              }
+              return nextList;
             });
           }
         }
       );
     });
 
-    unifiedChannel.on('postgres_changes', { event: '*', schema: 'public', table: 'lead_events' }, () => {
-      updateDiagnosticMetric('realtime', 'ok');
-      broadcastSyncPing();
-    });
-
-    unifiedChannel.subscribe((status) => {
-      if (status === 'SUBSCRIBED') {
+      channel.on('postgres_changes', { event: '*', schema: 'public', table: 'lead_events' }, () => {
         updateDiagnosticMetric('realtime', 'ok');
-      } else {
-        updateDiagnosticMetric('realtime', 'fail');
-      }
-    });
+        broadcastSyncPing();
+      });
 
-    // Handle window focus and document visibility to fetch fresh data when user returns to app
-    const handleFocusOrVisible = () => {
-      const now = Date.now();
-      if (now - lastFetchTimeRef.current < 20000) {
-        return;
-      }
-      console.log("[SYNC] App focused/visible, pulling fresh database records...");
-      fetchFromDb(false).catch(e => console.warn('fetchFromDb failed:', e?.message || e));
+      channel.subscribe((status: string) => {
+        if (!isEffectActive || activeChannel !== channel) return;
+        channelStatus = status;
+        isSubscribingChannel = false;
+        if (status === 'SUBSCRIBED') {
+          updateDiagnosticMetric('realtime', 'ok');
+        } else {
+          updateDiagnosticMetric('realtime', 'fail');
+        }
+      });
     };
 
-    window.addEventListener('focus', handleFocusOrVisible);
-    
+    createAndSubscribeUnifiedChannel();
+
+    let lastHiddenAt = 0;
+    let isRecoveringTabState = false;
+
+    const handleIdleTabResume = async (forceResync: boolean = false, idleDurationMs: number = 0) => {
+      if (!isEffectActive || isRecoveringTabState) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+
+      isRecoveringTabState = true;
+      try {
+        // 1. Expire local cached state older than 15 minutes
+        purgeExpiredLocalCaches(LOCAL_CACHE_TTL_MS);
+
+        // 2. Refresh expired or near-expired auth session when returning to an idle tab
+        const shouldForceAuthCheck = forceResync || idleDurationMs >= 2 * 60 * 1000;
+        await refreshErpAuthSession(shouldForceAuthCheck);
+
+        if (!isEffectActive) return;
+
+        // 3. Reconnect Realtime WebSocket if it dropped while the tab was idle/asleep
+        if (
+          activeChannel &&
+          !isSubscribingChannel &&
+          (channelStatus === 'CLOSED' ||
+            channelStatus === 'CHANNEL_ERROR' ||
+            channelStatus === 'TIMED_OUT')
+        ) {
+          const staleChannel = activeChannel;
+          activeChannel = null;
+          await cleanupRealtimeChannel(supabaseClient, staleChannel);
+          if (isEffectActive) {
+            createAndSubscribeUnifiedChannel();
+          }
+        }
+
+        // 4. Re-sync active database state cleanly
+        const now = Date.now();
+        const shouldBypassThrottle = forceResync || idleDurationMs >= 15_000;
+        if (shouldBypassThrottle || now - lastFetchTimeRef.current >= 20_000) {
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('erp-resync-active-data'));
+          }
+          await fetchFromDb(false).catch((e) =>
+            console.warn('fetchFromDb on tab resume failed:', e?.message || e)
+          );
+        }
+      } finally {
+        isRecoveringTabState = false;
+      }
+    };
+
+    const handleFocus = () => {
+      void handleIdleTabResume(false, lastHiddenAt > 0 ? Date.now() - lastHiddenAt : 0);
+    };
+
     const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        handleFocusOrVisible();
+      if (document.visibilityState === 'hidden') {
+        lastHiddenAt = Date.now();
+      } else if (document.visibilityState === 'visible') {
+        const idleMs = lastHiddenAt > 0 ? Date.now() - lastHiddenAt : 0;
+        lastHiddenAt = 0;
+        void handleIdleTabResume(idleMs >= 15_000, idleMs);
       }
     };
+
+    const handleOnline = () => {
+      void handleIdleTabResume(true, 60_000);
+    };
+
+    const handleSessionRecovered = () => {
+      void handleIdleTabResume(true, 0);
+    };
+
+    window.addEventListener('focus', handleFocus);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('erp-session-recovered', handleSessionRecovered);
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
-    // Background polling fallback every 60 seconds as a safety net (Realtime subscriptions stream updates immediately)
+    // Background polling fallback & 15-minute local cache sweep every 60 seconds
     const pollingInterval = setInterval(() => {
+      purgeExpiredLocalCaches(LOCAL_CACHE_TTL_MS);
       if (document.visibilityState !== 'visible') {
-        return; // Skip polling if tab is hidden
+        return;
       }
       const now = Date.now();
       if (now - lastFetchTimeRef.current < 45000) {
-        return; // Skip polling if we fetched recently
+        return;
       }
       fetchFromDb(false).catch(e => console.warn('fetchFromDb polling failed:', e?.message || e));
     }, 60000);
 
-    // Realtime subscriptions handle granular updates. No global sync needed.
     return () => {
-      supabaseClient.removeChannel(unifiedChannel);
-      window.removeEventListener('focus', handleFocusOrVisible);
+      isEffectActive = false;
+      if (syncPingTimerRef.current) {
+        clearTimeout(syncPingTimerRef.current);
+        syncPingTimerRef.current = null;
+      }
+      const channelToCleanup = activeChannel;
+      activeChannel = null;
+      void cleanupRealtimeChannel(supabaseClient, channelToCleanup);
+      window.removeEventListener('focus', handleFocus);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('erp-session-recovered', handleSessionRecovered);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       clearInterval(pollingInterval);
     };
-  }, []);
+  }, [currentUser?.id]);
 
   const syncPingTimerRef = useRef<any>(null);
   const broadcastSyncPing = async () => {
@@ -4753,10 +5261,12 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
           const verifyAndHandleLogout = async () => {
             const dbTargetId = mapToDbUserId(currentUser.id);
             let liveStatus: boolean | null = null;
+            const authHeaders = await getAuthRequestHeaders();
             try {
               const res = await fetch('/api/db/select', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                credentials: 'include',
+                headers: authHeaders,
                 body: JSON.stringify({ table: 'users', matchColumn: 'id', matchValue: dbTargetId })
               });
               const resData = await res.json();
@@ -4773,7 +5283,8 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
               try {
                 const res = await fetch('/api/db/select', {
                   method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
+                  credentials: 'include',
+                  headers: authHeaders,
                   body: JSON.stringify({ table: 'users', matchColumn: 'email', matchValue: curEmail })
                 });
                 const resData = await res.json();
@@ -4791,7 +5302,8 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
                 const staffMatchId = staffTbl === 'operations_staff' ? mapToDbStaffId(matchedStaffMember.staff_id) : matchedStaffMember.staff_id;
                 const sRes = await fetch('/api/db/select', {
                   method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
+                  credentials: 'include',
+                  headers: authHeaders,
                   body: JSON.stringify({ table: staffTbl, matchColumn: 'staff_id', matchValue: staffMatchId })
                 });
                 const sData = await sRes.json();
@@ -4948,6 +5460,96 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
         }
       };
 
+      // Fast path: single-round-trip server login (lookup + auth + authoritative role/status + manager token + background cache warm)
+      try {
+        const fastRes = await fetchWithTimeout('/api/auth/login', {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ identifier: cleanInput, password: exactPassword })
+        }, 12000);
+        const fastText = await fastRes.text().catch(() => '');
+        let fastData: any = null;
+        if (fastText) {
+          try {
+            fastData = JSON.parse(fastText);
+          } catch (_) {
+            fastData = null;
+          }
+        }
+        const isEdge404 =
+          fastRes.status === 404 ||
+          fastText.includes('NOT_FOUND') ||
+          fastText.includes('Cannot POST /api/auth/login');
+
+        if (!isEdge404 && fastData && typeof fastData.success === 'boolean') {
+          if (!fastRes.ok || !fastData.success || !fastData.user) {
+            const errMsg = fastData.error || 'Invalid email/username or password.';
+            logAttempt('Failed', errMsg);
+            return { success: false, error: errMsg };
+          }
+
+          const foundUser = mapUserFieldsFromDb(fastData.user);
+          foundUser.role = (fastData.user.role as UserRole) || foundUser.role;
+          delete foundUser.password;
+          delete foundUser.Password;
+
+          if (fastData.managerToken) {
+            localStorage.setItem('erp_manager_token', fastData.managerToken);
+          } else {
+            localStorage.removeItem('erp_manager_token');
+          }
+
+          lastFastLoginAtRef.current = Date.now();
+          if (fastData.session?.access_token && fastData.session?.refresh_token) {
+            setInMemoryAccessToken(fastData.session.access_token);
+            if (supabaseClient) {
+              // Hydrate browser Supabase client session asynchronously so login never blocks on an extra auth round-trip
+              supabaseClient.auth.setSession({
+                access_token: fastData.session.access_token,
+                refresh_token: fastData.session.refresh_token
+              }).catch(() => {});
+            }
+          } else {
+            setInMemoryAccessToken(null);
+          }
+
+          currentUserRef.current = foundUser;
+          setCurrentUser(foundUser);
+          setCurrentRoleState(foundUser.role);
+          setCurrentUserNameState(foundUser.name);
+
+          localStorage.setItem('erp_current_user', JSON.stringify(foundUser));
+          localStorage.setItem('erp_role', foundUser.role);
+          localStorage.setItem('erp_user_name', foundUser.name);
+          localStorage.setItem('erp_session_token', `local_${Date.now()}`);
+
+          const newLog: ActivityLog = {
+            log_id: `LOG-${Math.floor(100 + Math.random() * 900)}`,
+            user_name: foundUser.name,
+            role: foundUser.role,
+            action: 'User Logged In Successfully',
+            module: 'Session',
+            record_id: foundUser.id,
+            timestamp: new Date().toISOString(),
+          };
+          setLogs((prev) => [newLog, ...prev]);
+          pushInsert('activity_logs', newLog);
+
+          try {
+            const needsBlockingLoader = lastFetchTimeRef.current === 0;
+            fetchFromDb(needsBlockingLoader).catch(e => console.warn('[LOGIN] fetchFromDb threw:', e?.message || e));
+          } catch (e: any) {
+            console.warn('[LOGIN] fetchFromDb threw:', e?.message || e);
+          }
+
+          logAttempt('Success', 'Login successful.', foundUser.id);
+          return { success: true };
+        }
+      } catch (fastErr: any) {
+        console.warn('[LOGIN] Fast /api/auth/login unavailable, falling back to multi-step client auth:', fastErr?.message || fastErr);
+      }
+
       // Load fresh users, staff records, and resolved login emails in a single parallel batch
       let liveProdList = productionStaff;
       let liveOpList = staff;
@@ -4966,57 +5568,44 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
 
       let resolvedServerEmails: string[] = [];
       try {
-        const [usersSrvRes, prodSrvRes, opSrvRes, resolveEmailRes] = await Promise.all([
-          fetchWithTimeout('/api/db/select', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ table: 'users' })
-          }).then(r => r.json()).catch(() => null),
-          fetchWithTimeout('/api/db/select', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ table: 'production_staff' })
-          }).then(r => r.json()).catch(() => null),
-          fetchWithTimeout('/api/db/select', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ table: 'operations_staff' })
-          }).then(r => r.json()).catch(() => null),
-          fetchWithTimeout('/api/auth/resolve-login-email', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ identifier: cleanInput })
-          }, 8000).then(r => r.json()).catch(() => null)
-        ]);
+        const lookupRes = await fetchWithTimeout('/api/auth/login-lookup', {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ identifier: cleanInput })
+        }, 10000).then(r => r.json()).catch(() => null);
 
-        if (usersSrvRes?.success && Array.isArray(usersSrvRes.data) && usersSrvRes.data.length > 0) {
-          fullDbUsersList = usersSrvRes.data;
-        } else if (supabaseClient) {
-          const { data: allUsers } = await supabaseClient.from('users').select('*');
-          if (allUsers && allUsers.length > 0) {
-            fullDbUsersList = allUsers;
+        if (lookupRes?.success) {
+          if (Array.isArray(lookupRes.users)) {
+            candidateUsers = lookupRes.users;
+            fullDbUsersList = lookupRes.users;
           }
-        }
-        if (fullDbUsersList.length > 0) {
-          candidateUsers = fullDbUsersList.filter(matchesUserInput);
-        }
-
-        if (resolveEmailRes?.success && Array.isArray(resolveEmailRes.emails)) {
-          resolvedServerEmails = resolveEmailRes.emails;
-        }
-        if (prodSrvRes?.success && Array.isArray(prodSrvRes.data)) {
-          liveProdList = prodSrvRes.data.map(mapProductionStaffFromDb);
-        } else if (supabaseClient) {
-          const { data: pData } = await supabaseClient.from('production_staff').select('*');
-          if (Array.isArray(pData)) liveProdList = pData.map(mapProductionStaffFromDb);
-        }
-        if (opSrvRes?.success && Array.isArray(opSrvRes.data)) {
-          liveOpList = opSrvRes.data.map(mapOpStaffRaw);
-        } else if (supabaseClient) {
-          const { data: oData } = await supabaseClient.from('operations_staff').select('*');
-          if (Array.isArray(oData)) {
-            liveOpList = oData.map(mapOpStaffRaw);
+          if (Array.isArray(lookupRes.prodStaff)) {
+            liveProdList = lookupRes.prodStaff.map(mapProductionStaffFromDb);
           }
+          if (Array.isArray(lookupRes.opStaff)) {
+            liveOpList = lookupRes.opStaff.map(mapOpStaffRaw);
+          }
+          if (Array.isArray(lookupRes.emails)) {
+            resolvedServerEmails = lookupRes.emails;
+          }
+        } else if (supabaseClient) {
+          const [uRes, pRes, oRes] = await Promise.all([
+            supabaseClient.from('users').select('*'),
+            supabaseClient.from('production_staff').select('*'),
+            supabaseClient.from('operations_staff').select('*')
+          ]);
+          if (Array.isArray(uRes?.data) && uRes.data.length > 0) {
+            fullDbUsersList = uRes.data.map((u: any) => {
+              const sanitized = { ...u };
+              delete sanitized.password;
+              delete sanitized.Password;
+              return sanitized;
+            });
+            candidateUsers = fullDbUsersList.filter(matchesUserInput);
+          }
+          if (Array.isArray(pRes?.data)) liveProdList = pRes.data.map(mapProductionStaffFromDb);
+          if (Array.isArray(oRes?.data)) liveOpList = oRes.data.map(mapOpStaffRaw);
         }
       } catch (err: any) {
         console.warn('[LOGIN] Error querying directory tables:', err?.message || err);
@@ -5150,7 +5739,11 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
                 try {
                   const idSrvRes = await fetchWithTimeout('/api/db/select', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    credentials: 'include',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      ...(authData.session?.access_token ? { 'Authorization': `Bearer ${authData.session.access_token}` } : {})
+                    },
                     body: JSON.stringify({ table: 'users', matchColumn: 'id', matchValue: authData.user.id })
                   }, 8000);
                   const idSrvData = await idSrvRes.json();
@@ -5172,9 +5765,13 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
                 const resolvedProfileEmail = staffSrc?.email
                   ? String(staffSrc.email).trim().toLowerCase()
                   : (authData.user.user_metadata?.original_email || loginEmail);
+                const defaultFallbackName =
+                  String(resolvedProfileEmail || '').trim().toLowerCase() === 'system@admin.com'
+                    ? 'System Administrator'
+                    : 'Staff Member';
                 dbUser = {
                   id: authData.user.id,
-                  name: staffSrc?.name || authData.user.user_metadata?.name || 'Staff Member',
+                  name: staffSrc?.name || authData.user.user_metadata?.name || defaultFallbackName,
                   email: resolvedProfileEmail,
                   username: resolvedProfileEmail,
                   mobile: String(staffSrc?.mobile ?? authData.user.user_metadata?.mobile ?? ''),
@@ -5190,9 +5787,8 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
         }
       }
 
-      // 2. Legacy / DB password fallback:
-      // - Permitted for system division & non-staff accounts (Business Owner, Sales Team, Operations Team, Production Team dashboard)
-      // - Forbidden for normal staff accounts UNLESS Supabase Auth itself crashed with a GoTrue schema corruption error for that account
+      // 2. Legacy / DB password fallback verified server-side via /api/auth/manager-session (never compares passwords in browser)
+      let preMintedManagerToken = '';
       if (!authSuccess && !sawBannedError && candidateUsers.length > 0) {
         for (const candidate of candidateUsers) {
           const candidateIsSystem = isSystemDivisionAccount(candidate);
@@ -5200,12 +5796,26 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
           if (candidateIsStaff && !sawSchemaError) {
             continue;
           }
-          const storedPwd = String(candidate.password ?? '').trim();
-          if (storedPwd !== '' && (storedPwd === exactPassword || storedPwd === cleanPassword)) {
-            authSuccess = true;
-            dbUser = candidate;
-            break;
-          }
+          try {
+            const fallbackRes = await fetchWithTimeout('/api/auth/manager-session', {
+              method: 'POST',
+              credentials: 'include',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                userId: candidate.id,
+                email: candidate.email || cleanInput,
+                identifier: cleanInput,
+                password: exactPassword
+              })
+            }, 12000);
+            const fallbackData = await fallbackRes.json().catch(() => ({}));
+            if (fallbackRes.ok && fallbackData?.success && fallbackData?.token) {
+              authSuccess = true;
+              dbUser = candidate;
+              preMintedManagerToken = fallbackData.token;
+              break;
+            }
+          } catch (_) {}
         }
       }
 
@@ -5231,7 +5841,12 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
           try {
             const idSrvRes = await fetchWithTimeout('/api/db/select', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              credentials: 'include',
+              headers: {
+                'Content-Type': 'application/json',
+                ...(authedSessionObj?.access_token ? { 'Authorization': `Bearer ${authedSessionObj.access_token}` } : {}),
+                ...(preMintedManagerToken ? { 'X-ERP-Session': preMintedManagerToken } : {})
+              },
               body: JSON.stringify({
                 table: 'users',
                 matchColumn: 'id',
@@ -5406,46 +6021,51 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
           return { ok: false, error: lastError, status: lastStatus };
         };
 
-        let sessionResult: { ok: boolean; token?: string; error?: string; status?: number };
-        if (authedUserObj) {
-          let accessToken = authedSessionObj?.access_token || '';
-          if (!accessToken && supabaseClient) {
-            const { data: { session: liveSess } } = await supabaseClient.auth.getSession().catch(() => ({ data: { session: null } }));
-            accessToken = liveSess?.access_token || '';
+        if (preMintedManagerToken) {
+          localStorage.setItem('erp_manager_token', preMintedManagerToken);
+        } else {
+          let sessionResult: { ok: boolean; token?: string; error?: string; status?: number };
+          if (authedUserObj) {
+            let accessToken = authedSessionObj?.access_token || '';
+            if (!accessToken && supabaseClient) {
+              const { data: { session: liveSess } } = await supabaseClient.auth.getSession().catch(() => ({ data: { session: null } }));
+              accessToken = liveSess?.access_token || '';
+            }
+            sessionResult = await requestManagerSession(
+              {
+                'Content-Type': 'application/json',
+                ...(accessToken ? { 'Authorization': `Bearer ${accessToken}` } : {})
+              },
+              {
+                userId: authedUserObj.id,
+                ...(accessToken ? { accessToken } : { password: exactPassword }),
+                email: foundUser.email || dbUser.email || cleanInput,
+                identifier: cleanInput
+              }
+            );
+          } else {
+            sessionResult = await requestManagerSession(
+              { 'Content-Type': 'application/json' },
+              {
+                userId: dbUser.id,
+                email: foundUser.email || dbUser.email || cleanInput,
+                identifier: cleanInput,
+                password: exactPassword
+              }
+            );
           }
-          sessionResult = await requestManagerSession(
-            {
-              'Content-Type': 'application/json',
-              ...(accessToken ? { 'Authorization': `Bearer ${accessToken}` } : {})
-            },
-            {
-              userId: authedUserObj.id,
-              ...(accessToken ? { accessToken } : { password: exactPassword }),
-              email: foundUser.email || dbUser.email || cleanInput,
-              identifier: cleanInput
-            }
-          );
-        } else {
-          sessionResult = await requestManagerSession(
-            { 'Content-Type': 'application/json' },
-            {
-              userId: dbUser.id,
-              email: foundUser.email || dbUser.email || cleanInput,
-              identifier: cleanInput,
-              password: exactPassword
-            }
-          );
-        }
 
-        if (sessionResult.ok && sessionResult.token) {
-          localStorage.setItem('erp_manager_token', sessionResult.token);
-        } else {
-          const msg = sessionResult.error || 'Unable to establish a secure manager session (no error details returned by server).';
-          logAttempt('Failed', msg, dbUser.id);
-          return { success: false, error: msg };
+          if (sessionResult.ok && sessionResult.token) {
+            localStorage.setItem('erp_manager_token', sessionResult.token);
+          } else {
+            const msg = sessionResult.error || 'Unable to establish a secure manager session (no error details returned by server).';
+            logAttempt('Failed', msg, dbUser.id);
+            return { success: false, error: msg };
+          }
         }
       }
 
+      currentUserRef.current = foundUser;
       setCurrentUser(foundUser);
       setCurrentRoleState(foundUser.role);
       setCurrentUserNameState(foundUser.name);
@@ -5486,37 +6106,48 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     }
   };
 
-  // Logout action
+  // Logout action — always clears local session cleanly even if server token already expired
   const logout = () => {
-    if (currentUser) {
-      const newLog: ActivityLog = {
-        log_id: `LOG-${Math.floor(100 + Math.random() * 900)}`,
-        user_name: currentUser.name,
-        role: currentUser.role,
-        action: 'User Logged Out',
-        module: 'Session',
-        record_id: currentUser.id,
-        timestamp: new Date().toISOString(),
-      };
-      setLogs((prev) => [newLog, ...prev]);
-      pushInsert('activity_logs', newLog);
-    }
-    setCurrentUser(null);
-    setCurrentRoleState('Business Owner');
-    setCurrentUserNameState('Rupand Das');
-    localStorage.removeItem('erp_current_user');
-    localStorage.removeItem('erp_role');
-    localStorage.removeItem('erp_user_name');
-    localStorage.removeItem('erp_manager_token');
-    localStorage.removeItem('erp_session_token');
-    fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
-    if (supabaseClient) {
-      supabaseClient.auth.signOut()
-        .then(() => {
-          console.log("[LOGOUT] Supabase Auth signOut complete.");
-        })
-        .catch(err => console.warn('Supabase Auth signOut failed:', err));
-    }
+    const userSnapshot = currentUser;
+    void (async () => {
+      try {
+        if (userSnapshot && !isSystemHealthAdminUser(userSnapshot)) {
+          const newLog: ActivityLog = {
+            log_id: `LOG-${Math.floor(100 + Math.random() * 900)}`,
+            user_name: userSnapshot.name,
+            role: userSnapshot.role,
+            action: 'User Logged Out',
+            module: 'Session',
+            record_id: userSnapshot.id,
+            timestamp: new Date().toISOString(),
+          };
+          setLogs((prev) => [newLog, ...prev]);
+          void pushInsert('activity_logs', newLog).catch(() => {});
+        }
+        if (supabaseClient) {
+          await supabaseClient.auth.signOut({ scope: 'local' });
+        }
+      } catch (err) {
+        console.warn('[LOGOUT] Local Supabase signOut warning:', err);
+      } finally {
+        setInMemoryAccessToken(null);
+        clearNotificationSignatureCache();
+        invalidateSharedLookupCache();
+        setCurrentUser(null);
+        setCurrentRoleState('Business Owner');
+        setCurrentUserNameState('Rupand Das');
+        try {
+          localStorage.removeItem('erp_current_user');
+          localStorage.removeItem('erp_role');
+          localStorage.removeItem('erp_user_name');
+          localStorage.removeItem('erp_manager_token');
+          localStorage.removeItem('erp_session_token');
+        } catch {
+          // ignore storage errors
+        }
+        fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
+      }
+    })();
   };
 
   // Helper to add activity logs
@@ -5594,8 +6225,12 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     logActivity('Reset Database to Pre-seeded State', 'System', 'ALL');
   };
 
-  const refreshData = async () => {
-    await fetchFromDb();
+  const refreshData = async (force = false) => {
+    const now = Date.now();
+    if (!force && lastFetchTimeRef.current > 0 && now - lastFetchTimeRef.current < 30000) {
+      return;
+    }
+    await fetchFromDb(force);
     logActivity('Refreshed Workspace Data', 'System', 'ALL');
   };
 
@@ -6130,6 +6765,11 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     if (!leadId || typeof leadId !== 'string' || leadId.trim() === '') {
       throw new Error('lead_id is missing or invalid.');
     }
+    if (inFlightOrderConfirmRef.current.has(leadId)) {
+      throw new Error('Order confirmation is already in progress for this lead. Please wait.');
+    }
+    inFlightOrderConfirmRef.current.add(leadId);
+    try {
 
     const targetLead = leads.find((ld) => ld.lead_id === leadId);
     if (!targetLead) {
@@ -6170,6 +6810,14 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     const resolvedFinalQuotationAmount = resolvedPackageBasePrice > 0
       ? Math.max(0, resolvedPackageBasePrice - leadDiscount + leadAdditional)
       : Number(quotationAmount || 0);
+
+    const cleanAdvance = Number(advanceReceived) || 0;
+    if (cleanAdvance < 0) {
+      throw new Error('Advance payment amount cannot be negative.');
+    }
+    if (resolvedFinalQuotationAmount >= 0 && cleanAdvance > resolvedFinalQuotationAmount + 0.01) {
+      throw new Error(`Payment exceeds the remaining quotation amount. Maximum payable amount is ₹${Math.max(0, resolvedFinalQuotationAmount).toLocaleString('en-IN')}.`);
+    }
 
     // Resolve masterOrderId before writing so leads update and orders write can execute in parallel
     let masterOrderId = '';
@@ -6453,6 +7101,12 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
         };
 
         const resHist = await pushInsert('payment_history', newHistoryItem);
+        if (!resHist?.success && resHist?.error && /exceed|maximum payable|invalid|forbidden|unauthorized|failed/i.test(String(resHist.error)) && !supabaseClient) {
+          throw new Error(resHist.error);
+        }
+        if (!resHist?.success && resHist?.error && /exceed|maximum payable/i.test(String(resHist.error))) {
+          throw new Error(resHist.error);
+        }
         let persistedItem = Array.isArray(resHist?.data) ? (resHist.data[0] || newHistoryItem) : (resHist?.data || newHistoryItem);
 
         if (!resHist?.success && supabaseClient) {
@@ -6589,6 +7243,9 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     fetchFromDb(false).catch(() => {});
 
     return masterOrderId;
+    } finally {
+      inFlightOrderConfirmRef.current.delete(leadId);
+    }
   };
 
   // 4. Assign Operations
@@ -6877,6 +7534,9 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       : [currentUserName || 'System', currentRole || 'System'];
     const changedBy = roleParts[0];
 
+    const existingOpRecord = operations.find(o => o.order_id === orderId);
+    mutationVersionRef.current += 1;
+
     // Delegate to centralized operations assignment service
     const result = await executeSaveStaffAssignments({
       orderId,
@@ -6885,12 +7545,16 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       targetStage: targetStage as string,
       metaPayload,
       existingStaffAssignments: staffAssignments || [],
+      existingOperation: existingOpRecord || targetOp,
+      currentOrderStage: targetOrder.current_stage,
       currentUserName: changedBy,
       currentRole,
       staffList: staff || [],
       pushUpdateFn: pushUpdate,
       pushInsertFn: pushInsert
     });
+
+    mutationVersionRef.current += 1;
 
     // Optimistically update React states
     setStaffAssignments(prev => {
@@ -6902,9 +7566,41 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       return combined;
     });
 
-    setOperations(prev => prev.map(op => op.order_id === orderId ? { ...op, ...result.opUpdates } : op));
-    setOrders(prev => prev.map(o => o.order_id === orderId ? { ...o, ...result.orderUpdates } : o));
-    setLeads(prev => prev.map(l => l.lead_id === leadId ? { ...l, ...result.leadUpdates } : l));
+    setOperations(prev => {
+      const hasExisting = prev.some(op => op.order_id === orderId);
+      if (hasExisting) {
+        return prev.map(op => op.order_id === orderId ? { ...op, ...result.opUpdates } : op);
+      }
+      if (result.createdOperation) {
+        return [...prev, { ...result.createdOperation, ...result.opUpdates }];
+      }
+      return [...prev, {
+        operation_id: `OP-${orderId}`,
+        order_id: orderId,
+        photographer_assigned: 'Unassigned',
+        videographer_assigned: 'Unassigned',
+        drone_operator_assigned: 'Unassigned',
+        assistant_assigned: 'Unassigned',
+        equipment_kit: '',
+        reporting_time: '08:00',
+        event_status: 'Assigned Crew',
+        updated_by: changedBy,
+        ...result.opUpdates
+      }];
+    });
+    setOrders(prev => {
+      const updated = prev.map(o => o.order_id === orderId ? { ...o, ...result.orderUpdates } : o);
+      try { localStorage.setItem('erp_orders', JSON.stringify(updated)); } catch (_) {}
+      return updated;
+    });
+    setLeads(prev => {
+      const updated = prev.map(l => l.lead_id === leadId ? { ...l, ...result.leadUpdates } : l);
+      try { localStorage.setItem('erp_leads', JSON.stringify(updated)); } catch (_) {}
+      return updated;
+    });
+    if (result.historyEntry) {
+      syncStatusHistoryEntries([result.historyEntry]);
+    }
 
     if (metaPayload?.equipmentUpdates && metaPayload.equipmentUpdates.length > 0) {
       setEquipment(prev => prev.map(eq => {
@@ -8231,193 +8927,257 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     const resolvedOrderId = linkedOrder?.order_id || cleanOrderId;
     const resolvedLeadId = linkedOrder?.lead_id || (cleanOrderId.startsWith('LD') ? cleanOrderId : undefined);
 
-    const allResolvedIds = new Set(getAllMatchingOrderIds(resolvedOrderId, resolvedLeadId, orders, leads));
-
-    let targetPayment = augmentedPayments.find((p) => 
-      allResolvedIds.has(p.order_id) || (p.lead_id && allResolvedIds.has(p.lead_id))
-    ) || payments.find(p => 
-      allResolvedIds.has(p.order_id) || (p.lead_id && allResolvedIds.has(p.lead_id))
-    );
-
-    const resolvedProofUrl = proofUrl || 'https://photocrew-receipts.s3.amazonaws.com/rec-custom.pdf';
-    const finalPaymentType = paymentType || (targetPayment as any)?.Payment_type || targetPayment?.payment_type || 'Event Date Payment';
-    const cleanTxnId = (transactionId && typeof transactionId === 'string' && transactionId.trim() !== '' && transactionId.trim() !== 'N/A' && transactionId.trim() !== 'null' && transactionId.trim() !== 'NULL') ? transactionId.trim() : null;
-    const resolvedTxnId = cleanTxnId !== null ? cleanTxnId : (targetPayment?.transaction_id || undefined);
-
-    const resolvedPaymentDate = paymentDate 
-      ? (paymentDate.includes('T') ? paymentDate : `${paymentDate}T${new Date().toTimeString().split(' ')[0]}`) 
-      : new Date().toISOString();
-
-    // 1. Build payment_history record so payments + payment_history writes can run in parallel
-    const existingHist = cleanTxnId ? (paymentHistory || []).find(h => 
-      allResolvedIds.has(String(h.order_id || '').trim()) && 
-      h.transaction_id && String(h.transaction_id).trim() === cleanTxnId
-    ) : null;
-
-    const userNote = (paymentNotes && paymentNotes.trim()) ? paymentNotes.trim() : 'Recorded by Sales';
-    const noteWithApprovalStatus = `${userNote} - Waiting for Approval`;
-    const histIdToUse = existingHist ? (existingHist.id || existingHist.payment_history_id) : generateUUID();
-
-    const historyItemPayload = {
-      id: histIdToUse,
-      order_id: resolvedOrderId,
-      amount: actualAmountReceived,
-      payment_date: resolvedPaymentDate,
-      transaction_id: cleanTxnId || null,
-      payment_mode: paymentMode || 'UPI',
-      payment_type: finalPaymentType,
-      updated_by: currentUserName || 'Sales',
-      notes: noteWithApprovalStatus,
-      approval_status: 'Waiting for Approval'
-    };
-
-    const newPayId = !targetPayment ? `PAY-${Date.now().toString(36).toUpperCase()}-${Math.floor(Math.random() * 10000)}` : '';
-    const newPaymentRecord: Payment | null = !targetPayment ? {
-      payment_id: newPayId,
-      order_id: resolvedOrderId,
-      quotation_amount: linkedOrder?.quotation_amount || actualAmountReceived,
-      advance_received: 0,
-      balance_due: Math.max(0, (linkedOrder?.quotation_amount || actualAmountReceived) - actualAmountReceived),
-      final_payment_received: 0,
-      payment_date: resolvedPaymentDate.split('T')[0],
-      payment_status: 'Waiting for Approval',
-      transaction_id: resolvedTxnId,
-      payment_type: finalPaymentType,
-      Payment_type: finalPaymentType
-    } : null;
-
-    // 2. Persist payments and payment_history in parallel without duplicate writes or full-table re-fetches
-    const paymentWriteTask = (async () => {
-      if (targetPayment) {
-        const rPay = await pushUpdate('payments', 'payment_id', targetPayment.payment_id, {
-          payment_status: 'Waiting for Approval',
-          transaction_id: resolvedTxnId,
-          payment_type: finalPaymentType,
-          Payment_type: finalPaymentType
-        });
-        if (!rPay?.success && supabaseClient) {
-          console.warn("[recordPayment] Proxy update warning, falling back to direct Supabase:", rPay?.error);
-          try {
-            await withTimeout(
-              supabaseClient
-                .from('payments')
-                .update({
-                  payment_status: 'Waiting for Approval',
-                  transaction_id: resolvedTxnId,
-                  payment_type: finalPaymentType,
-                  Payment_type: finalPaymentType,
-                  updated_at: new Date().toISOString()
-                })
-                .eq('payment_id', targetPayment.payment_id),
-              12000,
-              'Fallback payments update'
-            );
-          } catch (_) {}
-        }
-      } else if (newPaymentRecord) {
-        const rPay = await pushInsert('payments', newPaymentRecord);
-        if (!rPay?.success && supabaseClient) {
-          try {
-            await withTimeout(
-              supabaseClient.from('payments').upsert(newPaymentRecord, { onConflict: 'payment_id' }),
-              12000,
-              'Fallback payments upsert'
-            );
-          } catch (_) {}
-        }
-      }
-    })();
-
-    const historyWriteTask = (async (): Promise<{ saved: boolean; row: any }> => {
-      const saveRes = existingHist
-        ? await pushUpdate('payment_history', 'id', histIdToUse, historyItemPayload)
-        : await pushInsert('payment_history', historyItemPayload);
-
-      if (saveRes?.success) {
-        const returnedRow = Array.isArray((saveRes as any).data)
-          ? ((saveRes as any).data[0] || historyItemPayload)
-          : ((saveRes as any).data || historyItemPayload);
-        return { saved: true, row: returnedRow };
-      }
-
-      if (supabaseClient) {
-        const { data: directData, error: directErr } = await withTimeout(
-          supabaseClient
-            .from('payment_history')
-            .upsert(historyItemPayload, { onConflict: 'id' })
-            .select(),
-          12000,
-          'Direct payment_history upsert'
-        );
-        if (directErr) {
-          throw new Error("Database save failed: " + directErr.message);
-        }
-        if (directData && directData.length > 0) {
-          return { saved: true, row: directData[0] };
-        }
-      }
-      return { saved: false, row: historyItemPayload };
-    })();
-
-    const [, histResult] = await Promise.all([paymentWriteTask, historyWriteTask]);
-
-    if (!histResult.saved) {
-      throw new Error("Failed to save and verify payment in database. Please try again.");
+    if (inFlightRecordPaymentRef.current.has(resolvedOrderId)) {
+      throw new Error('A payment submission is already in progress for this order. Please wait.');
     }
+    inFlightRecordPaymentRef.current.add(resolvedOrderId);
 
-    // 3. Update local React state immediately using persisted records
-    if (targetPayment) {
-      setPayments(prev => {
-        const exists = prev.some(p => p.payment_id === targetPayment!.payment_id);
-        const updatedPayment = {
-          ...targetPayment!,
-          payment_status: 'Waiting for Approval' as PaymentStatus,
-          transaction_id: resolvedTxnId,
-          Payment_type: finalPaymentType,
-          payment_type: finalPaymentType
-        };
-        if (exists) {
-          return prev.map(p => p.payment_id === targetPayment!.payment_id ? { ...p, ...updatedPayment } : p);
-        }
-        return [...prev, updatedPayment];
-      });
-    } else if (newPaymentRecord) {
-      setPayments(prev => {
-        const filtered = prev.filter(p => p.payment_id !== newPaymentRecord.payment_id);
-        return [...filtered, newPaymentRecord];
-      });
-    }
-
-    const persistedHistRow = { ...historyItemPayload, ...(histResult.row || {}) };
-    setPaymentHistory(prev => {
-      const filtered = prev.filter(h => h.id !== histIdToUse && h.payment_history_id !== histIdToUse);
-      return [persistedHistRow, ...filtered];
-    });
-
-    // 5. Update local storage for immediate multi-tab sync
     try {
-      const saved = localStorage.getItem('pending_payment_approvals');
-      const parsed = saved ? JSON.parse(saved) : [];
-      const filtered = (Array.isArray(parsed) ? parsed : []).filter((p: any) => p.id !== histIdToUse && p.payment_history_id !== histIdToUse);
-      filtered.unshift(historyItemPayload);
-      localStorage.setItem('pending_payment_approvals', JSON.stringify(filtered));
+      const allResolvedIds = new Set(getAllMatchingOrderIds(resolvedOrderId, resolvedLeadId, orders, leads));
 
-      // Remove from rejected if it was previously rejected
-      const rejectedSaved = localStorage.getItem('rejected_payment_history_ids');
-      if (rejectedSaved) {
-        const rejectedSet = new Set(JSON.parse(rejectedSaved));
-        rejectedSet.delete(histIdToUse);
-        localStorage.setItem('rejected_payment_history_ids', JSON.stringify(Array.from(rejectedSet)));
+      let targetPayment = augmentedPayments.find((p) => 
+        allResolvedIds.has(p.order_id) || (p.lead_id && allResolvedIds.has(p.lead_id))
+      ) || payments.find(p => 
+        allResolvedIds.has(p.order_id) || (p.lead_id && allResolvedIds.has(p.lead_id))
+      );
+
+      const resolvedProofUrl = proofUrl || 'https://photocrew-receipts.s3.amazonaws.com/rec-custom.pdf';
+      const finalPaymentType = paymentType || (targetPayment as any)?.Payment_type || targetPayment?.payment_type || 'Event Date Payment';
+      const cleanTxnId = (transactionId && typeof transactionId === 'string' && transactionId.trim() !== '' && transactionId.trim() !== 'N/A' && transactionId.trim() !== 'null' && transactionId.trim() !== 'NULL') ? transactionId.trim() : null;
+      const resolvedTxnId = cleanTxnId !== null ? cleanTxnId : (targetPayment?.transaction_id || undefined);
+
+      const resolvedPaymentDate = paymentDate 
+        ? (paymentDate.includes('T') ? paymentDate : `${paymentDate}T${new Date().toTimeString().split(' ')[0]}`) 
+        : new Date().toISOString();
+
+      // Re-fetch live payment_history, orders, and leads from Supabase to enforce strict payment cap across multi-user sessions
+      let liveHistList: any[] = paymentHistory || [];
+      let liveOrderRow: any = linkedOrder || null;
+      let liveLeadRow: any = leads.find(l => l.lead_id === (linkedOrder?.lead_id || resolvedLeadId || cleanOrderId)) || null;
+      if (supabaseClient) {
+        const idArray = Array.from(allResolvedIds).filter(Boolean);
+        const [phRes, ordRes, ldRes] = await Promise.all([
+          idArray.length > 0
+            ? withTimeout(supabaseClient.from('payment_history').select('*').in('order_id', idArray), 10000, 'Fetch live payment_history').catch(() => ({ data: null }))
+            : Promise.resolve({ data: null }),
+          withTimeout(supabaseClient.from('orders').select('*').eq('order_id', resolvedOrderId).maybeSingle(), 10000, 'Fetch live order').catch(() => ({ data: null })),
+          (resolvedLeadId || linkedOrder?.lead_id)
+            ? withTimeout(supabaseClient.from('leads').select('*').eq('lead_id', resolvedLeadId || linkedOrder?.lead_id).maybeSingle(), 10000, 'Fetch live lead').catch(() => ({ data: null }))
+            : Promise.resolve({ data: null })
+        ]);
+        if (Array.isArray(phRes?.data)) liveHistList = phRes.data;
+        if (ordRes?.data) liveOrderRow = ordRes.data;
+        if (ldRes?.data) liveLeadRow = ldRes.data;
       }
-    } catch (_) {}
 
-    logActivity(`Submitted payment of ₹${actualAmountReceived} for Order ${resolvedOrderId} - Waiting for Approval`, 'Finance', resolvedOrderId);
+      // 1. Build payment_history record so payments + payment_history writes can run in parallel
+      const existingHist = cleanTxnId ? liveHistList.find(h => 
+        allResolvedIds.has(String(h.order_id || '').trim()) && 
+        h.transaction_id && String(h.transaction_id).trim() === cleanTxnId
+      ) : null;
 
-    broadcastSyncPing();
+      const histIdToUse = existingHist ? (existingHist.id || existingHist.payment_history_id) : generateUUID();
 
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('payment-updated', { detail: { orderId: resolvedOrderId } }));
-      window.dispatchEvent(new CustomEvent('refresh-pending-payments', { detail: { orderId: resolvedOrderId } }));
+      const finalQuotationAmount = Math.max(0, Number(
+        liveOrderRow?.quotation_amount ??
+        liveOrderRow?.final_amount ??
+        liveLeadRow?.Final_Quotation_Amount ??
+        liveLeadRow?.final_quotation_amount ??
+        liveLeadRow?.Final_Package_Amount ??
+        liveLeadRow?.final_package_amount ??
+        liveLeadRow?.final_amount ??
+        targetPayment?.quotation_amount ??
+        liveLeadRow?.budget ??
+        0
+      ));
+
+      const totalPaid = liveHistList
+        .filter(h => {
+          const hOrderId = String(h.order_id || '').trim();
+          const hId = String(h.id || h.payment_history_id || '').trim();
+          if (!allResolvedIds.has(hOrderId)) return false;
+          if (existingHist && hId === String(histIdToUse)) return false;
+          const isRejected = h.approval_status === 'Rejected' ||
+            (typeof h.notes === 'string' && (h.notes.includes('Rejected') || h.notes.includes('[REJECTED]') || h.notes.toLowerCase().includes('rejected by business owner')));
+          return !isRejected;
+        })
+        .reduce((sum, h) => sum + (Number(h.amount) || 0), 0);
+
+      const remainingBalance = Math.max(0, finalQuotationAmount - totalPaid);
+      if (finalQuotationAmount > 0 && actualAmountReceived > remainingBalance + 0.01) {
+        throw new Error(`Payment exceeds the remaining quotation amount. Maximum payable amount is ₹${remainingBalance.toLocaleString('en-IN')}.`);
+      }
+
+      const userNote = (paymentNotes && paymentNotes.trim()) ? paymentNotes.trim() : 'Recorded by Sales';
+      const noteWithApprovalStatus = `${userNote} - Waiting for Approval`;
+
+      const historyItemPayload = {
+        id: histIdToUse,
+        order_id: resolvedOrderId,
+        amount: actualAmountReceived,
+        payment_date: resolvedPaymentDate,
+        transaction_id: cleanTxnId || null,
+        payment_mode: paymentMode || 'UPI',
+        payment_type: finalPaymentType,
+        updated_by: currentUserName || 'Sales',
+        notes: noteWithApprovalStatus,
+        approval_status: 'Waiting for Approval'
+      };
+
+      const newPayId = !targetPayment ? `PAY-${Date.now().toString(36).toUpperCase()}-${Math.floor(Math.random() * 10000)}` : '';
+      const newPaymentRecord: Payment | null = !targetPayment ? {
+        payment_id: newPayId,
+        order_id: resolvedOrderId,
+        quotation_amount: finalQuotationAmount || actualAmountReceived,
+        advance_received: 0,
+        balance_due: Math.max(0, (finalQuotationAmount || actualAmountReceived) - actualAmountReceived),
+        final_payment_received: 0,
+        payment_date: resolvedPaymentDate.split('T')[0],
+        payment_status: 'Waiting for Approval',
+        transaction_id: resolvedTxnId,
+        payment_type: finalPaymentType,
+        Payment_type: finalPaymentType
+      } : null;
+
+      // 2. Persist payments and payment_history in parallel without duplicate writes or full-table re-fetches
+      const paymentWriteTask = (async () => {
+        if (targetPayment) {
+          const rPay = await pushUpdate('payments', 'payment_id', targetPayment.payment_id, {
+            payment_status: 'Waiting for Approval',
+            transaction_id: resolvedTxnId,
+            payment_type: finalPaymentType,
+            Payment_type: finalPaymentType
+          });
+          if (!rPay?.success && supabaseClient) {
+            console.warn("[recordPayment] Proxy update warning, falling back to direct Supabase:", rPay?.error);
+            try {
+              await withTimeout(
+                supabaseClient
+                  .from('payments')
+                  .update({
+                    payment_status: 'Waiting for Approval',
+                    transaction_id: resolvedTxnId,
+                    payment_type: finalPaymentType,
+                    Payment_type: finalPaymentType,
+                    updated_at: new Date().toISOString()
+                  })
+                  .eq('payment_id', targetPayment.payment_id),
+                12000,
+                'Fallback payments update'
+              );
+            } catch (_) {}
+          }
+        } else if (newPaymentRecord) {
+          const rPay = await pushInsert('payments', newPaymentRecord);
+          if (!rPay?.success && supabaseClient) {
+            try {
+              await withTimeout(
+                supabaseClient.from('payments').upsert(newPaymentRecord, { onConflict: 'payment_id' }),
+                12000,
+                'Fallback payments upsert'
+              );
+            } catch (_) {}
+          }
+        }
+      })();
+
+      const historyWriteTask = (async (): Promise<{ saved: boolean; row: any }> => {
+        const saveRes = existingHist
+          ? await pushUpdate('payment_history', 'id', histIdToUse, historyItemPayload)
+          : await pushInsert('payment_history', historyItemPayload);
+
+        if (saveRes?.success) {
+          const returnedRow = Array.isArray((saveRes as any).data)
+            ? ((saveRes as any).data[0] || historyItemPayload)
+            : ((saveRes as any).data || historyItemPayload);
+          return { saved: true, row: returnedRow };
+        }
+
+        if (saveRes?.error && /exceed|maximum payable|negative|unauthorized|forbidden|authentication/i.test(String(saveRes.error))) {
+          throw new Error(saveRes.error);
+        }
+
+        if (supabaseClient) {
+          const { data: directData, error: directErr } = await withTimeout(
+            supabaseClient
+              .from('payment_history')
+              .upsert(historyItemPayload, { onConflict: 'id' })
+              .select(),
+            12000,
+            'Direct payment_history upsert'
+          );
+          if (directErr) {
+            throw new Error("Database save failed: " + directErr.message);
+          }
+          if (directData && directData.length > 0) {
+            return { saved: true, row: directData[0] };
+          }
+        }
+        return { saved: false, row: historyItemPayload };
+      })();
+
+      const [, histResult] = await Promise.all([paymentWriteTask, historyWriteTask]);
+
+      if (!histResult.saved) {
+        throw new Error("Failed to save and verify payment in database. Please try again.");
+      }
+
+      // 3. Update local React state immediately using persisted records
+      if (targetPayment) {
+        setPayments(prev => {
+          const exists = prev.some(p => p.payment_id === targetPayment!.payment_id);
+          const updatedPayment = {
+            ...targetPayment!,
+            payment_status: 'Waiting for Approval' as PaymentStatus,
+            transaction_id: resolvedTxnId,
+            Payment_type: finalPaymentType,
+            payment_type: finalPaymentType
+          };
+          if (exists) {
+            return prev.map(p => p.payment_id === targetPayment!.payment_id ? { ...p, ...updatedPayment } : p);
+          }
+          return [...prev, updatedPayment];
+        });
+      } else if (newPaymentRecord) {
+        setPayments(prev => {
+          const filtered = prev.filter(p => p.payment_id !== newPaymentRecord.payment_id);
+          return [...filtered, newPaymentRecord];
+        });
+      }
+
+      const persistedHistRow = { ...historyItemPayload, ...(histResult.row || {}) };
+      setPaymentHistory(prev => {
+        const filtered = prev.filter(h => h.id !== histIdToUse && h.payment_history_id !== histIdToUse);
+        return [persistedHistRow, ...filtered];
+      });
+
+      // 5. Update local storage for immediate multi-tab sync
+      try {
+        const saved = localStorage.getItem('pending_payment_approvals');
+        const parsed = saved ? JSON.parse(saved) : [];
+        const filtered = (Array.isArray(parsed) ? parsed : []).filter((p: any) => p.id !== histIdToUse && p.payment_history_id !== histIdToUse);
+        filtered.unshift(historyItemPayload);
+        localStorage.setItem('pending_payment_approvals', JSON.stringify(filtered));
+
+        // Remove from rejected if it was previously rejected
+        const rejectedSaved = localStorage.getItem('rejected_payment_history_ids');
+        if (rejectedSaved) {
+          const rejectedSet = new Set(JSON.parse(rejectedSaved));
+          rejectedSet.delete(histIdToUse);
+          localStorage.setItem('rejected_payment_history_ids', JSON.stringify(Array.from(rejectedSet)));
+        }
+      } catch (_) {}
+
+      logActivity(`Submitted payment of ₹${actualAmountReceived} for Order ${resolvedOrderId} - Waiting for Approval`, 'Finance', resolvedOrderId);
+
+      broadcastSyncPing();
+
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('payment-updated', { detail: { orderId: resolvedOrderId } }));
+        window.dispatchEvent(new CustomEvent('refresh-pending-payments', { detail: { orderId: resolvedOrderId } }));
+      }
+    } finally {
+      inFlightRecordPaymentRef.current.delete(resolvedOrderId);
     }
   };
 
@@ -8511,12 +9271,31 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
         localStorage.setItem('approved_payment_history_ids', JSON.stringify(Array.from(approvedSet)));
       } catch (_) {}
 
-      // 5. Recalculate parent order and payment status
+      // 5. Re-fetch live payment_history + parent order/payment before recalculating so concurrent approvals never overwrite each other
       const amountToApply = Number(targetHistory?.amount) || 0;
-      const targetPayment = augmentedPayments.find(p => allResolvedIds.has(p.order_id) || (p.lead_id && allResolvedIds.has(p.lead_id))) || payments.find(p => allResolvedIds.has(p.order_id) || (p.lead_id && allResolvedIds.has(p.lead_id)));
-      const targetOrder = augmentedOrders.find(o => allResolvedIds.has(o.order_id) || (o.lead_id && allResolvedIds.has(o.lead_id))) || orders.find(o => allResolvedIds.has(o.order_id) || (o.lead_id && allResolvedIds.has(o.lead_id)));
+      let targetPayment = augmentedPayments.find(p => allResolvedIds.has(p.order_id) || (p.lead_id && allResolvedIds.has(p.lead_id))) || payments.find(p => allResolvedIds.has(p.order_id) || (p.lead_id && allResolvedIds.has(p.lead_id)));
+      let targetOrder = augmentedOrders.find(o => allResolvedIds.has(o.order_id) || (o.lead_id && allResolvedIds.has(o.lead_id))) || orders.find(o => allResolvedIds.has(o.order_id) || (o.lead_id && allResolvedIds.has(o.lead_id)));
 
-      const updatedHistoryList = paymentHistory.map(h => 
+      let sourceHistoryList = paymentHistory;
+      if (supabaseClient) {
+        const idArray = Array.from(allResolvedIds).filter(Boolean);
+        const [phLiveRes, ordLiveRes] = await Promise.all([
+          idArray.length > 0
+            ? withTimeout(supabaseClient.from('payment_history').select('*').in('order_id', idArray), 10000, 'Fetch live payment_history on approve').catch(() => ({ data: null }))
+            : Promise.resolve({ data: null }),
+          resolvedOrderId
+            ? withTimeout(supabaseClient.from('orders').select('*').eq('order_id', resolvedOrderId).maybeSingle(), 10000, 'Fetch live order on approve').catch(() => ({ data: null }))
+            : Promise.resolve({ data: null })
+        ]);
+        if (Array.isArray(phLiveRes?.data) && phLiveRes.data.length > 0) {
+          sourceHistoryList = phLiveRes.data;
+        }
+        if (ordLiveRes?.data) {
+          targetOrder = { ...targetOrder, ...ordLiveRes.data };
+        }
+      }
+
+      const updatedHistoryList = sourceHistoryList.map(h => 
         (h.id === historyId || h.payment_history_id === historyId || String(h.id) === String(historyId)) 
           ? { ...h, approval_status: 'Approved', notes: cleanNotes } 
           : h
@@ -8536,7 +9315,11 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       );
 
       const totalApprovedReceived = approvedHistories.reduce((sum, h) => sum + (Number(h.amount) || 0), 0);
-      const quotationAmt = targetPayment?.quotation_amount || targetOrder?.quotation_amount || 0;
+      const quotationAmt = Number(targetOrder?.quotation_amount || targetPayment?.quotation_amount || 0);
+      if (quotationAmt > 0 && totalApprovedReceived > quotationAmt + 0.01) {
+        const allowedMax = Math.max(0, quotationAmt - Math.max(0, totalApprovedReceived - amountToApply));
+        throw new Error(`Payment exceeds the remaining quotation amount. Maximum payable amount is ₹${allowedMax.toLocaleString('en-IN')}.`);
+      }
       const outstanding = Math.max(0, quotationAmt - totalApprovedReceived);
       const isFullyPaid = outstanding === 0 && quotationAmt > 0;
 
@@ -8686,15 +9469,34 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
         }
       } catch (_) {}
 
-      // 5. Recalculate parent order and payment status
-      const updatedHistoryList = paymentHistory.map(h => 
+      // 5. Re-fetch live payment_history + parent order before recalculating after rejection
+      let targetPayment = augmentedPayments.find(p => allResolvedIds.has(p.order_id) || (p.lead_id && allResolvedIds.has(p.lead_id))) || payments.find(p => allResolvedIds.has(p.order_id) || (p.lead_id && allResolvedIds.has(p.lead_id)));
+      let targetOrder = augmentedOrders.find(o => allResolvedIds.has(o.order_id) || (o.lead_id && allResolvedIds.has(o.lead_id))) || orders.find(o => allResolvedIds.has(o.order_id) || (o.lead_id && allResolvedIds.has(o.lead_id)));
+
+      let sourceHistoryList = paymentHistory;
+      if (supabaseClient) {
+        const idArray = Array.from(allResolvedIds).filter(Boolean);
+        const [phLiveRes, ordLiveRes] = await Promise.all([
+          idArray.length > 0
+            ? withTimeout(supabaseClient.from('payment_history').select('*').in('order_id', idArray), 10000, 'Fetch live payment_history on reject').catch(() => ({ data: null }))
+            : Promise.resolve({ data: null }),
+          resolvedOrderId
+            ? withTimeout(supabaseClient.from('orders').select('*').eq('order_id', resolvedOrderId).maybeSingle(), 10000, 'Fetch live order on reject').catch(() => ({ data: null }))
+            : Promise.resolve({ data: null })
+        ]);
+        if (Array.isArray(phLiveRes?.data) && phLiveRes.data.length > 0) {
+          sourceHistoryList = phLiveRes.data;
+        }
+        if (ordLiveRes?.data) {
+          targetOrder = { ...targetOrder, ...ordLiveRes.data };
+        }
+      }
+
+      const updatedHistoryList = sourceHistoryList.map(h => 
         (h.id === historyId || h.payment_history_id === historyId || String(h.id) === String(historyId)) 
           ? { ...h, approval_status: 'Rejected', notes: cleanNotes } 
           : h
       );
-
-      const targetPayment = augmentedPayments.find(p => allResolvedIds.has(p.order_id) || (p.lead_id && allResolvedIds.has(p.lead_id))) || payments.find(p => allResolvedIds.has(p.order_id) || (p.lead_id && allResolvedIds.has(p.lead_id)));
-      const targetOrder = augmentedOrders.find(o => allResolvedIds.has(o.order_id) || (o.lead_id && allResolvedIds.has(o.lead_id))) || orders.find(o => allResolvedIds.has(o.order_id) || (o.lead_id && allResolvedIds.has(o.lead_id)));
 
       const remainingPending = updatedHistoryList.some(h => 
         allResolvedIds.has(String(h.order_id || '').trim()) && 
@@ -8710,7 +9512,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       );
 
       const totalApprovedReceived = approvedHistories.reduce((sum, h) => sum + (Number(h.amount) || 0), 0);
-      const quotationAmt = targetPayment?.quotation_amount || targetOrder?.quotation_amount || 0;
+      const quotationAmt = Number(targetOrder?.quotation_amount || targetPayment?.quotation_amount || 0);
       const outstanding = Math.max(0, quotationAmt - totalApprovedReceived);
       const isFullyPaid = outstanding === 0 && quotationAmt > 0;
 
@@ -8963,12 +9765,14 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     const dbUserId = mapToDbUserId(id);
     let targetUser = users.find(u => u.id === id || mapToDbUserId(u.id) === dbUserId || u.id === dbUserId);
     
+    const authHeaders = await getAuthRequestHeaders();
     // Always fetch fresh state from the live database first to ensure toggle direction is accurate
     let currentActive = targetUser ? (targetUser.active !== false && targetUser.active !== 'false') : false;
     try {
       const srvRes = await fetch('/api/db/select', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: authHeaders,
         body: JSON.stringify({ table: 'users', matchColumn: 'id', matchValue: dbUserId })
       });
       const srvData = await srvRes.json();
@@ -9014,7 +9818,8 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     try {
       await fetch('/api/db/update', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: authHeaders,
         body: JSON.stringify({ table: 'users', matchColumn: 'id', matchValue: dbUserId, updates: { active: nextActive } })
       });
     } catch (pushErr) {
@@ -9736,60 +10541,152 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     return res;
   };
 
+  const syncEquipmentStorageAndNotify = (list: Equipment[]) => {
+    try {
+      localStorage.setItem('erp_equipment', JSON.stringify(list));
+    } catch (_) {}
+    try {
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('equipment-inventory-updated', { detail: list }));
+      }
+    } catch (_) {}
+  };
+
   const addEquipment = async (equip: Omit<Equipment, 'equipment_id'>) => {
-    const equipmentId = `EQ-${Math.floor(1000 + Math.random() * 9000)}`;
+    const equipmentId = generateUUID();
     const now = new Date().toISOString();
+    const cleanName = String(equip.equipment_name || '').trim();
+    const cleanBrand = String(equip.brand || '').trim();
+    const cleanType = String(equip.equipment_type || equip.Equipment_Category || equip.category || 'Camera').trim() || 'Camera';
+    const cleanStatus = String(equip.status || equip.Equipment_Status || 'Active').trim() || 'Active';
+    const qty = Number.isFinite(Number(equip.quantity)) && Number(equip.quantity) >= 1 ? Math.floor(Number(equip.quantity)) : 1;
+    const availQty = equip.available_quantity !== undefined && Number.isFinite(Number(equip.available_quantity)) && Number(equip.available_quantity) >= 0
+      ? Math.floor(Number(equip.available_quantity))
+      : qty;
+
     const newEquip: Equipment = {
       ...equip,
       equipment_id: equipmentId,
+      equipment_name: cleanName,
+      equipment_type: cleanType,
+      Equipment_Category: cleanType,
+      brand: cleanBrand,
+      model: equip.model ? String(equip.model).trim() : '',
+      serial_number: equip.serial_number ? String(equip.serial_number).trim() : '',
+      quantity: qty,
+      available_quantity: availQty,
+      status: cleanStatus,
+      Equipment_Status: cleanStatus,
+      purchase_date: equip.purchase_date ? String(equip.purchase_date).trim() : '',
       created_at: now,
       updated_at: now,
       created_by: currentUserName || 'System',
-      updated_by: currentUserName || 'System',
-      available_quantity: equip.available_quantity ?? equip.quantity
+      updated_by: currentUserName || 'System'
     };
-    
+
     // Optimistic Update
-    setEquipment((prev) => [newEquip, ...prev]);
-    
-    const res = await pushInsert('equipment', newEquip);
-    if (res.success) {
-      logActivity(`Registered New Studio Gear: ${newEquip.equipment_name}`, 'EquipmentManagement', equipmentId);
+    setEquipment((prev) => {
+      const next = [newEquip, ...prev.filter(e => e.equipment_id !== equipmentId)];
+      syncEquipmentStorageAndNotify(next);
+      return next;
+    });
+
+    let res: { success: boolean; data?: any; error?: string } | null = null;
+    try {
+      const response = await fetchWriteWithRetry('/api/equipment/add', async () => ({
+        method: 'POST',
+        credentials: 'include',
+        headers: await getAuthRequestHeaders(),
+        body: JSON.stringify(newEquip)
+      }));
+      const parsed = await safeParseResponse(response);
+      if (parsed.isJson && parsed.data && typeof parsed.data === 'object') {
+        const resJson = parsed.data;
+        if (resJson.success) {
+          res = { success: true, data: resJson.data };
+          broadcastSyncPing();
+        } else {
+          res = { success: false, error: resJson.error || 'Failed to register equipment.' };
+        }
+      } else if (response.status === 404) {
+        res = await pushInsert('equipment', newEquip);
+      } else {
+        res = await pushInsert('equipment', newEquip);
+      }
+    } catch (_) {
+      res = await pushInsert('equipment', newEquip);
+    }
+
+    if (res && res.success) {
+      const rawSaved = Array.isArray(res.data) ? res.data[0] : res.data;
+      const savedEquip: Equipment = rawSaved && typeof rawSaved === 'object'
+        ? {
+            ...newEquip,
+            ...rawSaved,
+            equipment_id: mapFromDbEquipmentId(rawSaved.equipment_id || rawSaved.id || equipmentId),
+            equipment_name: rawSaved.equipment_name || newEquip.equipment_name,
+            equipment_type: rawSaved.equipment_type || rawSaved.Equipment_Category || newEquip.equipment_type,
+            brand: rawSaved.brand ?? newEquip.brand,
+            model: rawSaved.model ?? newEquip.model,
+            serial_number: rawSaved.serial_number ?? newEquip.serial_number,
+            status: rawSaved.status || rawSaved.Equipment_Status || newEquip.status
+          }
+        : newEquip;
+
+      setEquipment((prev) => {
+        const filtered = prev.filter(
+          e => e.equipment_id !== equipmentId && e.equipment_id !== savedEquip.equipment_id
+        );
+        const next = [savedEquip, ...filtered];
+        syncEquipmentStorageAndNotify(next);
+        return next;
+      });
+      logActivity(`Registered New Studio Gear: ${savedEquip.equipment_name}`, 'EquipmentManagement', savedEquip.equipment_id);
+      return { ...res, data: savedEquip };
     } else {
       // Revert if failed
-      setEquipment((prev) => prev.filter(e => e.equipment_id !== equipmentId));
-      throw new Error(res.error || 'Failed to register equipment');
+      setEquipment((prev) => {
+        const next = prev.filter(e => e.equipment_id !== equipmentId);
+        syncEquipmentStorageAndNotify(next);
+        return next;
+      });
+      throw new Error(res?.error || 'Failed to register equipment');
     }
-    return res;
   };
 
   const updateEquipment = async (equipmentId: string, updates: Partial<Equipment>) => {
     const prevEquipment = [...equipment];
     const now = new Date().toISOString();
-    const updatedFields = {
+    const updatedFields: Partial<Equipment> = {
       ...updates,
       updated_at: now,
       updated_by: currentUserName || 'System'
     };
+    if (updatedFields.equipment_type) {
+      updatedFields.Equipment_Category = updatedFields.equipment_type;
+    }
+    if (updatedFields.status) {
+      updatedFields.Equipment_Status = updatedFields.status;
+    }
 
-    setEquipment((prev) => prev.map((e) => e.equipment_id === equipmentId ? { ...e, ...updatedFields } : e));
+    setEquipment((prev) => {
+      const next = prev.map((e) => e.equipment_id === equipmentId ? { ...e, ...updatedFields } : e);
+      syncEquipmentStorageAndNotify(next);
+      return next;
+    });
     
     const res = await pushUpdate('equipment', 'equipment_id', equipmentId, updatedFields);
     if (res.success) {
       logActivity(`Updated Studio Gear: ${equipmentId}`, 'EquipmentManagement', equipmentId);
     } else {
       setEquipment(prevEquipment);
+      syncEquipmentStorageAndNotify(prevEquipment);
       throw new Error(res.error || 'Failed to update equipment');
     }
     return res;
   };
 
   const deleteEquipment = async (equipmentId: string) => {
-    // Check if equipment is assigned
-    // In this app, equipment might be linked to equipment_handovers or operations
-    // For now, let's just implement the delete with a check if needed by the user
-    // The user said: "If equipment is currently assigned to an event, prevent deletion and display a meaningful error message."
-    
     const isAssigned = operations.some(op => op.equipment_kit && op.equipment_kit.includes(equipmentId)) || 
                        equipmentHandovers.some(h => h.equipment_name && h.equipment_name.includes(equipmentId) && h.return_status === 'Not Returned');
     
@@ -9798,13 +10695,18 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     }
 
     const prevEquipment = [...equipment];
-    setEquipment((prev) => prev.filter((e) => e.equipment_id !== equipmentId));
+    setEquipment((prev) => {
+      const next = prev.filter((e) => e.equipment_id !== equipmentId);
+      syncEquipmentStorageAndNotify(next);
+      return next;
+    });
     
     const res = await pushDelete('equipment', 'equipment_id', equipmentId);
     if (res.success) {
       logActivity(`De-registered Studio Gear: ${equipmentId}`, 'EquipmentManagement', equipmentId);
     } else {
       setEquipment(prevEquipment);
+      syncEquipmentStorageAndNotify(prevEquipment);
       throw new Error(res.error || 'Failed to delete equipment');
     }
     return res;
@@ -10063,36 +10965,60 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     }
   };
 
+  const hasCurrentUserStaffProfile = (): boolean => {
+    if (!currentUser) return false;
+    if (!isStaffAccountRole(currentUser.role, currentUser)) return true;
+    const uid = String(currentUser.id || '').trim();
+    const email = String(currentUser.email || '').trim().toLowerCase();
+    const matchesRow = (s: any) => {
+      if (!s) return false;
+      const sid = String(s.staff_id || s.id || '').trim();
+      const authId = String(s.auth_user_id || '').trim();
+      const sEmail = String(s.email || '').trim().toLowerCase();
+      return (uid && (sid === uid || authId === uid || mapToDbStaffId(sid) === uid)) || (email && sEmail === email);
+    };
+    return staff.some(matchesRow) || productionStaff.some(matchesRow);
+  };
+
   const addNotification = async (payload: Omit<Notification, 'notification_id' | 'created_at' | 'read_status'> & { notification_id?: string; read_status?: boolean }) => {
-    const notification_id = payload.notification_id || `NTF-${6001 + Math.floor(Math.random() * 10000)}`;
+    const rawId = payload.notification_id || `NTF-${6001 + Math.floor(Math.random() * 10000)}`;
+    const notification_id = toDeterministicNotificationUuid(rawId);
     const newNotif: Notification = {
       ...payload,
       notification_id,
       created_at: new Date().toISOString(),
       read_status: payload.read_status ?? false
     };
+    if (rawId !== notification_id) {
+      (newNotif as any).logical_id = rawId;
+    }
     
     // Optimistic UI update
     setNotifications((prev) => {
-      const exists = prev.some(n => n.notification_id === notification_id);
+      const exists = prev.some(n => n.notification_id === notification_id || (n as any).logical_id === rawId);
       if (exists) return prev;
       return [newNotif, ...prev];
     });
     
-    // Save to database
-    await saveNotificationToSupabase(newNotif);
-    // fetchFromDb().catch(console.error); // Disabled to prevent full reload
+    // Save to database (skips cleanly for system@admin.com or profile-less staff)
+    await saveNotificationToSupabase(newNotif, {
+      currentUser,
+      hasStaffProfile: hasCurrentUserStaffProfile(),
+    });
   };
 
   const markNotificationRead = async (notificationId: string) => {
     const now = new Date().toISOString();
-    setNotifications((prev) => prev.map((n) => n.notification_id === notificationId ? { ...n, read_status: true, is_read: true, read: true, read_at: now } : n));
-    if (!supabaseClient) return;
+    const dbNotificationId = toDeterministicNotificationUuid(notificationId);
+    setNotifications((prev) => prev.map((n) => (n.notification_id === notificationId || n.notification_id === dbNotificationId || (n as any).logical_id === notificationId) ? { ...n, read_status: true, is_read: true, read: true, read_at: now } : n));
+    if (!supabaseClient || shouldSkipNotificationWrites(currentUser, { hasStaffProfile: hasCurrentUserStaffProfile() })) return;
     
-    const { error } = await supabaseClient.from('notifications').update({ read_status: true, is_read: true, read_at: now }).eq('notification_id', notificationId);
+    const { error } = await supabaseClient
+      .from('notifications')
+      .update({ is_read: true, read_at: now })
+      .eq('notification_id', dbNotificationId);
     if (error) {
-      console.warn("Failed updating notification with all fields, trying fallback:", error);
-      await supabaseClient.from('notifications').update({ is_read: true, read_at: now }).eq('notification_id', notificationId);
+      console.warn("Failed updating notification read state:", error);
     }
   };
 
@@ -10110,41 +11036,42 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     const now = new Date().toISOString();
     setNotifications((prev) => prev.map((n) => unreadIds.includes(n.notification_id) ? { ...n, read_status: true, is_read: true, read: true, read_at: now } : n));
 
-    if (!supabaseClient) return;
+    if (!supabaseClient || shouldSkipNotificationWrites(currentUser, { hasStaffProfile: hasCurrentUserStaffProfile() })) return;
 
+    const dbUnreadIds = Array.from(new Set(unreadIds.map(id => toDeterministicNotificationUuid(id))));
     const { error } = await supabaseClient
       .from('notifications')
-      .update({ read_status: true, is_read: true, read_at: now })
-      .in('notification_id', unreadIds);
+      .update({ is_read: true, read_at: now })
+      .in('notification_id', dbUnreadIds);
     if (error) {
-      console.warn("Failed batch update of notifications, trying fallback:", error);
-      await supabaseClient
-        .from('notifications')
-        .update({ is_read: true, read_at: now })
-        .in('notification_id', unreadIds);
+      console.warn("Failed batch update of notifications:", error);
     }
   };
 
   const deleteNotification = async (notificationId: string) => {
-    setNotifications((prev) => prev.filter((n) => n.notification_id !== notificationId));
+    const dbNotificationId = toDeterministicNotificationUuid(notificationId);
+    setNotifications((prev) => prev.filter((n) => n.notification_id !== notificationId && n.notification_id !== dbNotificationId));
 
     try {
       const deletedStr = localStorage.getItem('erp_deleted_notifications');
       const deletedIds = deletedStr ? JSON.parse(deletedStr) : [];
       if (!deletedIds.includes(notificationId)) {
         deletedIds.push(notificationId);
-        localStorage.setItem('erp_deleted_notifications', JSON.stringify(deletedIds));
       }
+      if (!deletedIds.includes(dbNotificationId)) {
+        deletedIds.push(dbNotificationId);
+      }
+      localStorage.setItem('erp_deleted_notifications', JSON.stringify(deletedIds));
     } catch (e) {
       console.warn("Failed to write deleted notification to localStorage:", e);
     }
 
-    if (!supabaseClient) return;
+    if (!supabaseClient || isSystemHealthAdminUser(currentUser)) return;
 
     const { error } = await supabaseClient
       .from('notifications')
       .delete()
-      .eq('notification_id', notificationId);
+      .eq('notification_id', dbNotificationId);
     if (error) {
       console.warn("Failed to delete notification in Supabase:", error);
     }
@@ -10163,10 +11090,11 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
 
     setNotifications((prev) => prev.filter((n) => !readIds.includes(n.notification_id)));
 
+    const dbReadIds = Array.from(new Set(readIds.map(id => toDeterministicNotificationUuid(id))));
     try {
       const deletedStr = localStorage.getItem('erp_deleted_notifications');
       const deletedIds = deletedStr ? JSON.parse(deletedStr) : [];
-      readIds.forEach(id => {
+      [...readIds, ...dbReadIds].forEach(id => {
         if (!deletedIds.includes(id)) {
           deletedIds.push(id);
         }
@@ -10176,26 +11104,27 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       console.warn("Failed to write deleted notifications to localStorage:", e);
     }
 
-    if (!supabaseClient) return;
+    if (!supabaseClient || isSystemHealthAdminUser(currentUser)) return;
 
     const { error } = await supabaseClient
       .from('notifications')
       .delete()
-      .in('notification_id', readIds);
+      .in('notification_id', dbReadIds);
     if (error) {
       console.warn("Failed to bulk delete notifications in Supabase:", error);
     }
   };
 
   const archiveNotification = async (notificationId: string, archiveStatus = true) => {
-    setNotifications((prev) => prev.map((n) => n.notification_id === notificationId ? { ...n, is_archived: archiveStatus } : n));
+    const dbNotificationId = toDeterministicNotificationUuid(notificationId);
+    setNotifications((prev) => prev.map((n) => (n.notification_id === notificationId || n.notification_id === dbNotificationId) ? { ...n, is_archived: archiveStatus } : n));
 
-    if (!supabaseClient) return;
+    if (!supabaseClient || shouldSkipNotificationWrites(currentUser, { hasStaffProfile: hasCurrentUserStaffProfile() })) return;
 
     const { error } = await supabaseClient
       .from('notifications')
       .update({ is_archived: archiveStatus })
-      .eq('notification_id', notificationId);
+      .eq('notification_id', dbNotificationId);
     if (error) {
       console.warn("Failed to archive notification in Supabase:", error);
     }
@@ -10444,7 +11373,8 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     try {
       const res = await fetchWithTimeout('/api/client-acceptance/upsert', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        headers: await getAuthRequestHeaders(),
         body: JSON.stringify(preparedVerification)
       }, 15000);
       const parsed = await safeParseResponse(res);
@@ -11623,13 +12553,26 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
   // Automatic Reminder Notifications for Event Dates & Target Delivery Dates
   useEffect(() => {
     if (isDataLoading) return;
+    if (!currentUser) return;
+    const staffProfilePresent = hasCurrentUserStaffProfile();
+    if (shouldSkipNotificationWrites(currentUser, { hasStaffProfile: staffProfilePresent })) return;
     if (isCheckingRemindersRef.current) return;
 
     const checkAndGenerateReminders = async () => {
       isCheckingRemindersRef.current = true;
       try {
         const currentNotifications = notificationsRef.current;
-        const existingNotifIds = new Set(currentNotifications.map(n => n.notification_id));
+        const existingNotifIds = new Set<string>();
+        for (const n of currentNotifications) {
+          if (n.notification_id) {
+            existingNotifIds.add(n.notification_id);
+            existingNotifIds.add(toDeterministicNotificationUuid(n.notification_id));
+          }
+          if ((n as any).logical_id) {
+            existingNotifIds.add(String((n as any).logical_id));
+            existingNotifIds.add(toDeterministicNotificationUuid(String((n as any).logical_id)));
+          }
+        }
         const todayStr = new Date().toISOString().split('T')[0];
         
         const getDaysDiff = (targetDateStr: string, todayDateStr: string) => {
@@ -11642,12 +12585,19 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
         };
 
         // Load deleted notification IDs to avoid recreation
-        let deletedIds = new Set<string>();
+        const deletedIds = new Set<string>();
         try {
           const deletedStr = localStorage.getItem('erp_deleted_notifications');
           if (deletedStr) {
             const parsed = JSON.parse(deletedStr);
-            if (Array.isArray(parsed)) deletedIds = new Set(parsed);
+            if (Array.isArray(parsed)) {
+              for (const rawDel of parsed) {
+                if (rawDel) {
+                  deletedIds.add(String(rawDel));
+                  deletedIds.add(toDeterministicNotificationUuid(String(rawDel)));
+                }
+              }
+            }
           }
         } catch (e) {
           console.warn("Error parsing deleted notifications:", e);
@@ -11655,6 +12605,17 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
 
         const newlyAddedIds = new Set<string>();
         const pendingReminders: any[] = [];
+        const hasReminderAlready = (rawId: string): boolean => {
+          const uuid = toDeterministicNotificationUuid(rawId);
+          return (
+            existingNotifIds.has(rawId) ||
+            existingNotifIds.has(uuid) ||
+            deletedIds.has(rawId) ||
+            deletedIds.has(uuid) ||
+            newlyAddedIds.has(rawId) ||
+            newlyAddedIds.has(uuid)
+          );
+        };
 
         // A. EVENT REMINDERS (for Sales Team, Operations Team, Business Owner)
         for (const order of augmentedOrders) {
@@ -11685,10 +12646,10 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
               for (const role of roles) {
                 const prefix = role.replace(/\s+/g, '');
                 const notifId = `NTF-rem-event-${orderIdValue}-${prefix}-${t.days}`;
-                const exists = existingNotifIds.has(notifId) || deletedIds.has(notifId) || newlyAddedIds.has(notifId);
                 
-                if (!exists) {
+                if (!hasReminderAlready(notifId)) {
                   newlyAddedIds.add(notifId);
+                  newlyAddedIds.add(toDeterministicNotificationUuid(notifId));
                   let title = '';
                   let message = '';
                   
@@ -11717,6 +12678,16 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
         }
 
         // B. PRODUCTION / DELIVERY REMINDERS (for Production Team)
+        const ordersByIdOrLeadMap = new Map<string, any>();
+        for (const o of augmentedOrders) {
+          if (o.order_id) ordersByIdOrLeadMap.set(o.order_id, o);
+          if (o.lead_id && !ordersByIdOrLeadMap.has(o.lead_id)) ordersByIdOrLeadMap.set(o.lead_id, o);
+        }
+        const leadsByIdMap = new Map<string, any>();
+        for (const l of leads) {
+          if (l.lead_id) leadsByIdMap.set(l.lead_id, l);
+        }
+
         for (const p of augmentedProduction) {
           const targetDateStr = p.expected_delivery_date || p.target_delivery_date;
           if (!targetDateStr) continue;
@@ -11724,9 +12695,9 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
           const cleanDateStr = targetDateStr.split('T')[0];
           const daysDiff = getDaysDiff(cleanDateStr, todayStr);
 
-          // Find customer name
-          const ord = augmentedOrders.find(o => o.order_id === p.tracking_id || o.lead_id === p.tracking_id);
-          const parentLead = leads.find(l => l.lead_id === p.tracking_id || (ord && l.lead_id === ord.lead_id));
+          // Find customer name using indexed Maps (O(1))
+          const ord = p.tracking_id ? ordersByIdOrLeadMap.get(p.tracking_id) : undefined;
+          const parentLead = (p.tracking_id ? leadsByIdMap.get(p.tracking_id) : undefined) || (ord?.lead_id ? leadsByIdMap.get(ord.lead_id) : undefined);
           const customerName = ord?.customer_name || parentLead?.customer_name || 'Customer';
           const orderIdValue = ord?.order_id || p.tracking_id || 'N/A';
 
@@ -11744,10 +12715,10 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
           for (const t of deliveryThresholds) {
             if (daysDiff === t.days) {
               const notifId = `NTF-rem-prod-${p.production_id}-${t.days}`;
-              const exists = existingNotifIds.has(notifId) || deletedIds.has(notifId) || newlyAddedIds.has(notifId);
               
-              if (!exists) {
+              if (!hasReminderAlready(notifId)) {
                 newlyAddedIds.add(notifId);
+                newlyAddedIds.add(toDeterministicNotificationUuid(notifId));
                 pendingReminders.push({
                   notification_id: notifId,
                   title: t.title,
@@ -11765,10 +12736,10 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
           // Overdue Delivery
           if (daysDiff < 0) {
             const notifId = `NTF-rem-prod-${p.production_id}-overdue`;
-            const exists = existingNotifIds.has(notifId) || deletedIds.has(notifId) || newlyAddedIds.has(notifId);
             
-            if (!exists) {
+            if (!hasReminderAlready(notifId)) {
               newlyAddedIds.add(notifId);
+              newlyAddedIds.add(toDeterministicNotificationUuid(notifId));
               pendingReminders.push({
                 notification_id: notifId,
                 title: 'Delivery Overdue',
@@ -11783,65 +12754,49 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
           }
         }
 
-        // Bulk create all pending reminders in ONE go
+        // Bulk upsert all pending reminders using strict column allowlist + deterministic UUID primary keys
         if (pendingReminders.length > 0) {
-          console.log(`[Reminders] Generating ${pendingReminders.length} automatic reminder notifications in bulk...`);
-          
-          const mappedReminders = pendingReminders.map(rem => {
-            const notification_id = rem.notification_id || `NTF-${6001 + Math.floor(Math.random() * 10000)}`;
+          const nowIso = new Date().toISOString();
+          const uiReminders = pendingReminders.map(rem => {
+            const logicalId = rem.notification_id || `NTF-${6001 + Math.floor(Math.random() * 10000)}`;
+            const uuid = toDeterministicNotificationUuid(logicalId);
             return {
               ...rem,
-              notification_id,
-              created_at: new Date().toISOString(),
+              notification_id: uuid,
+              logical_id: logicalId,
+              created_at: nowIso,
               read_status: false,
               is_read: false,
               is_archived: false
             };
           });
 
-          // 1. Optimistic UI Update: add them all to local state in one single render cycle
-          setNotifications(prev => [...mappedReminders, ...prev]);
+          // 1. Optimistic UI Update (deduplicated)
+          setNotifications(prev => {
+            const existingSet = new Set(prev.map(p => p.notification_id));
+            const uniqueNew = uiReminders.filter(r => !existingSet.has(r.notification_id));
+            return uniqueNew.length > 0 ? [...uniqueNew, ...prev] : prev;
+          });
 
-          // 2. Save them all to Supabase in a single bulk insert request
+          // 2. Upsert sanitized rows with onConflict: 'notification_id' (never re-inserts unchanged reminders)
           if (supabaseClient) {
-            const dbPayloads = mappedReminders.map(notif => ({
-              notification_id: notif.notification_id,
-              recipient_role: notif.recipient_role || 'All',
-              title: notif.title,
-              message: notif.message,
-              is_read: notif.read_status,
-              user_id: notif.user_id || null,
-              project_id: notif.project_id || null,
-              task_id: notif.task_id || null,
-              notification_type: notif.notification_type || null,
-              read_status: notif.read_status,
-              priority: notif.priority || 'Medium',
-              recipient_user_id: notif.recipient_user_id || null,
-              recipient_email: notif.recipient_email || null,
-              sender_user_id: notif.sender_user_id || null,
-              sender_name: notif.sender_name || null,
-              related_table: notif.related_table || null,
-              related_record_id: notif.related_record_id || null,
-              action_url: notif.action_url || null,
-              is_archived: false,
-              read_at: notif.read_at || null,
-              expires_at: notif.expires_at || null,
-              created_at: notif.created_at
-            }));
-
             try {
-              const { error } = await supabaseClient.from('notifications').insert(dbPayloads);
-              if (error) {
-                console.warn("[Reminders] Bulk insert failed, falling back to individual inserts:", error);
-                // Fallback: insert one-by-one if bulk fails for schema mismatch
-                for (const rem of mappedReminders) {
-                  await saveNotificationToSupabase(rem);
-                }
-              } else {
-                console.log("[Reminders] Bulk insert completed successfully.");
+              const upsertRaw = pendingReminders.map(rem => ({
+                ...rem,
+                created_at: nowIso,
+                is_read: false,
+                is_archived: false,
+              }));
+              const res = await upsertSanitizedNotifications(supabaseClient, upsertRaw, {
+                currentUser,
+                hasStaffProfile: staffProfilePresent,
+                ignoreDuplicates: true,
+              });
+              if (res.error) {
+                console.warn("[Reminders]Sanitized bulk upsert warning:", res.error);
               }
             } catch (err) {
-              console.warn("[Reminders] Bulk insert error:", err);
+              console.warn("[Reminders] Bulk upsert error:", err);
             }
           }
         }
@@ -11854,7 +12809,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       console.warn("checkAndGenerateReminders error:", e);
       isCheckingRemindersRef.current = false;
     });
-  }, [isDataLoading, augmentedProduction, augmentedOrders, leads]);
+  }, [isDataLoading, currentUser, augmentedProduction, augmentedOrders, leads, staff, productionStaff]);
 
   const isTerminalStatusValue = (s?: string) => {
     const val = String(s || '').trim().toLowerCase();
@@ -11886,26 +12841,41 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     return false;
   };
 
+  const eventSortLookupCtx = useMemo(
+    () => buildEventSortLookupContext({ leads, orders: augmentedOrders }),
+    [leads, augmentedOrders]
+  );
+
+  const sortedAllLeads = useMemo(
+    () => sortRecordsByUpcomingEventDate(leads, eventSortLookupCtx),
+    [leads, eventSortLookupCtx]
+  );
+
+  const sortedAllOrders = useMemo(
+    () => sortRecordsByUpcomingEventDate(augmentedOrders, eventSortLookupCtx),
+    [augmentedOrders, eventSortLookupCtx]
+  );
+
   const visibleLeads = useMemo(() => {
-    let baseLeads = leads;
+    let baseLeads = sortedAllLeads;
     if (currentRole === 'Sales Team' && currentUser) {
-      baseLeads = leads.filter(l => 
+      baseLeads = sortedAllLeads.filter(l => 
         l.sales_person === currentUserName || 
         l.created_by === currentUserName || 
         l.sales_staff_id === currentUser.id
       );
     }
     return baseLeads;
-  }, [leads, currentRole, currentUser, currentUserName]);
+  }, [sortedAllLeads, currentRole, currentUser, currentUserName]);
 
   const visibleOrders = useMemo(() => {
-    let baseOrders = augmentedOrders;
+    let baseOrders = sortedAllOrders;
     if (currentRole === 'Sales Team' && currentUser) {
       const allowedLeadIds = new Set(visibleLeads.map(l => l.lead_id));
-      baseOrders = augmentedOrders.filter(o => allowedLeadIds.has(o.lead_id));
+      baseOrders = sortedAllOrders.filter(o => allowedLeadIds.has(o.lead_id));
     }
     return baseOrders;
-  }, [augmentedOrders, currentRole, visibleLeads, currentUser]);
+  }, [sortedAllOrders, currentRole, visibleLeads, currentUser]);
 
   const visiblePayments = useMemo(() => {
     if (currentRole === 'Sales Team' && currentUser) {
@@ -11915,194 +12885,232 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     return augmentedPayments;
   }, [augmentedPayments, currentRole, visibleOrders, currentUser]);
 
+  const contextValue = useMemo(() => ({
+    currentUser,
+    currentRole,
+    currentUserName,
+    setCurrentRole,
+    setCurrentUserName,
+    isDataLoading,
+    login,
+    logout,
+    users,
+    leads: visibleLeads,
+    allLeads: sortedAllLeads,
+    orders: visibleOrders,
+    allOrders: sortedAllOrders,
+    operations: augmentedOperations,
+    rawFootage,
+    production: augmentedProduction,
+    payments: visiblePayments,
+    logs,
+    staff,
+    addStaff,
+    updateStaff,
+    deleteStaff,
+    productionStaff,
+    addProductionStaff,
+    updateProductionStaff,
+    deleteProductionStaff,
+    equipment,
+    addEquipment,
+    updateEquipment,
+    deleteEquipment,
+    notifications,
+    addNotification,
+    markNotificationRead,
+    markAllNotificationsRead,
+    deleteNotification,
+    deleteAllReadNotifications,
+    archiveNotification,
+    calendarMemos,
+    addCalendarMemo,
+    updateCalendarMemo,
+    deleteCalendarMemo,
+    leadPackages,
+    packages,
+    addPackage,
+    updatePackage,
+    deletePackage,
+    quotations,
+    addQuotation,
+    updateQuotation,
+    updateLead,
+    saveLeadPackages,
+    addLead,
+    updateLeadFollowUp,
+    confirmOrder,
+    assignOperations,
+    markEventCompleted,
+    confirmRawFootageReceived,
+    updateOrderStage,
+    acceptRawFootage,
+    updateProduction,
+    markDelivered,
+    recordPayment,
+    resetAllData,
+    refreshData,
+    pushInsert,
+    pushUpsert,
+    pushUpdate,
+    pushDelete,
+    statusHistory,
+    getLeadCurrentStatus,
+    getLeadCurrentStage,
+    addUser,
+    signUpUser,
+    editUser,
+    deleteUser,
+    toggleUserStatus,
+    resetUserPassword,
+    staffAssignments,
+    leadStaffAssignmentHistory,
+    leadEquipmentHistory,
+    addLeadEquipmentHistory,
+    saveStaffAssignments,
+    specialities,
+    addSpeciality,
+    updateSpeciality,
+    deactivateSpeciality,
+    deleteSpeciality,
+    editorAssignments: augmentedEditorAssignments,
+    assignEditorToProject,
+    updateEditorAssignmentStatus,
+    updateEditorAssignment,
+    deleteEditorAssignment,
+    globalDateRange,
+    setGlobalDateRange,
+    resetGlobalDateRange,
+    equipmentHandovers,
+    addEquipmentHandover,
+    addEquipmentHandovers,
+    unlockedRecords,
+    getDepartmentForStage,
+    isDepartmentAllowedToEdit,
+    unlockRecord,
+    lockRecord,
+    isRecordLocked,
+    deleteLead,
+    deleteOrder,
+    deleteFollowUp,
+    deleteQuotation,
+    deletePayment,
+    deleteOperation,
+    deleteProduction,
+    deleteStaffAssignment,
+    deleteRawFootage,
+    clientAcceptanceVerifications,
+    saveClientAcceptanceVerification,
+    isProductionDashboardActive,
+    setIsProductionDashboardActive,
+    getStaffCurrentPassword: (member: any) => getStaffCurrentPassword(member, users),
+    fetchStaffCurrentPassword: (member: any, staffType?: 'production' | 'operations') => fetchStaffCurrentPassword(member, users, staffType),
+    fetchStaffPasswordStatus: (member: any, staffType?: 'production' | 'operations') => fetchStaffPasswordStatus(member, users, staffType),
+    paymentHistory,
+    approvePayment,
+    rejectPayment,
+    syncStatusHistoryEntries,
+  }), [
+    currentUser,
+    currentRole,
+    currentUserName,
+    isDataLoading,
+    users,
+    visibleLeads,
+    leads,
+    visibleOrders,
+    augmentedOrders,
+    augmentedOperations,
+    rawFootage,
+    augmentedProduction,
+    visiblePayments,
+    logs,
+    staff,
+    productionStaff,
+    equipment,
+    notifications,
+    calendarMemos,
+    leadPackages,
+    packages,
+    quotations,
+    statusHistory,
+    staffAssignments,
+    leadStaffAssignmentHistory,
+    leadEquipmentHistory,
+    specialities,
+    augmentedEditorAssignments,
+    globalDateRange,
+    equipmentHandovers,
+    unlockedRecords,
+    clientAcceptanceVerifications,
+    isProductionDashboardActive,
+    paymentHistory,
+  ]);
+
   return (
-    <RoleContext.Provider
-      value={{
-        currentUser,
-        currentRole,
-        currentUserName,
-        setCurrentRole,
-        setCurrentUserName,
-        isDataLoading,
-        login,
-        logout,
-        users,
-        leads: visibleLeads,
-        allLeads: leads,
-        orders: visibleOrders,
-        allOrders: augmentedOrders,
-        operations: augmentedOperations,
-        rawFootage,
-        production: augmentedProduction,
-        payments: visiblePayments,
-        logs,
-        staff,
-        addStaff,
-        updateStaff,
-        deleteStaff,
-        productionStaff,
-        addProductionStaff,
-        updateProductionStaff,
-        deleteProductionStaff,
-        equipment,
-        addEquipment,
-        updateEquipment,
-        deleteEquipment,
-        notifications,
-        addNotification,
-        markNotificationRead,
-        markAllNotificationsRead,
-        deleteNotification,
-        deleteAllReadNotifications,
-        archiveNotification,
-        calendarMemos,
-        addCalendarMemo,
-        updateCalendarMemo,
-        deleteCalendarMemo,
-        leadPackages,
-        packages,
-        addPackage,
-        updatePackage,
-        deletePackage,
-        quotations,
-        addQuotation,
-        updateQuotation,
-        updateLead,
-        saveLeadPackages,
-        addLead,
-        updateLeadFollowUp,
-        confirmOrder,
-        assignOperations,
-        markEventCompleted,
-        confirmRawFootageReceived,
-        updateOrderStage,
-        acceptRawFootage,
-        updateProduction,
-        markDelivered,
-        recordPayment,
-        resetAllData,
-        refreshData,
-        pushInsert,
-        pushUpsert,
-        pushUpdate,
-        statusHistory,
-        getLeadCurrentStatus,
-        getLeadCurrentStage,
-        addUser,
-        signUpUser,
-        editUser,
-        deleteUser,
-        toggleUserStatus,
-        resetUserPassword,
-        staffAssignments,
-        leadStaffAssignmentHistory,
-        leadEquipmentHistory,
-        addLeadEquipmentHistory,
-        saveStaffAssignments,
-        specialities,
-        addSpeciality,
-        updateSpeciality,
-        deactivateSpeciality,
-        deleteSpeciality,
-        editorAssignments: augmentedEditorAssignments,
-        assignEditorToProject,
-        updateEditorAssignmentStatus,
-        updateEditorAssignment,
-        deleteEditorAssignment,
-        globalDateRange,
-        setGlobalDateRange,
-        resetGlobalDateRange,
-        equipmentHandovers,
-        addEquipmentHandover,
-        addEquipmentHandovers,
-        unlockedRecords,
-        getDepartmentForStage,
-        isDepartmentAllowedToEdit,
-        unlockRecord,
-        lockRecord,
-        isRecordLocked,
-        deleteLead,
-        deleteOrder,
-        deleteFollowUp,
-        deleteQuotation,
-        deletePayment,
-        deleteOperation,
-        deleteProduction,
-        deleteStaffAssignment,
-        deleteRawFootage,
-        clientAcceptanceVerifications,
-        saveClientAcceptanceVerification,
-        isProductionDashboardActive,
-        setIsProductionDashboardActive,
-        getStaffCurrentPassword: (member: any) => getStaffCurrentPassword(member, users),
-        fetchStaffCurrentPassword: (member: any, staffType?: 'production' | 'operations') => fetchStaffCurrentPassword(member, users, staffType),
-        fetchStaffPasswordStatus: (member: any, staffType?: 'production' | 'operations') => fetchStaffPasswordStatus(member, users, staffType),
-        paymentHistory,
-        approvePayment,
-        rejectPayment,
-      }}
-    >
+    <RoleContext.Provider value={contextValue}>
       {children}
       
       {/* Premium responsive Custom Dialog popup replacing native browser alerts */}
-      {globalModalAlert && typeof document !== 'undefined' && createPortal(
-        <div className="fixed inset-0 z-[99999999] flex items-center justify-center p-4 bg-black/80 backdrop-blur-[4px] animate-in fade-in duration-200">
-          <div className="bg-zinc-950 border border-zinc-850 rounded-3xl p-6 w-full max-w-sm w-full shadow-2xl relative overflow-hidden animate-in zoom-in-95 duration-200">
-            {/* Top gold calibrator ribbon decorator */}
-            <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-amber-500 via-orange-500 to-amber-600 animate-pulse" />
-            
-            <div className="space-y-4">
-              <div className="flex items-center gap-3">
-                <div className={`p-2.5 rounded-xl ${
-                  globalModalAlert.title === 'Operation Successful'
-                    ? 'bg-emerald-500/10 border border-emerald-500/20 text-emerald-400'
-                    : globalModalAlert.title === 'Action Required'
-                    ? 'bg-rose-500/10 border border-rose-500/20 text-rose-400 font-bold'
-                    : 'bg-amber-500/10 border border-amber-500/20 text-amber-500'
-                }`}>
-                  {globalModalAlert.title === 'Operation Successful' ? (
-                    <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
-                      <path strokeLinecap="round" strokeLinejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
-                    </svg>
-                  ) : globalModalAlert.title === 'Action Required' ? (
-                    <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
-                      <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-                    </svg>
-                  ) : (
-                    <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
-                      <path strokeLinecap="round" strokeLinejoin="round" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-                    </svg>
-                  )}
+      {globalModalAlert && (
+        <GlobalToastPortal>
+          <div className="fixed inset-0 z-[99999] pointer-events-auto flex items-center justify-center p-4 bg-black/80 backdrop-blur-[4px] animate-in fade-in duration-200">
+            <div className="bg-zinc-950 border border-zinc-850 rounded-3xl p-6 w-full max-w-sm shadow-2xl relative overflow-hidden animate-in zoom-in-95 duration-200">
+              {/* Top gold calibrator ribbon decorator */}
+              <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-amber-500 via-orange-500 to-amber-600 animate-pulse" />
+              
+              <div className="space-y-4">
+                <div className="flex items-center gap-3">
+                  <div className={`p-2.5 rounded-xl ${
+                    globalModalAlert.title === 'Operation Successful'
+                      ? 'bg-emerald-500/10 border border-emerald-500/20 text-emerald-400'
+                      : globalModalAlert.title === 'Action Required'
+                      ? 'bg-rose-500/10 border border-rose-500/20 text-rose-400 font-bold'
+                      : 'bg-amber-500/10 border border-amber-500/20 text-amber-500'
+                  }`}>
+                    {globalModalAlert.title === 'Operation Successful' ? (
+                      <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
+                        <path strokeLinecap="round" strokeLinejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
+                      </svg>
+                    ) : globalModalAlert.title === 'Action Required' ? (
+                      <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
+                        <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
+                      </svg>
+                    ) : (
+                      <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
+                        <path strokeLinecap="round" strokeLinejoin="round" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                      </svg>
+                    )}
+                  </div>
+                  <div>
+                    <h4 className="text-[11px] font-mono font-bold tracking-widest uppercase text-zinc-350">
+                      {globalModalAlert.title}
+                    </h4>
+                    <p className="text-[9px] text-zinc-550 uppercase font-mono tracking-wider">
+                      Studio Desk Feedback
+                    </p>
+                  </div>
                 </div>
-                <div>
-                  <h4 className="text-[11px] font-mono font-bold tracking-widest uppercase text-zinc-350">
-                    {globalModalAlert.title}
-                  </h4>
-                  <p className="text-[9px] text-zinc-550 uppercase font-mono tracking-wider">
-                    Studio Desk Feedback
-                  </p>
+                
+                <div className="h-px bg-zinc-900" />
+                
+                <p className="text-xs text-zinc-300 font-sans leading-relaxed break-words whitespace-pre-wrap">
+                  {globalModalAlert.message}
+                </p>
+                
+                <div className="pt-2 flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => setGlobalModalAlert(null)}
+                    className="w-full px-5 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-850 border border-zinc-800 hover:border-zinc-750 text-zinc-200 text-xs font-mono font-bold uppercase tracking-wider cursor-pointer text-center select-none duration-150"
+                  >
+                    Acknowledge
+                  </button>
                 </div>
-              </div>
-              
-              <div className="h-px bg-zinc-900" />
-              
-              <p className="text-xs text-zinc-300 font-sans leading-relaxed break-words whitespace-pre-wrap">
-                {globalModalAlert.message}
-              </p>
-              
-              <div className="pt-2 flex justify-end">
-                <button
-                  type="button"
-                  onClick={() => setGlobalModalAlert(null)}
-                  className="w-full px-5 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-850 border border-zinc-800 hover:border-zinc-750 text-zinc-200 text-xs font-mono font-bold uppercase tracking-wider cursor-pointer text-center select-none duration-150"
-                >
-                  Acknowledge
-                </button>
               </div>
             </div>
           </div>
-        </div>,
-        document.body
+        </GlobalToastPortal>
       )}
     </RoleContext.Provider>
   );
