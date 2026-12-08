@@ -620,25 +620,56 @@ export const ProductionStaffModule: React.FC = () => {
     saveClientAcceptanceVerification
   } = useRole();
 
-  // Resolve production staff member
-  const prodStaffMember = (productionStaff || []).find(s => 
-    (s.staff_id && currentUser?.id && s.staff_id === currentUser.id) ||
-    (s.auth_user_id && currentUser?.id && s.auth_user_id === currentUser.id) ||
-    ((s as any).id && currentUser?.id && (s as any).id === currentUser.id) ||
-    (s.mobile && currentUser?.mobile && s.mobile === currentUser.mobile) || 
-    (s.email && currentUser?.email && s.email.toLowerCase() === currentUser.email.toLowerCase()) ||
-    (s.name && currentUser?.name && s.name.trim().toLowerCase() === currentUser.name.trim().toLowerCase())
+  // Resolve production staff member reliably across mapped user IDs, raw UUIDs, login staff_id metadata, normalized mobile, email, and name
+  const normalizeStaffPhone10 = (val?: string | null) => {
+    const d = String(val || '').replace(/\D/g, '');
+    return d.length >= 10 ? d.slice(-10) : (d.length >= 7 && !/^0+$/.test(d) ? d : '');
+  };
+  const currentUserStaffIdMeta = String((currentUser as any)?.staff_id || '').trim();
+  const currentUserStaffNameMeta = String((currentUser as any)?.staff_name || '').trim();
+  const currentUserPhone10 = normalizeStaffPhone10(currentUser?.mobile);
+  const currentUserIdCandidates = new Set<string>(
+    [
+      String(currentUser?.id || '').trim(),
+      currentUserStaffIdMeta,
+    ].filter(Boolean)
   );
-  const opStaffMember = (staff || []).find(s => 
-    (s.staff_id && currentUser?.id && s.staff_id === currentUser.id) ||
-    (s.auth_user_id && currentUser?.id && s.auth_user_id === currentUser.id) ||
-    ((s as any).id && currentUser?.id && (s as any).id === currentUser.id) ||
-    (s.mobile && currentUser?.mobile && s.mobile === currentUser.mobile) || 
-    (s.email && currentUser?.email && s.email.toLowerCase() === currentUser.email.toLowerCase()) ||
-    (s.name && currentUser?.name && s.name.trim().toLowerCase() === currentUser.name.trim().toLowerCase())
-  );
-  const resolvedStaffId = prodStaffMember?.staff_id || opStaffMember?.staff_id || currentUser?.id;
-  const staffName = prodStaffMember?.name || opStaffMember?.name || currentUser?.name || 'Staff';
+  if (currentUser?.id && /^U-\d+$/i.test(String(currentUser.id).trim())) {
+    const num = String(currentUser.id).trim().replace(/\D/g, '').padStart(12, '0');
+    currentUserIdCandidates.add(`00000000-0000-0000-0000-${num}`);
+  }
+
+  const matchesCurrentUserStaffRecord = (s: any) => {
+    if (!s) return false;
+    const sStaffId = String(s.staff_id || '').trim();
+    const sAuthId = String(s.auth_user_id || '').trim();
+    const sRawId = String(s.id || '').trim();
+    if ((sStaffId && currentUserIdCandidates.has(sStaffId)) ||
+        (sAuthId && currentUserIdCandidates.has(sAuthId)) ||
+        (sRawId && currentUserIdCandidates.has(sRawId))) {
+      return true;
+    }
+    const sPhone10 = normalizeStaffPhone10(s.mobile);
+    if (sPhone10 && currentUserPhone10 && sPhone10 === currentUserPhone10) {
+      return true;
+    }
+    if (s.email && currentUser?.email && String(s.email).trim().toLowerCase() === String(currentUser.email).trim().toLowerCase()) {
+      return true;
+    }
+    const sNameLower = String(s.name || '').trim().toLowerCase();
+    if (sNameLower && (
+      (currentUser?.name && sNameLower === String(currentUser.name).trim().toLowerCase()) ||
+      (currentUserStaffNameMeta && sNameLower === currentUserStaffNameMeta.toLowerCase())
+    )) {
+      return true;
+    }
+    return false;
+  };
+
+  const prodStaffMember = (productionStaff || []).find(matchesCurrentUserStaffRecord);
+  const opStaffMember = (staff || []).find(matchesCurrentUserStaffRecord);
+  const resolvedStaffId = prodStaffMember?.staff_id || opStaffMember?.staff_id || currentUserStaffIdMeta || currentUser?.id;
+  const staffName = prodStaffMember?.name || opStaffMember?.name || currentUserStaffNameMeta || currentUser?.name || 'Staff';
   const staffMobile = prodStaffMember?.mobile || opStaffMember?.mobile || currentUser?.mobile || '';
   const isProdStaff = currentRole === 'Production Staff' || currentUser?.role === 'Production Staff' || !currentRole || currentRole === 'Operation Staff';
   
@@ -987,11 +1018,25 @@ export const ProductionStaffModule: React.FC = () => {
     if (!resolvedStaffId && !staffName && !currentUser?.id) return [];
 
     // Strict filter: ONLY tasks assigned to THIS staff member
+    const validStaffIds = new Set<string>(
+      [
+        String(resolvedStaffId || '').trim(),
+        currentUserStaffIdMeta,
+        String(currentUser?.id || '').trim(),
+      ].filter(Boolean)
+    );
+    const validStaffNamesLower = new Set<string>(
+      [
+        String(staffName || '').trim().toLowerCase(),
+        currentUserStaffNameMeta.toLowerCase(),
+        String(currentUser?.name || '').trim().toLowerCase(),
+      ].filter((n) => Boolean(n && n !== 'staff' && n !== 'user' && n !== 'staff member'))
+    );
     const myAssignments = editorAssignments.filter(ea => {
-      const matchId = (resolvedStaffId && ea.staff_id && ea.staff_id === resolvedStaffId) ||
-                      (currentUser?.id && ea.staff_id && ea.staff_id === currentUser.id);
-      const matchName = (staffName && ea.staff_name && ea.staff_name.trim().toLowerCase() === staffName.trim().toLowerCase()) ||
-                        (currentUser?.name && ea.staff_name && ea.staff_name.trim().toLowerCase() === currentUser.name.trim().toLowerCase());
+      const eaStaffId = String(ea.staff_id || '').trim();
+      const eaStaffNameLower = String(ea.staff_name || '').trim().toLowerCase();
+      const matchId = Boolean(eaStaffId && validStaffIds.has(eaStaffId));
+      const matchName = Boolean(eaStaffNameLower && validStaffNamesLower.has(eaStaffNameLower));
       return matchId || matchName;
     });
 

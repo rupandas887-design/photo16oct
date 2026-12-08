@@ -87,6 +87,8 @@ function extractProxiedWriteTableName(apiPath: string, body: unknown): string | 
 }
 
 let inMemoryAccessToken: string | null = null;
+let explicitLoginAccessToken: string | null = null;
+let explicitLoginTokenSetAt = 0;
 let inFlightErpSessionRefresh: Promise<ErpSessionRefreshResult> | null = null;
 let lastSessionRecoveredEventAt = 0;
 let latestRefreshedAccessToken: string | null = null;
@@ -98,11 +100,16 @@ export interface ErpSessionRefreshResult {
   managerToken: string | null;
 }
 
-export function setInMemoryAccessToken(token: string | null): void {
+export function setInMemoryAccessToken(token: string | null, fromExplicitLogin = false): void {
   inMemoryAccessToken = token && token.trim() ? token.trim() : null;
   if (!inMemoryAccessToken) {
+    explicitLoginAccessToken = null;
+    explicitLoginTokenSetAt = 0;
     latestRefreshedAccessToken = null;
     latestRefreshedManagerToken = null;
+  } else if (fromExplicitLogin) {
+    explicitLoginAccessToken = inMemoryAccessToken;
+    explicitLoginTokenSetAt = Date.now();
   }
 }
 
@@ -325,10 +332,19 @@ export async function getErpAuthHeaders(
   const headers: Record<string, string> = { ...extra };
 
   let accessToken: string | null = null;
+  const hasRecentExplicitLoginToken =
+    Boolean(explicitLoginAccessToken) && Date.now() - explicitLoginTokenSetAt < 25_000;
+
   try {
     const { data } = await supabaseClient.auth.getSession();
     const session = data?.session ?? null;
-    if (session?.access_token) {
+    if (hasRecentExplicitLoginToken && session?.access_token !== explicitLoginAccessToken) {
+      // Prefer the newly issued login JWT while browser Supabase storage hydration settles
+      accessToken = explicitLoginAccessToken;
+    } else if (session?.access_token) {
+      if (explicitLoginAccessToken && session.access_token === explicitLoginAccessToken) {
+        explicitLoginAccessToken = null;
+      }
       const expiresAtMs = (session.expires_at ?? 0) * 1000;
       if (expiresAtMs > 0 && expiresAtMs <= Date.now() + 90_000) {
         const refreshed = await refreshSupabaseSessionOnce(true);
@@ -341,7 +357,7 @@ export async function getErpAuthHeaders(
       accessToken = inMemoryAccessToken;
     }
   } catch {
-    accessToken = inMemoryAccessToken;
+    accessToken = explicitLoginAccessToken || inMemoryAccessToken;
   }
 
   const managerToken = readStoredManagerToken();

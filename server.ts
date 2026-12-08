@@ -3053,23 +3053,52 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
         });
       }
 
-      let query = db.from(table).select(select);
-      if (matchColumn && matchValue !== undefined) {
-        query = query.eq(matchColumn, matchValue);
+      const buildBaseSelectQuery = () => {
+        let q = db.from(table).select(select);
+        if (matchColumn && matchValue !== undefined) {
+          q = q.eq(matchColumn, matchValue);
+        }
+        if (orderColumn) {
+          q = q.order(orderColumn, { ascending, nullsFirst: false });
+        }
+        return q;
+      };
+
+      const hasExplicitRange =
+        (typeof rangeFrom === 'number' && typeof rangeTo === 'number' && rangeFrom >= 0 && rangeTo >= rangeFrom) ||
+        (typeof page === 'number' && typeof pageSize === 'number' && page >= 1 && pageSize >= 1) ||
+        (typeof limit === 'number' && limit >= 1);
+
+      let data: any[] | null = null;
+      let error: any = null;
+
+      if (hasExplicitRange) {
+        const runExplicitQuery = () => {
+          let q = buildBaseSelectQuery();
+          if (typeof rangeFrom === 'number' && typeof rangeTo === 'number' && rangeFrom >= 0 && rangeTo >= rangeFrom) {
+            q = q.range(rangeFrom, rangeTo);
+          } else if (typeof page === 'number' && typeof pageSize === 'number' && page >= 1 && pageSize >= 1) {
+            const startIdx = (page - 1) * pageSize;
+            q = q.range(startIdx, startIdx + pageSize - 1);
+          } else if (typeof limit === 'number' && limit >= 1) {
+            const startIdx = typeof offset === 'number' && offset >= 0 ? offset : 0;
+            q = q.range(startIdx, startIdx + limit - 1);
+          }
+          return q;
+        };
+        let resAttempt = await runExplicitQuery();
+        if (resAttempt.error) {
+          await new Promise((r) => setTimeout(r, 200));
+          resAttempt = await runExplicitQuery();
+        }
+        data = resAttempt.data;
+        error = resAttempt.error;
+      } else {
+        const paginatedRes = await fetchAllRowsPaginated((from, to) => buildBaseSelectQuery().range(from, to));
+        data = paginatedRes.data;
+        error = paginatedRes.error;
       }
-      if (orderColumn) {
-        query = query.order(orderColumn, { ascending, nullsFirst: false });
-      }
-      if (typeof rangeFrom === 'number' && typeof rangeTo === 'number' && rangeFrom >= 0 && rangeTo >= rangeFrom) {
-        query = query.range(rangeFrom, rangeTo);
-      } else if (typeof page === 'number' && typeof pageSize === 'number' && page >= 1 && pageSize >= 1) {
-        const startIdx = (page - 1) * pageSize;
-        query = query.range(startIdx, startIdx + pageSize - 1);
-      } else if (typeof limit === 'number' && limit >= 1) {
-        const startIdx = typeof offset === 'number' && offset >= 0 ? offset : 0;
-        query = query.range(startIdx, startIdx + limit - 1);
-      }
-      const { data, error } = await query;
+
       if (error) {
         console.error(`[Server DB Select Error] ${table}`, error);
         return res.status(400).json({ success: false, error: error.message });
@@ -3256,11 +3285,27 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
     const allRows: any[] = [];
     let offset = 0;
     while (offset < maxRows) {
-      const { data, error } = await buildPageQuery(offset, offset + pageSize - 1);
-      if (error) {
-        return { data: allRows, error };
+      let pageRes: { data: any[] | null; error: any } = { data: null, error: null };
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          pageRes = await buildPageQuery(offset, offset + pageSize - 1);
+          if (!pageRes?.error) break;
+          const errMsg = String(pageRes.error?.message || pageRes.error || '').toLowerCase();
+          // Do not retry deterministic schema/column errors
+          if (errMsg.includes('does not exist') || errMsg.includes('column ') || errMsg.includes('syntax error')) {
+            break;
+          }
+        } catch (err: any) {
+          pageRes = { data: null, error: { message: err?.message || String(err) } };
+        }
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, attempt === 0 ? 200 : 450));
+        }
       }
-      const batch = Array.isArray(data) ? data : [];
+      if (pageRes?.error) {
+        return { data: [], error: pageRes.error };
+      }
+      const batch = Array.isArray(pageRes?.data) ? pageRes.data : [];
       allRows.push(...batch);
       if (batch.length < pageSize) {
         break;
@@ -3353,7 +3398,7 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
 
           const buildSlotQuery = (idx: number): Promise<any> => {
             switch (idx) {
-              case 0: return db.from('users').select('*');
+              case 0: return fetchAllRowsPaginated((from, to) => db.from('users').select('*').range(from, to));
               case 1: return fetchOrdersOrLeadsUpcomingPaginated(db, 'leads');
               case 2: return fetchOrdersOrLeadsUpcomingPaginated(db, 'orders');
               case 3: return fetchAllRowsPaginated((from, to) => db.from('operations').select('*').range(from, to));
@@ -3361,11 +3406,11 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
               case 5: return fetchAllRowsPaginated((from, to) => db.from('production').select('*').range(from, to));
               case 6: return fetchAllRowsPaginated((from, to) => db.from('payments').select('*').range(from, to));
               case 7: return Promise.resolve({ data: [], error: null });
-              case 8: return db.from('operations_staff').select('*').order('name');
-              case 9: return db.from('notifications').select('*').order('created_at', { ascending: false });
+              case 8: return fetchAllRowsPaginated((from, to) => db.from('operations_staff').select('*').order('name').range(from, to));
+              case 9: return fetchAllRowsPaginated((from, to) => db.from('notifications').select('*').order('created_at', { ascending: false }).range(from, to));
               case 10: return fetchAllRowsPaginated((from, to) => db.from('equipment').select('*').range(from, to));
               case 11: return fetchAllRowsPaginated((from, to) => db.from('lead_packages').select('*').range(from, to));
-              case 12: return db.from('packages').select('*').order('created_at', { ascending: false });
+              case 12: return fetchAllRowsPaginated((from, to) => db.from('packages').select('*').order('created_at', { ascending: false }).range(from, to));
               case 13: return fetchAllRowsPaginated((from, to) => db.from('staff_assignments').select('*').range(from, to));
               case 14: return fetchAllRowsPaginated((from, to) => db.from('quotations').select('*').range(from, to));
               case 15: return fetchAllRowsPaginated((from, to) => db.from('lead_status_history').select('*').order('created_at', { ascending: true }).order('id', { ascending: true }).range(from, to));
@@ -3373,10 +3418,10 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
               case 17: return fetchAllRowsPaginated((from, to) => db.from('lead_equipment_history').select('*').order('returned_at', { ascending: false }).range(from, to));
               case 18: return fetchAllRowsPaginated((from, to) => db.from('lead_events').select('*').order('created_at', { ascending: true }).range(from, to));
               case 19: return Promise.resolve({ data: [], error: null }); // Derived from index 17 (equipment_handovers)
-              case 20: return db.from('production_specialties').select('*');
+              case 20: return fetchAllRowsPaginated((from, to) => db.from('production_specialties').select('*').range(from, to));
               case 21: return fetchAllRowsPaginated((from, to) => db.from('editor_assignments').select('*').range(from, to));
-              case 22: return db.from('production_staff').select('*');
-              case 23: return db.from('calendar_memos').select('*').order('created_at', { ascending: false });
+              case 22: return fetchAllRowsPaginated((from, to) => db.from('production_staff').select('*').range(from, to));
+              case 23: return fetchAllRowsPaginated((from, to) => db.from('calendar_memos').select('*').order('created_at', { ascending: false }).range(from, to));
               case 24: return fetchAllRowsPaginated((from, to) => db.from('payment_history').select('*').range(from, to));
               default: return Promise.resolve({ data: [], error: null });
             }
@@ -3389,6 +3434,7 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
             22: 'production_staff'
           };
 
+          const hadExistingCache = Boolean(selectAllCache);
           const canIncrementalRefresh = Boolean(!forceFull && selectAllCache && Date.now() - selectAllCache.timestamp < SELECT_ALL_CACHE_TTL_MS && selectAllDirtyIndices.size > 0);
           const indicesToQuery = canIncrementalRefresh
             ? Array.from(selectAllDirtyIndices).filter(idx => idx >= 0 && idx < SLOT_COUNT && idx !== 19)
@@ -3396,38 +3442,72 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
 
           const queriedResults = new Map<number, { data: any[]; error: string | null }>();
 
-          await withServerTimeout(
-            Promise.all(
-              indicesToQuery.map(async (idx) => {
-                const resItem = await withServerTimeout(
-                  Promise.resolve(buildSlotQuery(idx)),
-                  15000,
-                  `select-all query #${idx}`
-                ).catch(err => ({ data: [], error: { message: err?.message || String(err) } }));
-                queriedResults.set(idx, {
-                  data: resItem?.data || [],
-                  error: resItem?.error ? resItem.error.message : null
-                });
-              })
-            ),
-            20000,
-            'select-all batch'
-          );
+          const runSlotQueries = async (slotList: number[]) => {
+            await withServerTimeout(
+              Promise.all(
+                slotList.map(async (idx) => {
+                  const resItem = await withServerTimeout(
+                    Promise.resolve(buildSlotQuery(idx)),
+                    15000,
+                    `select-all query #${idx}`
+                  ).catch(err => ({ data: [], error: { message: err?.message || String(err) } }));
+                  queriedResults.set(idx, {
+                    data: Array.isArray(resItem?.data) ? resItem.data : [],
+                    error: resItem?.error ? (resItem.error.message || String(resItem.error)) : null
+                  });
+                })
+              ),
+              20000,
+              'select-all batch'
+            ).catch((batchErr) => {
+              for (const idx of slotList) {
+                if (!queriedResults.has(idx)) {
+                  queriedResults.set(idx, {
+                    data: [],
+                    error: batchErr?.message || String(batchErr)
+                  });
+                }
+              }
+            });
+          };
+
+          await runSlotQueries(indicesToQuery);
+
+          // Immediately retry any transiently failed table slots once so concurrent logins never see partial empty tables
+          const failedFirstPass = indicesToQuery.filter((idx) => Boolean(queriedResults.get(idx)?.error));
+          if (failedFirstPass.length > 0) {
+            await new Promise((r) => setTimeout(r, 250));
+            await runSlotQueries(failedFirstPass);
+          }
 
           const prevData = selectAllCache?.payload?.data || [];
           const prevErrors = selectAllCache?.payload?.errors || [];
           const data: any[] = new Array(SLOT_COUNT);
           const errors: any[] = new Array(SLOT_COUNT);
+          const failedSlotIndices = new Set<number>();
 
           for (let i = 0; i < SLOT_COUNT; i++) {
             if (queriedResults.has(i)) {
               const qRes = queriedResults.get(i)!;
               const tName = tableSlotNames[i];
-              data[i] = tName ? sanitizeRowsForHttp(tName, qRes.data) : qRes.data;
-              errors[i] = qRes.error;
+              if (qRes.error) {
+                failedSlotIndices.add(i);
+                // If an incremental refresh hit a transient error, retain previously cached good rows instead of wiping to []
+                if (hadExistingCache && Array.isArray(prevData[i]) && prevData[i].length > 0) {
+                  data[i] = prevData[i];
+                  errors[i] = null;
+                } else {
+                  data[i] = tName ? sanitizeRowsForHttp(tName, qRes.data) : qRes.data;
+                  errors[i] = qRes.error;
+                }
+              } else {
+                data[i] = tName ? sanitizeRowsForHttp(tName, qRes.data) : qRes.data;
+                errors[i] = null;
+              }
             } else {
               data[i] = prevData[i] || [];
               errors[i] = prevErrors[i] || null;
+              if (errors[i]) failedSlotIndices.add(i);
             }
           }
 
@@ -3451,20 +3531,28 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
           }
 
           const payload = { success: true, data, errors };
-          const jsonBuffer = Buffer.from(JSON.stringify(payload), 'utf8');
-          const gzipBuffer = await gzipAsync(jsonBuffer, { level: 6 }).catch(() => undefined);
-          if (selectAllMutationEpoch === startEpoch) {
-            selectAllDirtyIndices.clear();
-            selectAllCache = { timestamp: Date.now(), payload, jsonBuffer, gzipBuffer };
-          } else if (selectAllFullInvalidatedDuringFlight) {
+          const hasAnyUnrecoveredColdFailure = !hadExistingCache && failedSlotIndices.size > 0;
+
+          if (selectAllFullInvalidatedDuringFlight) {
             selectAllDirtyIndices.clear();
             selectAllPendingDirtySinceInFlight.clear();
             selectAllFullInvalidatedDuringFlight = false;
             selectAllCache = null;
-          } else {
-            // Preserve base cache for untouched tables, but keep mutated table indices marked dirty so the next read immediately refreshes them
-            selectAllDirtyIndices = new Set(selectAllPendingDirtySinceInFlight);
+          } else if (hasAnyUnrecoveredColdFailure) {
+            // Never cache a cold payload with failed/empty table slots so subsequent logins never inherit poisoned [] tables
+            selectAllCache = null;
+            selectAllDirtyIndices.clear();
             selectAllPendingDirtySinceInFlight.clear();
+          } else {
+            const jsonBuffer = Buffer.from(JSON.stringify(payload), 'utf8');
+            const gzipBuffer = await gzipAsync(jsonBuffer, { level: 6 }).catch(() => undefined);
+            const nextDirty = new Set<number>();
+            failedSlotIndices.forEach((idx) => nextDirty.add(idx));
+            if (selectAllMutationEpoch !== startEpoch) {
+              selectAllPendingDirtySinceInFlight.forEach((idx) => nextDirty.add(idx));
+            }
+            selectAllPendingDirtySinceInFlight.clear();
+            selectAllDirtyIndices = nextDirty;
             selectAllCache = { timestamp: Date.now(), payload, jsonBuffer, gzipBuffer };
           }
           return payload;
@@ -5774,16 +5862,34 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
         );
       }
 
-      const safeUser = {
+      const linkedStaffRecord =
+        authInfo.role === 'Production Staff'
+          ? (linkedProdStaff || linkedOpStaff)
+          : authInfo.role === 'Operation Staff'
+            ? (linkedOpStaff || linkedProdStaff)
+            : null;
+      const rawDbName = String(dbUser.name || dbUser.full_name || '').trim();
+      const hasSpecificDbName = Boolean(rawDbName && rawDbName !== 'User' && rawDbName !== 'Staff Member');
+      const resolvedDisplayName = hasSpecificDbName
+        ? rawDbName
+        : (String(linkedStaffRecord?.name || authedUser?.user_metadata?.name || rawDbName || 'User').trim() || 'User');
+
+      const safeUser: Record<string, any> = {
         id: dbUser.id || canonicalId,
-        name: dbUser.name || authedUser?.user_metadata?.name || 'User',
+        name: resolvedDisplayName,
         email: dbUser.email || canonicalEmail,
         username: dbUser.username || dbUser.email || canonicalEmail,
-        mobile: dbUser.mobile ?? '',
+        mobile: dbUser.mobile || linkedStaffRecord?.mobile || linkedStaffRecord?.mobile_number || '',
         role: authInfo.role,
         active: true,
         avatar_url: dbUser.avatar_url || null
       };
+      if (linkedStaffRecord?.staff_id) {
+        safeUser.staff_id = String(linkedStaffRecord.staff_id);
+      }
+      if (linkedStaffRecord?.name) {
+        safeUser.staff_name = String(linkedStaffRecord.name);
+      }
 
       return res.json({
         success: true,

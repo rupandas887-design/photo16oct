@@ -73,6 +73,18 @@ function buildClonedResponse(payload: CachedHttpPayload): Response {
  * for 5 minutes across `packages`, `custom_roles`, `custom_deliverables`,
  * `operations_staff`, `production_staff`, and `unlock_requests`.
  */
+function hasActiveErpClientSession(): boolean {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return false;
+    return Boolean(
+      window.localStorage.getItem('erp_current_user') ||
+      window.localStorage.getItem('erp_manager_token')
+    );
+  } catch {
+    return false;
+  }
+}
+
 export async function executeDeduplicatedLookupFetch(
   url: string,
   table: string,
@@ -110,7 +122,8 @@ export async function executeDeduplicatedLookupFetch(
       table,
     };
 
-    if (res.ok) {
+    const isEmptyJsonArray = bodyText.trim() === '[]';
+    if (res.ok && (!isEmptyJsonArray || hasActiveErpClientSession())) {
       httpLookupCache.set(key, snapshot);
     }
 
@@ -185,15 +198,47 @@ export async function fetchSharedTableRows<T = any>(
   }
 
   const flight = (async (): Promise<any[]> => {
+    let hasSession = hasActiveErpClientSession();
+    try {
+      const { getErpAuthHeaders, getInMemoryAccessToken } = await import('./authHeaders');
+      if (getInMemoryAccessToken()) hasSession = true;
+      if (hasSession && typeof fetch === 'function') {
+        const headers = await getErpAuthHeaders({ 'Content-Type': 'application/json' });
+        const proxyRes = await fetch('/api/db/select', {
+          method: 'POST',
+          credentials: 'include',
+          headers,
+          body: JSON.stringify({ table: cleanTable }),
+        });
+        if (proxyRes.ok) {
+          const proxyJson = await proxyRes.json().catch(() => null);
+          if (proxyJson?.success && Array.isArray(proxyJson.data)) {
+            const proxyRows = proxyJson.data;
+            if (proxyRows.length > 0 || hasSession) {
+              tableRowsCache.set(cleanTable, {
+                rows: proxyRows,
+                cachedAt: Date.now(),
+              });
+            }
+            return proxyRows;
+          }
+        }
+      }
+    } catch {
+      // Fall back to Supabase client query below
+    }
+
     const { data, error } = await client.from(cleanTable).select('*');
     if (error) {
       throw error;
     }
     const rows = Array.isArray(data) ? data : [];
-    tableRowsCache.set(cleanTable, {
-      rows,
-      cachedAt: Date.now(),
-    });
+    if (rows.length > 0 || hasSession) {
+      tableRowsCache.set(cleanTable, {
+        rows,
+        cachedAt: Date.now(),
+      });
+    }
     return rows;
   })();
 

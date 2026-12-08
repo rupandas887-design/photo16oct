@@ -706,16 +706,47 @@ const StaffReportingDetailsCell = ({ b }: { b: any }) => {
 export const StaffModule: React.FC = () => {
   const { currentUser, staff, leads, orders, operations, staffAssignments, equipment, leadEquipmentHistory, addLeadEquipmentHistory, refreshData, updateLead, pushInsert, pushUpdate, rawFootage } = useRole();
 
-  // Resolve staff member
-  const staffMember = (staff || []).find(s => 
-    (s.staff_id && currentUser?.id && s.staff_id === currentUser.id) ||
-    (s.auth_user_id && currentUser?.id && s.auth_user_id === currentUser.id) ||
-    ((s as any).id && currentUser?.id && (s as any).id === currentUser.id) ||
-    (s.mobile && currentUser?.mobile && s.mobile === currentUser.mobile) || 
-    (s.email && currentUser?.email && s.email.toLowerCase() === currentUser.email.toLowerCase()) ||
-    (s.name && currentUser?.name && s.name.trim().toLowerCase() === currentUser.name.trim().toLowerCase())
+  // Resolve staff member reliably across mapped user IDs, raw UUIDs, login staff_id metadata, normalized mobile, email, and name
+  const normalizeOpStaffPhone10 = (val?: string | null) => {
+    const d = String(val || '').replace(/\D/g, '');
+    return d.length >= 10 ? d.slice(-10) : (d.length >= 7 && !/^0+$/.test(d) ? d : '');
+  };
+  const currentOpStaffIdMeta = String((currentUser as any)?.staff_id || '').trim();
+  const currentOpStaffNameMeta = String((currentUser as any)?.staff_name || '').trim();
+  const currentOpPhone10 = normalizeOpStaffPhone10(currentUser?.mobile);
+  const currentOpIdCandidates = new Set<string>(
+    [String(currentUser?.id || '').trim(), currentOpStaffIdMeta].filter(Boolean)
   );
-  const staffName = staffMember?.name || currentUser?.name || 'Staff';
+  if (currentUser?.id && /^U-\d+$/i.test(String(currentUser.id).trim())) {
+    const num = String(currentUser.id).trim().replace(/\D/g, '').padStart(12, '0');
+    currentOpIdCandidates.add(`00000000-0000-0000-0000-${num}`);
+  }
+  const staffMember = (staff || []).find(s => {
+    if (!s) return false;
+    const sStaffId = String(s.staff_id || '').trim();
+    const sAuthId = String(s.auth_user_id || '').trim();
+    const sRawId = String((s as any).id || '').trim();
+    if ((sStaffId && currentOpIdCandidates.has(sStaffId)) ||
+        (sAuthId && currentOpIdCandidates.has(sAuthId)) ||
+        (sRawId && currentOpIdCandidates.has(sRawId))) {
+      return true;
+    }
+    const sPhone10 = normalizeOpStaffPhone10(s.mobile);
+    if (sPhone10 && currentOpPhone10 && sPhone10 === currentOpPhone10) {
+      return true;
+    }
+    if (s.email && currentUser?.email && String(s.email).trim().toLowerCase() === String(currentUser.email).trim().toLowerCase()) {
+      return true;
+    }
+    const sNameLower = String(s.name || '').trim().toLowerCase();
+    return Boolean(
+      sNameLower && (
+        (currentUser?.name && sNameLower === String(currentUser.name).trim().toLowerCase()) ||
+        (currentOpStaffNameMeta && sNameLower === currentOpStaffNameMeta.toLowerCase())
+      )
+    );
+  });
+  const staffName = staffMember?.name || currentOpStaffNameMeta || currentUser?.name || 'Staff';
   const staffMobile = staffMember?.mobile || currentUser?.mobile || '';
 
   // Helper to reliably resolve raw footage link for this staff assignment across raw_footage, staff_assignments, and handover history

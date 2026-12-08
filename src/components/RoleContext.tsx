@@ -1177,7 +1177,13 @@ export const RoleProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   // Initialize state arrays as empty so data is always loaded directly from Supabase (the single source of truth) without relying on cached or stale demo data
   const [users, setUsers] = useState<User[]>([]);
-  const [isDataLoading, setIsDataLoading] = useState<boolean>(false);
+  const [isDataLoading, setIsDataLoading] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('erp_current_user') !== null;
+    } catch (_) {
+      return false;
+    }
+  });
 
   const [currentUser, setCurrentUser] = useState<User | null>(() => {
     try {
@@ -1195,6 +1201,12 @@ export const RoleProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const fetchPendingRef = useRef<boolean>(false);
   const lastFetchTimeRef = useRef<number>(0);
   const activeFetchPromiseRef = useRef<Promise<void> | null>(null);
+  const sessionEpochRef = useRef<number>(0);
+  const activeFetchEpochRef = useRef<number>(-1);
+  const fetchSeqRef = useRef<number>(0);
+  const appliedFetchSeqRef = useRef<number>(0);
+  const hasHydratedSessionDataRef = useRef<boolean>(false);
+  const selfHealTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isCheckingRemindersRef = useRef<boolean>(false);
   const inFlightPaymentActionsRef = useRef<Set<string>>(new Set());
   const inFlightOrderConfirmRef = useRef<Set<string>>(new Set());
@@ -3715,71 +3727,180 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     }
   };
 
-  // Fetch full dataset from Supabase
-  const fetchFromDb = async (showLoader = false) => {
+  // Fetch full dataset from Supabase with session-epoch isolation, automatic retry, and per-table error protection
+  const fetchFromDb = async (showLoader = false, forceFresh = false) => {
     if (!supabaseClient) return;
 
-    // Throttle non-forced background fetches to prevent flooding and triggering rate limits
+    const myEpoch = sessionEpochRef.current;
     const now = Date.now();
-    // Recover automatically if a previous in-flight fetch exceeded its bounded window
-    if (activeFetchPromiseRef.current && now - lastFetchTimeRef.current > 26000) {
+
+    // Discard any stuck or cross-session in-flight fetch promise
+    if (
+      activeFetchPromiseRef.current &&
+      (forceFresh || activeFetchEpochRef.current !== myEpoch || now - lastFetchTimeRef.current > 26000)
+    ) {
       isFetchingRef.current = false;
       activeFetchPromiseRef.current = null;
+      activeFetchEpochRef.current = -1;
     }
 
-    if (!showLoader && isFetchingRef.current) {
-      return activeFetchPromiseRef.current || Promise.resolve();
-    }
-    if (!showLoader && now - lastFetchTimeRef.current < 8000) {
-      return activeFetchPromiseRef.current || Promise.resolve();
+    // Throttle only non-forced background refreshes after the active session has already hydrated once
+    if (!showLoader && !forceFresh && hasHydratedSessionDataRef.current) {
+      if (isFetchingRef.current && activeFetchEpochRef.current === myEpoch) {
+        return activeFetchPromiseRef.current || Promise.resolve();
+      }
+      if (now - lastFetchTimeRef.current < 8000) {
+        return activeFetchPromiseRef.current || Promise.resolve();
+      }
     }
 
     if (showLoader) setIsDataLoading(true);
 
-    if (activeFetchPromiseRef.current) {
+    if (!forceFresh && activeFetchPromiseRef.current && activeFetchEpochRef.current === myEpoch) {
       return activeFetchPromiseRef.current;
+    }
+
+    if (selfHealTimerRef.current) {
+      clearTimeout(selfHealTimerRef.current);
+      selfHealTimerRef.current = null;
     }
 
     const fetchPromise = (async () => {
       isFetchingRef.current = true;
+      activeFetchEpochRef.current = myEpoch;
       lastFetchTimeRef.current = Date.now();
+      const myFetchSeq = ++fetchSeqRef.current;
+
+      const tables = [
+        'users', 'leads', 'orders', 'operations', 'raw_footage', 'production',
+        'payments', 'activity_logs', 'operations_staff', 'notifications',
+        'equipment', 'lead_packages', 'packages', 'staff_assignments',
+        'quotations', 'lead_status_history', 'lead_staff_assignment_history',
+        'lead_equipment_history', 'lead_events', 'equipment_handovers',
+        'production_specialties', 'editor_assignments', 'production_staff', 'calendar_memos', 'payment_history'
+      ];
+
+      const fetchSingleTableViaProxy = async (
+        tableName: string,
+        headersOverride?: Record<string, string>
+      ): Promise<{ data: any[]; error: any }> => {
+        if (tableName === 'activity_logs' || tableName === 'equipment_handovers') {
+          return { data: [], error: null };
+        }
+        const hdrs = headersOverride || (await getAuthRequestHeaders());
+        const bodyPayload: Record<string, any> = { table: tableName };
+        if (tableName === 'operations_staff') {
+          bodyPayload.orderColumn = 'name';
+          bodyPayload.ascending = true;
+        } else if (tableName === 'notifications' || tableName === 'packages' || tableName === 'calendar_memos') {
+          bodyPayload.orderColumn = 'created_at';
+          bodyPayload.ascending = false;
+        } else if (tableName === 'lead_status_history' || tableName === 'lead_events') {
+          bodyPayload.orderColumn = 'created_at';
+          bodyPayload.ascending = true;
+        } else if (tableName === 'lead_staff_assignment_history') {
+          bodyPayload.orderColumn = 'assigned_at';
+          bodyPayload.ascending = false;
+        } else if (tableName === 'lead_equipment_history') {
+          bodyPayload.orderColumn = 'returned_at';
+          bodyPayload.ascending = false;
+        }
+        const singleRes = await fetchWithTimeout('/api/db/select', {
+          method: 'POST',
+          credentials: 'include',
+          headers: hdrs,
+          body: JSON.stringify(bodyPayload)
+        }, 16000);
+        const parsedSingle = await safeParseResponse(singleRes);
+        if (parsedSingle.ok && parsedSingle.isJson && parsedSingle.data?.success && Array.isArray(parsedSingle.data.data)) {
+          return { data: parsedSingle.data.data, error: null };
+        }
+        return {
+          data: [],
+          error: { message: parsedSingle.data?.error || `Proxy select failed for ${tableName} (HTTP ${singleRes.status})` }
+        };
+      };
+
       try {
         let runAgain = true;
         let staleRetryCount = 0;
         while (runAgain) {
+          if (sessionEpochRef.current !== myEpoch) return;
           fetchPendingRef.current = false;
           const fetchStartMutationVersion = mutationVersionRef.current;
 
-          let results: any[];
+          let results: any[] = [];
           let usedServerSelectAll = false;
-          const authHeaders = await getAuthRequestHeaders();
+          let authHeaders = await getAuthRequestHeaders();
           const caPromise = fetchWithTimeout('/api/client-acceptance/list', {
             credentials: 'include',
             headers: authHeaders
           }, 12000)
             .then(safeParseResponse)
             .catch(() => null);
+
           try {
-            const proxyRes = await fetchWithTimeout('/api/db/select-all', {
-              method: 'POST',
-              credentials: 'include',
-              headers: authHeaders
-            }, 22000);
-            const parsed = await safeParseResponse(proxyRes);
-            if (parsed.ok && parsed.isJson && parsed.data && parsed.data.success) {
+            let selectAllParsed: { ok: boolean; data: any; isJson: boolean; text: string } | null = null;
+            let lastSelectAllErr: any = null;
+            for (let attempt = 0; attempt < 2; attempt++) {
+              if (sessionEpochRef.current !== myEpoch) return;
+              if (attempt > 0) {
+                await new Promise((r) => setTimeout(r, 350));
+                authHeaders = await getAuthRequestHeaders();
+              }
+              try {
+                const proxyRes = await fetchWithTimeout('/api/db/select-all', {
+                  method: 'POST',
+                  credentials: 'include',
+                  headers: authHeaders
+                }, 22000);
+                const parsed = await safeParseResponse(proxyRes);
+                if (parsed.ok && parsed.isJson && parsed.data && parsed.data.success && Array.isArray(parsed.data.data)) {
+                  selectAllParsed = parsed;
+                  break;
+                }
+                lastSelectAllErr = new Error(parsed.data?.error || `Proxy select-all HTTP ${proxyRes.status}`);
+              } catch (attemptErr) {
+                lastSelectAllErr = attemptErr;
+              }
+            }
+
+            if (selectAllParsed) {
               usedServerSelectAll = true;
-              const serverDataList = parsed.data.data;
-              const serverErrorsList = parsed.data.errors;
+              const serverDataList = selectAllParsed.data.data;
+              const serverErrorsList = selectAllParsed.data.errors || [];
               results = serverDataList.map((data: any, idx: number) => ({
-                data,
+                data: Array.isArray(data) ? data : [],
                 error: serverErrorsList[idx] ? { message: serverErrorsList[idx] } : null
               }));
+
+              // Inline heal for any individual table slot that reported a server error
+              const erroredIndices: number[] = [];
+              for (let idx = 0; idx < results.length; idx++) {
+                if (results[idx]?.error && idx !== 7 && idx !== 19 && tables[idx]) {
+                  erroredIndices.push(idx);
+                }
+              }
+              if (erroredIndices.length > 0 && sessionEpochRef.current === myEpoch) {
+                const retryHeaders = await getAuthRequestHeaders();
+                await Promise.all(
+                  erroredIndices.map(async (idx) => {
+                    try {
+                      const healed = await fetchSingleTableViaProxy(tables[idx], retryHeaders);
+                      if (!healed.error) {
+                        results[idx] = healed;
+                      }
+                    } catch (_) {}
+                  })
+                );
+              }
             } else {
-              throw new Error(parsed.data?.error || 'Proxy select-all returned non-success response');
+              throw lastSelectAllErr || new Error('Proxy select-all returned non-success response');
             }
           } catch (e) {
-            console.warn('[RoleContext] select-all proxy failed, falling back to individual fetches:', e);
-            const fallbackQueries = [
+            console.warn('[RoleContext] select-all proxy failed after retry, falling back to authenticated per-table fetches:', e);
+            const fallbackHeaders = await getAuthRequestHeaders();
+            const directSupabaseQueries = () => [
               supabaseClient.from('users').select('*'),
               supabaseClient.from('leads').select('*').order('lead_id', { ascending: false }),
               supabaseClient.from('orders').select('*').order('created_at', { ascending: false }),
@@ -3787,7 +3908,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
               supabaseClient.from('raw_footage').select('*'),
               supabaseClient.from('production').select('*'),
               supabaseClient.from('payments').select('*'),
-              supabaseClient.from('activity_logs').select('*').order('timestamp', { ascending: false }),
+              Promise.resolve({ data: [], error: null }),
               supabaseClient.from('operations_staff').select('*').order('name'),
               supabaseClient.from('notifications').select('*').order('created_at', { ascending: false }),
               supabaseClient.from('equipment').select('*').order('created_at', { ascending: false }),
@@ -3806,44 +3927,51 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
               supabaseClient.from('calendar_memos').select('*').order('created_at', { ascending: false }),
               supabaseClient.from('payment_history').select('*')
             ];
+
+            // Prefer authenticated /api/db/select per table first so manager-token sessions never hit anon RLS []
             results = await withTimeout(
               Promise.all(
-                fallbackQueries.map((q, idx) =>
-                  withTimeout(Promise.resolve(q), 15000, `Fetch table #${idx}`).catch((qErr: any) => ({
+                tables.map(async (tName, idx) => {
+                  const proxyTableRes = await fetchSingleTableViaProxy(tName, fallbackHeaders).catch((err: any) => ({
                     data: [],
-                    error: { message: qErr?.message || String(qErr) }
-                  }))
-                )
+                    error: { message: err?.message || String(err) }
+                  }));
+                  if (!proxyTableRes.error) {
+                    return proxyTableRes;
+                  }
+                  // Only fall back to direct Supabase client if browser Supabase actually holds an authenticated user JWT
+                  try {
+                    const { data: sessData } = await supabaseClient.auth.getSession();
+                    if (sessData?.session?.access_token) {
+                      const sbQueries = directSupabaseQueries();
+                      const sbRes: any = await withTimeout(Promise.resolve(sbQueries[idx]), 12000, `Fetch table #${idx}`);
+                      if (!sbRes?.error) {
+                        return { data: Array.isArray(sbRes?.data) ? sbRes.data : [], error: null };
+                      }
+                    }
+                  } catch (_) {}
+                  return proxyTableRes;
+                })
               ),
-              20000,
+              24000,
               'Fallback database sync'
             );
           }
 
-        const tables = [
-          'users', 'leads', 'orders', 'operations', 'raw_footage', 'production', 
-          'payments', 'activity_logs', 'operations_staff', 'notifications', 
-          'equipment', 'lead_packages', 'packages', 'staff_assignments', 
-          'quotations', 'lead_status_history', 'lead_staff_assignment_history', 
-          'lead_equipment_history', 'lead_events', 'equipment_handovers', 
-          'production_specialties', 'editor_assignments', 'production_staff', 'calendar_memos', 'payment_history'
-        ];
-        
+        if (sessionEpochRef.current !== myEpoch) {
+          return;
+        }
+
         for (let i = 0; i < (results || []).length; i++) {
           if (results[i]?.error) {
              console.warn(`Data Fetch Warning in table ${tables[i] || i}:`, results[i].error);
-             if (tables[i] === 'leads' && results[i].error.message?.includes('created_at')) {
-               const fallbackRes = await supabaseClient.from('leads').select('*');
-               results[i] = fallbackRes;
-             }
-             if (tables[i] === 'orders' && results[i].error.message?.includes('created_at')) {
-               const fallbackRes = await supabaseClient.from('orders').select('*');
-               results[i] = fallbackRes;
-             }
           }
         }
 
         const safeResults = (results || []).map(r => r || { data: [] });
+        const okSlot = (idx: number): boolean =>
+          Boolean(results && results[idx] && !results[idx].error && Array.isArray(safeResults[idx]?.data));
+
         const [
           { data: dbUsers } = { data: [] },
           { data: dbLeads } = { data: [] },
@@ -3872,7 +4000,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
           { data: dbPaymentHistory } = { data: [] }
         ] = safeResults;
 
-        if (dbUsers && dbUsers.length === 0) {
+        if (okSlot(0) && dbUsers && dbUsers.length === 0) {
           await seedDatabase();
           fetchPendingRef.current = true;
           break;
@@ -3883,13 +4011,21 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
           runAgain = true;
           continue;
         }
-        if (dbUsers) {
+
+        // Prevent out-of-order older responses from overwriting newer applied state
+        if (sessionEpochRef.current !== myEpoch || myFetchSeq < appliedFetchSeqRef.current) {
+          return;
+        }
+        appliedFetchSeqRef.current = myFetchSeq;
+
+        if (okSlot(0) && dbUsers) {
           setUsers(dbUsers.map(mapUserFieldsFromDb));
         }
 
-        if (dbLeads) {
+        const safeLeadEventsForSort = okSlot(18) && Array.isArray(dbLeadEvents) ? dbLeadEvents : [];
+        if (okSlot(1) && dbLeads) {
           const leadEventsByLeadId = new Map<string, any[]>();
-          if (Array.isArray(dbLeadEvents)) {
+          if (okSlot(18) && Array.isArray(dbLeadEvents)) {
             for (let i = 0; i < dbLeadEvents.length; i++) {
               const e = dbLeadEvents[i];
               if (!e || !e.lead_id) continue;
@@ -3982,29 +4118,29 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
               events: evts 
             };
           });
-          const mappedDbOrders = dbOrders
+          const mappedDbOrders = okSlot(2) && dbOrders
             ? dbOrders.map((o: any) => ({ ...o, current_stage: o.current_stage || o.order_status }))
             : null;
           const initialSortCtx = buildEventSortLookupContext({
             leads: parsedLeads,
             orders: mappedDbOrders || [],
-            leadEvents: dbLeadEvents || []
+            leadEvents: safeLeadEventsForSort
           });
           setLeads(sortRecordsByUpcomingEventDate(parsedLeads, initialSortCtx));
           if (mappedDbOrders) {
             setOrders(sortRecordsByUpcomingEventDate(mappedDbOrders, initialSortCtx));
           }
-        } else if (dbOrders) {
+        } else if (okSlot(2) && dbOrders) {
           const mappedDbOrders = dbOrders.map((o: any) => ({ ...o, current_stage: o.current_stage || o.order_status }));
           const initialSortCtx = buildEventSortLookupContext({
             orders: mappedDbOrders,
-            leadEvents: dbLeadEvents || []
+            leadEvents: safeLeadEventsForSort
           });
           setOrders(sortRecordsByUpcomingEventDate(mappedDbOrders, initialSortCtx));
         }
-        if (dbOperations) setOperations(dbOperations);
-        if (dbRawFootage) setRawFootage(dbRawFootage);
-        if (dbProduction) {
+        if (okSlot(3) && dbOperations) setOperations(dbOperations);
+        if (okSlot(4) && dbRawFootage) setRawFootage(dbRawFootage);
+        if (okSlot(5) && dbProduction) {
           const enrichedProduction = dbProduction.map((item: any) => {
             const valUploads = (item.validated_server_uploads && typeof item.validated_server_uploads === 'object') ? item.validated_server_uploads : {};
             return {
@@ -4064,8 +4200,8 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
           }
           setProduction(cleanProdList);
         }
-        if (dbPayments) setPayments(dbPayments);
-        if (dbPaymentHistory) {
+        if (okSlot(6) && dbPayments) setPayments(dbPayments);
+        if (okSlot(24) && dbPaymentHistory) {
           let rejectedIds = new Set<string>();
           try {
             const rejectedSaved = localStorage.getItem('rejected_payment_history_ids');
@@ -4111,10 +4247,10 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
             }
           }
         } catch (_) {}
-        if (dbLogs) setLogs(dbLogs);
-        if (dbHandovers && dbHandovers.length > 0) {
+        if (okSlot(7) && dbLogs && dbLogs.length > 0) setLogs(dbLogs);
+        if (okSlot(19) && dbHandovers && dbHandovers.length > 0) {
           setEquipmentHandovers(dbHandovers);
-        } else if (dbLeadEquipmentHistory && dbLeadEquipmentHistory.length > 0) {
+        } else if (okSlot(17) && dbLeadEquipmentHistory && dbLeadEquipmentHistory.length > 0) {
           const mappedFromHistory = dbLeadEquipmentHistory.map((deh: any) => ({
             handover_id: deh.id,
             order_id: deh.order_id || deh.lead_id,
@@ -4127,8 +4263,8 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
           }));
           setEquipmentHandovers(mappedFromHistory);
         }
-        if (dbSpecList) setSpecialities(dbSpecList);
-        if (dbAssignList) {
+        if (okSlot(20) && dbSpecList) setSpecialities(dbSpecList);
+        if (okSlot(21) && dbAssignList) {
           let cachedAssignments: EditorAssignment[] = [];
           try {
             const saved = localStorage.getItem('erp_editor_assignments');
@@ -4145,7 +4281,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
             }
           }
 
-          setEditorAssignments(dbAssignList.map((item: any) => {
+          const mappedEditorAssignments = dbAssignList.map((item: any) => {
             const cached = item?.assignment_id ? cachedEditorById.get(item.assignment_id) : undefined;
             return {
               ...cached,
@@ -4170,10 +4306,16 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
               upload_link: item.upload_link || item.server_file_link || cached?.upload_link || '',
               upload_link_path: item.upload_link_path || item.server_file_link || cached?.upload_link_path || ''
             };
-          }));
+          });
+          setEditorAssignments(mappedEditorAssignments);
+          window.setTimeout(() => {
+            try {
+              localStorage.setItem('erp_editor_assignments', JSON.stringify(mappedEditorAssignments));
+            } catch (_) {}
+          }, 0);
         }
         
-        if (dbStaff) {
+        if (okSlot(8) && dbStaff) {
            setStaff(dbStaff.map((item: any) => {
               let extra: any = {};
               if (item.notes && typeof item.notes === 'string' && item.notes.trim().startsWith('{') && item.notes.trim().endsWith('}')) {
@@ -4201,15 +4343,15 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
            }));
         }
 
-        if (dbProdStaff) {
+        if (okSlot(22) && dbProdStaff) {
            setProductionStaff(dbProdStaff.map(item => mapProductionStaffFromDb(item)));
         }
         
-        if (dbNotifications) {
+        if (okSlot(9) && dbNotifications) {
           registerLoadedNotificationsInSignatureCache(dbNotifications);
           setNotifications(dbNotifications.map(mapNotificationFromDb));
         }
-        if (dbEquipment && dbEquipment.length > 0) {
+        if (okSlot(10) && dbEquipment && dbEquipment.length > 0) {
           const mappedEquipment = dbEquipment.map((item: any) => ({
             ...item,
             equipment_id: mapFromDbEquipmentId(item.equipment_id || item.id),
@@ -4227,7 +4369,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
               window.dispatchEvent(new CustomEvent('equipment-inventory-updated', { detail: mappedEquipment }));
             }
           } catch (_) {}
-        } else if (dbEquipment && dbEquipment.length === 0) {
+        } else if (okSlot(10) && dbEquipment && dbEquipment.length === 0) {
           setEquipment([]);
           try {
             localStorage.setItem('erp_equipment', JSON.stringify([]));
@@ -4236,9 +4378,9 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
             }
           } catch (_) {}
         }
-        if (dbLeadPackages) setLeadPackages(dbLeadPackages);
+        if (okSlot(11) && dbLeadPackages) setLeadPackages(dbLeadPackages);
         
-        let finalPackagesData = dbPackages || [];
+        let finalPackagesData = okSlot(12) ? (dbPackages || []) : [];
         if (!usedServerSelectAll && (!finalPackagesData || finalPackagesData.length < 10)) {
           try {
             const authHeaders = await getAuthRequestHeaders();
@@ -4293,9 +4435,11 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
           });
         } catch (_) {}
 
-        setPackages(Array.from(pkgMap.values()));
-        if (dbCalendarMemos) setCalendarMemos(dbCalendarMemos);
-        if (dbStaffAssignments) {
+        if (okSlot(12) || finalPackagesData.length > 0) {
+          setPackages(Array.from(pkgMap.values()));
+        }
+        if (okSlot(23) && dbCalendarMemos) setCalendarMemos(dbCalendarMemos);
+        if (okSlot(13) && dbStaffAssignments) {
           let cachedAssignments: any[] = [];
           try {
             const raw = localStorage.getItem('erp_staff_assignments');
@@ -4461,7 +4605,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
           }, 0);
         }
         
-        if (dbQuotations) {
+        if (okSlot(14) && dbQuotations) {
           setQuotations(dbQuotations.map((q: any) => {
              let srv = q.services_included;
              if (typeof srv === 'string') {
@@ -4474,7 +4618,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
           }));
         }
         
-        if (dbStatusHistory) {
+        if (okSlot(15) && dbStatusHistory) {
           const sortedStatusHistory = [...dbStatusHistory].sort((a: any, b: any) => {
             const ta = a?.created_at ? new Date(a.created_at).getTime() : 0;
             const tb = b?.created_at ? new Date(b.created_at).getTime() : 0;
@@ -4487,33 +4631,64 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
             } catch (_) {}
           }, 0);
         }
-        if (dbLeadStaffAssignmentHistory) setLeadStaffAssignmentHistory(dbLeadStaffAssignmentHistory);
-        if (dbLeadEquipmentHistory) setLeadEquipmentHistory(dbLeadEquipmentHistory);
+        if (okSlot(16) && dbLeadStaffAssignmentHistory) setLeadStaffAssignmentHistory(dbLeadStaffAssignmentHistory);
+        if (okSlot(17) && dbLeadEquipmentHistory) setLeadEquipmentHistory(dbLeadEquipmentHistory);
 
         // Resolve parallel Client Acceptance Verifications fetch without blocking primary dashboard paint
         caPromise
           .then((parsedCa) => {
-            if (parsedCa && parsedCa.ok && parsedCa.isJson && parsedCa.data?.success && Array.isArray(parsedCa.data?.data)) {
+            if (
+              sessionEpochRef.current === myEpoch &&
+              parsedCa &&
+              parsedCa.ok &&
+              parsedCa.isJson &&
+              parsedCa.data?.success &&
+              Array.isArray(parsedCa.data?.data)
+            ) {
               setClientAcceptanceVerifications(parsedCa.data.data);
             }
           })
           .catch((caErr) => {
             console.warn('[RoleContext] Error loading client acceptance verifications:', caErr);
           });
-        
-        updateDiagnosticMetric('read', 'ok');
-        updateDiagnosticMetric('connection', 'connected');
+
+        const criticalSlots = [0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 13, 14, 15, 17, 18, 21, 22, 24];
+        const allCriticalHealthy = criticalSlots.every(okSlot);
+        if (allCriticalHealthy) {
+          hasHydratedSessionDataRef.current = true;
+          updateDiagnosticMetric('read', 'ok');
+          updateDiagnosticMetric('connection', 'connected');
+        } else if (sessionEpochRef.current === myEpoch && currentUserRef.current) {
+          // Schedule automatic non-blocking background self-heal so transient partial table issues recover without manual refresh
+          if (selfHealTimerRef.current) clearTimeout(selfHealTimerRef.current);
+          selfHealTimerRef.current = setTimeout(() => {
+            if (sessionEpochRef.current === myEpoch && currentUserRef.current) {
+              fetchFromDb(false, true).catch(() => {});
+            }
+          }, 1500);
+        }
 
         runAgain = fetchPendingRef.current;
       }
     } catch (err: any) {
       console.error('Data fetch error:', err);
       updateDiagnosticMetric('read', 'fail', err?.message || String(err));
+      if (sessionEpochRef.current === myEpoch && currentUserRef.current && !hasHydratedSessionDataRef.current) {
+        if (selfHealTimerRef.current) clearTimeout(selfHealTimerRef.current);
+        selfHealTimerRef.current = setTimeout(() => {
+          if (sessionEpochRef.current === myEpoch && currentUserRef.current) {
+            fetchFromDb(false, true).catch(() => {});
+          }
+        }, 1500);
+      }
     } finally {
-      isFetchingRef.current = false;
-      fetchPendingRef.current = false;
-      activeFetchPromiseRef.current = null;
-      setIsDataLoading(false);
+      if (sessionEpochRef.current === myEpoch && activeFetchPromiseRef.current === fetchPromise) {
+        isFetchingRef.current = false;
+        fetchPendingRef.current = false;
+        activeFetchPromiseRef.current = null;
+        activeFetchEpochRef.current = -1;
+        setIsDataLoading(false);
+      }
     }
   })();
 
@@ -4845,9 +5020,12 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
               localStorage.removeItem('erp_user_name');
               localStorage.removeItem('erp_manager_token');
               localStorage.removeItem('erp_session_token');
+              setIsDataLoading(false);
               setCurrentUser(null);
             }
           } catch (_) {}
+        } else {
+          setIsDataLoading(false);
         }
       }
     }).catch(e => {
@@ -4872,6 +5050,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
         // Ignore stale SIGNED_OUT events emitted during an active login transition
         if (event === 'SIGNED_OUT' && !isLoggingInRef.current) {
           setInMemoryAccessToken(null);
+          setIsDataLoading(false);
           setCurrentUser(null);
           localStorage.removeItem('erp_current_user');
           localStorage.removeItem('erp_role');
@@ -4889,8 +5068,11 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
 
   // Synchronous database fetching and real-time subscription channels
   useEffect(() => {
-    if (!currentUser) return;
-    fetchFromDb(lastFetchTimeRef.current === 0).catch(e => console.warn('fetchFromDb initial failed:', e?.message || e));
+    if (!currentUser) {
+      setIsDataLoading(false);
+      return;
+    }
+    fetchFromDb(!hasHydratedSessionDataRef.current).catch(e => console.warn('fetchFromDb initial failed:', e?.message || e));
 
     if (!supabaseClient) return;
 
@@ -5627,6 +5809,20 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
           delete foundUser.password;
           delete foundUser.Password;
 
+          // Advance session epoch and clear any pre-login/previous-session caches or in-flight fetches
+          sessionEpochRef.current += 1;
+          if (selfHealTimerRef.current) {
+            clearTimeout(selfHealTimerRef.current);
+            selfHealTimerRef.current = null;
+          }
+          isFetchingRef.current = false;
+          fetchPendingRef.current = false;
+          lastFetchTimeRef.current = 0;
+          activeFetchPromiseRef.current = null;
+          activeFetchEpochRef.current = -1;
+          hasHydratedSessionDataRef.current = false;
+          invalidateSharedLookupCache();
+
           if (fastData.managerToken) {
             localStorage.setItem('erp_manager_token', fastData.managerToken);
           } else {
@@ -5635,27 +5831,32 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
 
           lastFastLoginAtRef.current = Date.now();
           if (fastData.session?.access_token && fastData.session?.refresh_token) {
-            setInMemoryAccessToken(fastData.session.access_token);
+            setInMemoryAccessToken(fastData.session.access_token, true);
             if (supabaseClient) {
-              // Hydrate browser Supabase client session asynchronously so login never blocks on an extra auth round-trip
-              supabaseClient.auth.setSession({
-                access_token: fastData.session.access_token,
-                refresh_token: fastData.session.refresh_token
-              }).catch(() => {});
+              // Ensure browser Supabase client hydrates the authenticated JWT before mounting dashboard views
+              await Promise.race([
+                supabaseClient.auth.setSession({
+                  access_token: fastData.session.access_token,
+                  refresh_token: fastData.session.refresh_token
+                }),
+                new Promise((resolve) => setTimeout(resolve, 1500))
+              ]).catch(() => {});
             }
           } else {
             setInMemoryAccessToken(null);
           }
 
-          currentUserRef.current = foundUser;
-          setCurrentUser(foundUser);
-          setCurrentRoleState(foundUser.role);
-          setCurrentUserNameState(foundUser.name);
-
+          // Persist user/session markers and arm loading state BEFORE mounting dashboard components
           localStorage.setItem('erp_current_user', JSON.stringify(foundUser));
           localStorage.setItem('erp_role', foundUser.role);
           localStorage.setItem('erp_user_name', foundUser.name);
           localStorage.setItem('erp_session_token', `local_${Date.now()}`);
+
+          currentUserRef.current = foundUser;
+          setIsDataLoading(true);
+          setCurrentUser(foundUser);
+          setCurrentRoleState(foundUser.role);
+          setCurrentUserNameState(foundUser.name);
 
           const newLog: ActivityLog = {
             log_id: `LOG-${Math.floor(100 + Math.random() * 900)}`,
@@ -5670,8 +5871,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
           pushInsert('activity_logs', newLog);
 
           try {
-            const needsBlockingLoader = lastFetchTimeRef.current === 0;
-            fetchFromDb(needsBlockingLoader).catch(e => console.warn('[LOGIN] fetchFromDb threw:', e?.message || e));
+            fetchFromDb(true, true).catch(e => console.warn('[LOGIN] fetchFromDb threw:', e?.message || e));
           } catch (e: any) {
             console.warn('[LOGIN] fetchFromDb threw:', e?.message || e);
           }
@@ -6201,7 +6401,7 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
           ) {
             // User already authenticated with cryptographic Supabase Auth + verified active manager role;
             // use the verified Supabase JWT directly (consistent with session restore) when the secondary cookie endpoint hits a 5xx/edge outage
-            setInMemoryAccessToken(verifiedSupabaseAccessToken);
+            setInMemoryAccessToken(verifiedSupabaseAccessToken, true);
             localStorage.setItem('erp_manager_token', verifiedSupabaseAccessToken);
           } else {
             // Explicit 401/403 rejection or unverified fallback failure: clear any local Supabase session so refresh cannot bypass rejection
@@ -6216,16 +6416,35 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
         }
       }
 
-      currentUserRef.current = foundUser;
-      setCurrentUser(foundUser);
-      setCurrentRoleState(foundUser.role);
-      setCurrentUserNameState(foundUser.name);
+      if (verifiedSupabaseAccessToken) {
+        setInMemoryAccessToken(verifiedSupabaseAccessToken, true);
+      }
 
-      // Save to local storage (never storing plaintext passwords)
+      // Advance session epoch and clear any pre-login/previous-session caches or in-flight fetches
+      sessionEpochRef.current += 1;
+      if (selfHealTimerRef.current) {
+        clearTimeout(selfHealTimerRef.current);
+        selfHealTimerRef.current = null;
+      }
+      isFetchingRef.current = false;
+      fetchPendingRef.current = false;
+      lastFetchTimeRef.current = 0;
+      activeFetchPromiseRef.current = null;
+      activeFetchEpochRef.current = -1;
+      hasHydratedSessionDataRef.current = false;
+      invalidateSharedLookupCache();
+
+      // Save to local storage BEFORE mounting dashboard components (never storing plaintext passwords)
       localStorage.setItem('erp_current_user', JSON.stringify(foundUser));
       localStorage.setItem('erp_role', foundUser.role);
       localStorage.setItem('erp_user_name', foundUser.name);
       localStorage.setItem('erp_session_token', `local_${Date.now()}`);
+
+      currentUserRef.current = foundUser;
+      setIsDataLoading(true);
+      setCurrentUser(foundUser);
+      setCurrentRoleState(foundUser.role);
+      setCurrentUserNameState(foundUser.name);
 
       // Log login
       const newLog: ActivityLog = {
@@ -6240,10 +6459,9 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       setLogs((prev) => [newLog, ...prev]);
       pushInsert('activity_logs', newLog);
 
-      // Refresh data from Supabase in the background (only show blocking loader if initial fetch hasn't completed yet)
+      // Force immediate authenticated hydration for the newly logged-in session
       try {
-        const needsBlockingLoader = lastFetchTimeRef.current === 0;
-        fetchFromDb(needsBlockingLoader).catch(e => console.warn("[LOGIN] fetchFromDb threw:", e?.message || e));
+        fetchFromDb(true, true).catch(e => console.warn("[LOGIN] fetchFromDb threw:", e?.message || e));
       } catch (e: any) {
         console.warn("[LOGIN] fetchFromDb threw:", e?.message || e);
       }
@@ -6257,46 +6475,85 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     }
   };
 
-  // Logout action — always clears local session cleanly even if server token already expired
+  // Logout action — synchronously invalidates session epoch, tokens, and stale dashboard state so immediate re-login never races
   const logout = () => {
     const userSnapshot = currentUser;
+    if (userSnapshot && !isSystemHealthAdminUser(userSnapshot)) {
+      const newLog: ActivityLog = {
+        log_id: `LOG-${Math.floor(100 + Math.random() * 900)}`,
+        user_name: userSnapshot.name,
+        role: userSnapshot.role,
+        action: 'User Logged Out',
+        module: 'Session',
+        record_id: userSnapshot.id,
+        timestamp: new Date().toISOString(),
+      };
+      setLogs((prev) => [newLog, ...prev]);
+      void pushInsert('activity_logs', newLog).catch(() => {});
+    }
+
+    sessionEpochRef.current += 1;
+    const logoutEpoch = sessionEpochRef.current;
+    if (selfHealTimerRef.current) {
+      clearTimeout(selfHealTimerRef.current);
+      selfHealTimerRef.current = null;
+    }
+    isFetchingRef.current = false;
+    fetchPendingRef.current = false;
+    lastFetchTimeRef.current = 0;
+    activeFetchPromiseRef.current = null;
+    activeFetchEpochRef.current = -1;
+    hasHydratedSessionDataRef.current = false;
+
+    setInMemoryAccessToken(null);
+    clearNotificationSignatureCache();
+    invalidateSharedLookupCache();
+    currentUserRef.current = null;
+    setIsDataLoading(false);
+    setCurrentUser(null);
+    setCurrentRoleState('Business Owner');
+    setCurrentUserNameState('Rupand Das');
+
+    // Clear in-memory dashboard tables cleanly so next login always renders freshly authenticated data
+    setLeads([]);
+    setOrders([]);
+    setOperations([]);
+    setRawFootage([]);
+    setProduction([]);
+    setPayments([]);
+    setPaymentHistory([]);
+    setStaffAssignments([]);
+    setEditorAssignments([]);
+    setQuotations([]);
+    setStatusHistory([]);
+    setLeadStaffAssignmentHistory([]);
+    setLeadEquipmentHistory([]);
+    setEquipmentHandovers([]);
+    setClientAcceptanceVerifications([]);
+    setNotifications([]);
+    setCalendarMemos([]);
+
+    try {
+      localStorage.removeItem('erp_current_user');
+      localStorage.removeItem('erp_role');
+      localStorage.removeItem('erp_user_name');
+      localStorage.removeItem('erp_manager_token');
+      localStorage.removeItem('erp_session_token');
+      localStorage.removeItem('erp_editor_assignments');
+      localStorage.removeItem('erp_staff_assignments');
+    } catch {
+      // ignore storage errors
+    }
+
+    fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
+
     void (async () => {
       try {
-        if (userSnapshot && !isSystemHealthAdminUser(userSnapshot)) {
-          const newLog: ActivityLog = {
-            log_id: `LOG-${Math.floor(100 + Math.random() * 900)}`,
-            user_name: userSnapshot.name,
-            role: userSnapshot.role,
-            action: 'User Logged Out',
-            module: 'Session',
-            record_id: userSnapshot.id,
-            timestamp: new Date().toISOString(),
-          };
-          setLogs((prev) => [newLog, ...prev]);
-          void pushInsert('activity_logs', newLog).catch(() => {});
-        }
-        if (supabaseClient) {
+        if (supabaseClient && sessionEpochRef.current === logoutEpoch) {
           await supabaseClient.auth.signOut({ scope: 'local' });
         }
       } catch (err) {
         console.warn('[LOGOUT] Local Supabase signOut warning:', err);
-      } finally {
-        setInMemoryAccessToken(null);
-        clearNotificationSignatureCache();
-        invalidateSharedLookupCache();
-        setCurrentUser(null);
-        setCurrentRoleState('Business Owner');
-        setCurrentUserNameState('Rupand Das');
-        try {
-          localStorage.removeItem('erp_current_user');
-          localStorage.removeItem('erp_role');
-          localStorage.removeItem('erp_user_name');
-          localStorage.removeItem('erp_manager_token');
-          localStorage.removeItem('erp_session_token');
-        } catch {
-          // ignore storage errors
-        }
-        fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
       }
     })();
   };
