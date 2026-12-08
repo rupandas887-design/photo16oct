@@ -1840,13 +1840,24 @@ export async function executeSaveStaffAssignments(params: ExecuteSaveAssignments
 
     const matchedAssignStatus = matched?.assignment_status ? String(matched.assignment_status).trim() : '';
     const incomingAssignStatus = a.assignment_status ? String(a.assignment_status).trim() : '';
-    const isMatchedAssignCompleted = ['Completed', 'Event Completed', 'Project Completed'].includes(matchedAssignStatus);
-    const resolvedAssignStatus =
+    const isMatchedAssignCompleted = ['Completed', 'Project Completed'].includes(matchedAssignStatus) ||
+      ['Footage Handover', 'Verified Footage', 'Completed'].includes(matchedTaskStatus);
+    const rawResolvedAssignStatus =
       isMatchedAssignCompleted && (!incomingAssignStatus || ['Assigned', 'Pending'].includes(incomingAssignStatus))
-        ? matchedAssignStatus
+        ? 'Completed'
         : (incomingAssignStatus || matchedAssignStatus || 'Assigned');
-
-    const safeAssignStatus = resolvedAssignStatus.slice(0, 50);
+    const lowerResolvedAssign = rawResolvedAssignStatus.toLowerCase();
+    const safeAssignStatus = ['cancelled', 'canceled', 'rejected'].includes(lowerResolvedAssign)
+      ? 'Cancelled'
+      : ([
+          'completed', 'footage handover', 'footage handover completed',
+          'equipment handover', 'equipment handover completed',
+          'verified footage', 'footage handover verified', 'raw footage received',
+          'project completed', 'delivered', 'project delivered', 'project closed',
+          'closed', 'order closed'
+        ].includes(lowerResolvedAssign)
+          ? 'Completed'
+          : 'Assigned');
     const safeTaskStatus = resolvedTaskStatus.slice(0, 50);
     const aReportingTime = (a as any).reporting_time || matched?.reporting_time || null;
     const safeReportingTime = aReportingTime ? String(aReportingTime).slice(0, 50) : null;

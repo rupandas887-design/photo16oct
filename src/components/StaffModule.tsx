@@ -3479,9 +3479,7 @@ export const StaffModule: React.FC = () => {
         const resolvedAssignmentStatus =
           stage === 'Equipment Handover'
             ? 'Completed'
-            : stage === 'Event Complete'
-              ? 'Event Completed'
-              : 'Assigned';
+            : 'Assigned';
 
         const assignmentWriteTask = (async () => {
           if (existingSA) {

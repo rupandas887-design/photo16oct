@@ -2685,20 +2685,25 @@ export const RoleProvider: React.FC<{ children: React.ReactNode }> = ({ children
         }
       }
 
-      if (cloned.assignment_status) {
-        const allowedAssignmentStatuses = new Set([
-          'Assigned', 'Completed', 'Event Started', 'Event Completed', 'Project Completed', 'Cancelled', 'Pending', 'In Progress', 'Rejected'
+      if (cloned.assignment_status !== undefined && cloned.assignment_status !== null) {
+        const rawAssignStatus = String(cloned.assignment_status).trim();
+        const lowerAssignStatus = rawAssignStatus.toLowerCase();
+        const completedSet = new Set([
+          'completed', 'footage handover', 'footage handover completed',
+          'equipment handover', 'equipment handover completed',
+          'verified footage', 'footage handover verified', 'raw footage received',
+          'project completed', 'delivered', 'project delivered', 'project closed',
+          'closed', 'order closed'
         ]);
-        if (!allowedAssignmentStatuses.has(cloned.assignment_status)) {
-          if (['Verified Footage', 'Footage Handover Verified', 'Raw Footage Received', 'Delivered', 'Project Delivered', 'Closed', 'Order Closed'].includes(cloned.assignment_status)) {
-            cloned.assignment_status = 'Completed';
-          } else if (['Event Ended', 'Event End'].includes(cloned.assignment_status)) {
-            cloned.assignment_status = 'Event Completed';
-          } else if (['Event Started', 'Event Start'].includes(cloned.assignment_status)) {
-            cloned.assignment_status = 'Event Started';
-          } else {
-            cloned.assignment_status = 'Assigned';
-          }
+        const cancelledSet = new Set(['cancelled', 'canceled', 'rejected']);
+        if (rawAssignStatus === 'Assigned' || rawAssignStatus === 'Completed' || rawAssignStatus === 'Cancelled') {
+          cloned.assignment_status = rawAssignStatus;
+        } else if (cancelledSet.has(lowerAssignStatus)) {
+          cloned.assignment_status = 'Cancelled';
+        } else if (completedSet.has(lowerAssignStatus)) {
+          cloned.assignment_status = 'Completed';
+        } else {
+          cloned.assignment_status = 'Assigned';
         }
       }
     }

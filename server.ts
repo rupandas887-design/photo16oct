@@ -758,20 +758,25 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
         }
       }
 
-      if (clone.assignment_status) {
-        const allowedAssignmentStatuses = new Set([
-          'Assigned', 'Completed', 'Event Started', 'Event Completed', 'Project Completed', 'Cancelled', 'Pending', 'In Progress', 'Rejected'
+      if (clone.assignment_status !== undefined && clone.assignment_status !== null) {
+        const rawAssignStatus = String(clone.assignment_status).trim();
+        const lowerAssignStatus = rawAssignStatus.toLowerCase();
+        const completedSet = new Set([
+          'completed', 'footage handover', 'footage handover completed',
+          'equipment handover', 'equipment handover completed',
+          'verified footage', 'footage handover verified', 'raw footage received',
+          'project completed', 'delivered', 'project delivered', 'project closed',
+          'closed', 'order closed'
         ]);
-        if (!allowedAssignmentStatuses.has(clone.assignment_status)) {
-          if (['Verified Footage', 'Footage Handover Verified', 'Raw Footage Received', 'Delivered', 'Project Delivered', 'Closed', 'Order Closed'].includes(clone.assignment_status)) {
-            clone.assignment_status = 'Completed';
-          } else if (['Event Ended', 'Event End'].includes(clone.assignment_status)) {
-            clone.assignment_status = 'Event Completed';
-          } else if (['Event Started', 'Event Start'].includes(clone.assignment_status)) {
-            clone.assignment_status = 'Event Started';
-          } else {
-            clone.assignment_status = 'Assigned';
-          }
+        const cancelledSet = new Set(['cancelled', 'canceled', 'rejected']);
+        if (rawAssignStatus === 'Assigned' || rawAssignStatus === 'Completed' || rawAssignStatus === 'Cancelled') {
+          clone.assignment_status = rawAssignStatus;
+        } else if (cancelledSet.has(lowerAssignStatus)) {
+          clone.assignment_status = 'Cancelled';
+        } else if (completedSet.has(lowerAssignStatus)) {
+          clone.assignment_status = 'Completed';
+        } else {
+          clone.assignment_status = 'Assigned';
         }
       }
 
@@ -2424,6 +2429,34 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
             }
           }
         }
+      }
+
+      if (
+        table === 'staff_assignments' &&
+        (res.error?.code === '23514' || String(res.error?.message || '').includes('staff_assignments_assignment_status_check'))
+      ) {
+        const normalizeCheckStatus = (item: any) => {
+          if (!item || typeof item !== 'object') return item;
+          const rawSt = String(item.assignment_status || '').trim().toLowerCase();
+          const rawTask = String(item.task_status || '').trim().toLowerCase();
+          const isCancelled = ['cancelled', 'canceled', 'rejected'].includes(rawSt) || rawTask === 'cancelled';
+          const isCompleted = [
+            'completed', 'footage handover', 'footage handover completed',
+            'equipment handover', 'equipment handover completed',
+            'verified footage', 'footage handover verified', 'raw footage received',
+            'project completed', 'delivered', 'project delivered', 'project closed',
+            'closed', 'order closed'
+          ].includes(rawSt) || ['footage handover', 'verified footage', 'completed'].includes(rawTask);
+          return {
+            ...item,
+            assignment_status: isCancelled ? 'Cancelled' : (isCompleted ? 'Completed' : 'Assigned')
+          };
+        };
+        console.warn('[Server Self-Healing] Normalized staff_assignments.assignment_status to satisfy staff_assignments_assignment_status_check.');
+        currentPayload = Array.isArray(currentPayload)
+          ? currentPayload.map(normalizeCheckStatus)
+          : normalizeCheckStatus(currentPayload);
+        continue;
       }
 
       if (table === 'staff_assignments' && (operation === 'insert' || operation === 'upsert') && res.error?.code === '23505') {
