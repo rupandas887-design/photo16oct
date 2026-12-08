@@ -648,39 +648,96 @@ export const ProductionModule: React.FC<ProductionModuleProps> = ({ activeSubTab
     return cleaned;
   };
 
+  // Memoized O(1) lookup indices for orders, rawFootage, and leads to eliminate O(N*M) render scans
+  const entityLookupCache = useMemo(() => {
+    const orderById = new Map<string, any>();
+    for (const o of orders || []) {
+      if (!o) continue;
+      if (o.lead_id && !orderById.has(o.lead_id)) orderById.set(o.lead_id, o);
+      if (o.order_id) orderById.set(o.order_id, o);
+    }
+
+    const rfByKey = new Map<string, any>();
+    for (const f of rawFootage || []) {
+      if (!f) continue;
+      if (f.tracking_id && !rfByKey.has(f.tracking_id)) rfByKey.set(f.tracking_id, f);
+      if (f.order_id && !rfByKey.has(f.order_id)) rfByKey.set(f.order_id, f);
+    }
+
+    const leadByKey = new Map<string, any>();
+    for (const l of leadsData || []) {
+      if (!l) continue;
+      const trk = (l as any).tracking_id;
+      if (trk && !leadByKey.has(trk)) leadByKey.set(trk, l);
+      if (l.order_id && !leadByKey.has(l.order_id)) leadByKey.set(l.order_id, l);
+      if (l.lead_id) leadByKey.set(l.lead_id, l);
+    }
+
+    return {
+      orderById,
+      rfByKey,
+      leadByKey,
+      resolvedPerItem: new WeakMap<object, { order: any; lead: any }>(),
+    };
+  }, [orders, rawFootage, editorAssignments, operations, leadsData, quotations]);
+
   // Robustly resolve Order and Lead for any given Production item
   const resolveOrderAndLead = (prodItem: any) => {
     if (!prodItem) return { order: undefined, lead: undefined };
-    
+    if (typeof prodItem === 'object') {
+      const cached = entityLookupCache.resolvedPerItem.get(prodItem);
+      if (cached) return cached;
+    }
+
+    const strippedPrdId =
+      typeof prodItem.production_id === 'string' && prodItem.production_id.startsWith('PRD-')
+        ? prodItem.production_id.replace(/^PRD-/, '')
+        : '';
+
     // 1. Direct match on orders using order_id, tracking_id, lead_id, or production_id
-    let order = (orders || []).find(o => 
-      (prodItem.order_id && o.order_id === prodItem.order_id) ||
-      (prodItem.tracking_id && (o.order_id === prodItem.tracking_id || o.lead_id === prodItem.tracking_id)) ||
-      (prodItem.lead_id && (o.lead_id === prodItem.lead_id || o.order_id === prodItem.lead_id)) ||
-      (prodItem.production_id && (
-        o.order_id === prodItem.production_id || 
-        o.lead_id === prodItem.production_id ||
-        (prodItem.production_id.startsWith('PRD-') && (o.order_id === prodItem.production_id.replace(/^PRD-/, '') || o.lead_id === prodItem.production_id.replace(/^PRD-/, '')))
-      ))
-    );
+    let order =
+      (prodItem.order_id && entityLookupCache.orderById.get(prodItem.order_id)) ||
+      (prodItem.tracking_id && entityLookupCache.orderById.get(prodItem.tracking_id)) ||
+      (prodItem.lead_id && entityLookupCache.orderById.get(prodItem.lead_id)) ||
+      (prodItem.production_id && entityLookupCache.orderById.get(prodItem.production_id)) ||
+      (strippedPrdId && entityLookupCache.orderById.get(strippedPrdId)) ||
+      (orders || []).find(o => 
+        (prodItem.order_id && o.order_id === prodItem.order_id) ||
+        (prodItem.tracking_id && (o.order_id === prodItem.tracking_id || o.lead_id === prodItem.tracking_id)) ||
+        (prodItem.lead_id && (o.lead_id === prodItem.lead_id || o.order_id === prodItem.lead_id)) ||
+        (prodItem.production_id && (
+          o.order_id === prodItem.production_id || 
+          o.lead_id === prodItem.production_id ||
+          (strippedPrdId && (o.order_id === strippedPrdId || o.lead_id === strippedPrdId))
+        ))
+      );
 
     // 2. Lookup via rawFootage matching tracking_id, order_id, or production_id
-    const rf = (rawFootage || []).find(f => 
-      (prodItem.tracking_id && (f.tracking_id === prodItem.tracking_id || f.order_id === prodItem.tracking_id)) ||
-      (prodItem.order_id && (f.order_id === prodItem.order_id || f.tracking_id === prodItem.order_id)) ||
-      (prodItem.production_id && (
-        f.tracking_id === prodItem.production_id || 
-        f.order_id === prodItem.production_id ||
-        (prodItem.production_id.startsWith('PRD-') && (f.tracking_id === prodItem.production_id.replace(/^PRD-/, '') || f.order_id === prodItem.production_id.replace(/^PRD-/, '')))
-      ))
-    );
+    const rf =
+      (prodItem.tracking_id && entityLookupCache.rfByKey.get(prodItem.tracking_id)) ||
+      (prodItem.order_id && entityLookupCache.rfByKey.get(prodItem.order_id)) ||
+      (prodItem.production_id && entityLookupCache.rfByKey.get(prodItem.production_id)) ||
+      (strippedPrdId && entityLookupCache.rfByKey.get(strippedPrdId)) ||
+      (rawFootage || []).find(f => 
+        (prodItem.tracking_id && (f.tracking_id === prodItem.tracking_id || f.order_id === prodItem.tracking_id)) ||
+        (prodItem.order_id && (f.order_id === prodItem.order_id || f.tracking_id === prodItem.order_id)) ||
+        (prodItem.production_id && (
+          f.tracking_id === prodItem.production_id || 
+          f.order_id === prodItem.production_id ||
+          (strippedPrdId && (f.tracking_id === strippedPrdId || f.order_id === strippedPrdId))
+        ))
+      );
     
     if (!order && rf) {
-      order = (orders || []).find(o => 
-        (rf.order_id && (o.order_id === rf.order_id || o.lead_id === rf.order_id)) || 
-        (rf.lead_id && (o.lead_id === rf.lead_id || o.order_id === rf.lead_id)) ||
-        (rf.tracking_id && (o.order_id === rf.tracking_id || o.lead_id === rf.tracking_id))
-      );
+      order =
+        (rf.order_id && entityLookupCache.orderById.get(rf.order_id)) ||
+        (rf.lead_id && entityLookupCache.orderById.get(rf.lead_id)) ||
+        (rf.tracking_id && entityLookupCache.orderById.get(rf.tracking_id)) ||
+        (orders || []).find(o => 
+          (rf.order_id && (o.order_id === rf.order_id || o.lead_id === rf.order_id)) || 
+          (rf.lead_id && (o.lead_id === rf.lead_id || o.order_id === rf.lead_id)) ||
+          (rf.tracking_id && (o.order_id === rf.tracking_id || o.lead_id === rf.tracking_id))
+        );
     }
 
     // 3. Lookup via editorAssignments
@@ -691,12 +748,15 @@ export const ProductionModule: React.FC<ProductionModuleProps> = ({ activeSubTab
         (prodItem.order_id && (a.order_id === prodItem.order_id || a.production_id === prodItem.order_id))
       );
       if (ea && (ea.order_id || ea.production_id)) {
-        order = (orders || []).find(o => 
-          o.order_id === ea.order_id || 
-          o.lead_id === ea.order_id ||
-          o.order_id === ea.production_id ||
-          o.lead_id === ea.production_id
-        );
+        order =
+          (ea.order_id && entityLookupCache.orderById.get(ea.order_id)) ||
+          (ea.production_id && entityLookupCache.orderById.get(ea.production_id)) ||
+          (orders || []).find(o => 
+            o.order_id === ea.order_id || 
+            o.lead_id === ea.order_id ||
+            o.order_id === ea.production_id ||
+            o.lead_id === ea.production_id
+          );
       }
     }
 
@@ -709,27 +769,40 @@ export const ProductionModule: React.FC<ProductionModuleProps> = ({ activeSubTab
         (rf?.tracking_id && (o.order_id === rf.tracking_id || o.lead_id === rf.tracking_id))
       );
       if (op) {
-        order = (orders || []).find(o => o.order_id === op.order_id || o.lead_id === op.order_id);
+        order =
+          (op.order_id && entityLookupCache.orderById.get(op.order_id)) ||
+          (orders || []).find(o => o.order_id === op.order_id || o.lead_id === op.order_id);
       }
     }
 
     // 5. Lookup matching lead
-    let lead = (leadsData || []).find(l => 
-      (order?.lead_id && l.lead_id === order.lead_id) ||
-      (order?.order_id && (l.order_id === order.order_id || l.lead_id === order.order_id)) ||
-      (prodItem.lead_id && (l.lead_id === prodItem.lead_id || l.order_id === prodItem.lead_id)) ||
-      (prodItem.order_id && (l.order_id === prodItem.order_id || l.lead_id === prodItem.order_id)) ||
-      (prodItem.tracking_id && (l.lead_id === prodItem.tracking_id || l.order_id === prodItem.tracking_id || (l as any).tracking_id === prodItem.tracking_id)) ||
-      (rf?.lead_id && (l.lead_id === rf.lead_id || l.order_id === rf.lead_id)) ||
-      (rf?.order_id && (l.order_id === rf.order_id || l.lead_id === rf.order_id))
-    );
+    const lead =
+      (order?.lead_id && entityLookupCache.leadByKey.get(order.lead_id)) ||
+      (order?.order_id && entityLookupCache.leadByKey.get(order.order_id)) ||
+      (prodItem.lead_id && entityLookupCache.leadByKey.get(prodItem.lead_id)) ||
+      (prodItem.order_id && entityLookupCache.leadByKey.get(prodItem.order_id)) ||
+      (prodItem.tracking_id && entityLookupCache.leadByKey.get(prodItem.tracking_id)) ||
+      (rf?.lead_id && entityLookupCache.leadByKey.get(rf.lead_id)) ||
+      (rf?.order_id && entityLookupCache.leadByKey.get(rf.order_id)) ||
+      (leadsData || []).find(l => 
+        (order?.lead_id && l.lead_id === order.lead_id) ||
+        (order?.order_id && (l.order_id === order.order_id || l.lead_id === order.order_id)) ||
+        (prodItem.lead_id && (l.lead_id === prodItem.lead_id || l.order_id === prodItem.lead_id)) ||
+        (prodItem.order_id && (l.order_id === prodItem.order_id || l.lead_id === prodItem.order_id)) ||
+        (prodItem.tracking_id && (l.lead_id === prodItem.tracking_id || l.order_id === prodItem.tracking_id || (l as any).tracking_id === prodItem.tracking_id)) ||
+        (rf?.lead_id && (l.lead_id === rf.lead_id || l.order_id === rf.lead_id)) ||
+        (rf?.order_id && (l.order_id === rf.order_id || l.lead_id === rf.order_id))
+      );
 
     // 6. If order was missing but lead was found, find order from lead
     if (!order && lead) {
-      order = (orders || []).find(o => 
-        (lead.lead_id && (o.lead_id === lead.lead_id || o.order_id === lead.lead_id)) ||
-        (lead.order_id && (o.order_id === lead.order_id || o.lead_id === lead.order_id))
-      );
+      order =
+        (lead.lead_id && entityLookupCache.orderById.get(lead.lead_id)) ||
+        (lead.order_id && entityLookupCache.orderById.get(lead.order_id)) ||
+        (orders || []).find(o => 
+          (lead.lead_id && (o.lead_id === lead.lead_id || o.order_id === lead.lead_id)) ||
+          (lead.order_id && (o.order_id === lead.order_id || o.lead_id === lead.order_id))
+        );
     }
     
     // 7. If order is still missing, check quotations
@@ -742,11 +815,18 @@ export const ProductionModule: React.FC<ProductionModuleProps> = ({ activeSubTab
         (rf?.order_id && (quo.order_id === rf.order_id || quo.lead_id === rf.order_id))
       );
       if (q) {
-        order = (orders || []).find(o => (q.order_id && o.order_id === q.order_id) || (q.lead_id && (o.lead_id === q.lead_id || o.order_id === q.lead_id)));
+        order =
+          (q.order_id && entityLookupCache.orderById.get(q.order_id)) ||
+          (q.lead_id && entityLookupCache.orderById.get(q.lead_id)) ||
+          (orders || []).find(o => (q.order_id && o.order_id === q.order_id) || (q.lead_id && (o.lead_id === q.lead_id || o.order_id === q.lead_id)));
       }
     }
 
-    return { order, lead };
+    const result = { order, lead };
+    if (typeof prodItem === 'object') {
+      entityLookupCache.resolvedPerItem.set(prodItem, result);
+    }
+    return result;
   };
 
   // Helper to extract the exact real Order ID, Customer Name, and Contact details
@@ -767,11 +847,15 @@ export const ProductionModule: React.FC<ProductionModuleProps> = ({ activeSubTab
     }
 
     const { order: foundOrder, lead: foundLead } = resolveOrderAndLead(prodItem);
-    const rf = (rawFootage || []).find(f => 
-      (prodItem.tracking_id && (f.tracking_id === prodItem.tracking_id || f.order_id === prodItem.tracking_id)) ||
-      (prodItem.order_id && (f.order_id === prodItem.order_id || f.tracking_id === prodItem.order_id)) ||
-      (prodItem.production_id && (f.tracking_id === prodItem.production_id || f.order_id === prodItem.production_id))
-    );
+    const rf =
+      (prodItem.tracking_id && entityLookupCache.rfByKey.get(prodItem.tracking_id)) ||
+      (prodItem.order_id && entityLookupCache.rfByKey.get(prodItem.order_id)) ||
+      (prodItem.production_id && entityLookupCache.rfByKey.get(prodItem.production_id)) ||
+      (rawFootage || []).find(f => 
+        (prodItem.tracking_id && (f.tracking_id === prodItem.tracking_id || f.order_id === prodItem.tracking_id)) ||
+        (prodItem.order_id && (f.order_id === prodItem.order_id || f.tracking_id === prodItem.order_id)) ||
+        (prodItem.production_id && (f.tracking_id === prodItem.production_id || f.order_id === prodItem.production_id))
+      );
 
     // Exact Order ID resolution:
     // Prefer real saved Order ID from linked order, lead, raw footage, or production record
@@ -5174,16 +5258,15 @@ _Please acknowledge receipt of this task assignment._`;
 
   useEffect(() => {
     if (assignedEditorsModalProd) {
-      // Increased delay to 300ms to allow for rendering
-      triggerAutoScrollAndFocus('#production_assigned_team_modal', 300);
-      
-      // Explicitly reset scroll for internal container
-      setTimeout(() => {
+      triggerAutoScrollAndFocus('#production_assigned_team_modal', 60);
+      const rafId = requestAnimationFrame(() => {
         const scrollElem = document.getElementById('production_assigned_team_scroll_container');
         if (scrollElem) {
           scrollElem.scrollTop = 0;
+          scrollElem.scrollLeft = 0;
         }
-      }, 350); // Slightly after the focus trigger
+      });
+      return () => cancelAnimationFrame(rafId);
     }
   }, [assignedEditorsModalProd]);
 
@@ -10616,7 +10699,7 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
 
                       {/* Compact Deliverable Assignment Table */}
                       <div className="border border-zinc-900 rounded-xl overflow-hidden bg-zinc-950">
-                        <div className="overflow-x-auto overflow-y-hidden w-full touch-pan-x overscroll-x-contain [-webkit-overflow-scrolling:touch]">
+                        <div data-2d-scroll="true" className="overflow-x-auto overflow-y-hidden w-full touch-auto overscroll-x-contain [-webkit-overflow-scrolling:touch]">
                           <table className="w-full text-left border-collapse min-w-[520px]">
                             <thead>
                               <tr className="bg-zinc-900/50 border-b border-zinc-900 font-mono text-[9px] text-zinc-500 uppercase tracking-wider">
@@ -10811,7 +10894,7 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                               </button>
                             </div>
 
-                            <div className="overflow-x-auto w-full rounded-xl border border-zinc-900 bg-zinc-950 max-h-[300px]">
+                            <div data-2d-scroll="true" className="overflow-auto w-full rounded-xl border border-zinc-900 bg-zinc-950 max-h-[300px] touch-auto [-webkit-overflow-scrolling:touch]">
                               <table className="w-full text-left border-collapse min-w-max">
                                 <thead>
                                   <tr className="bg-zinc-900/50 border-b border-zinc-900 font-mono text-[10px] text-zinc-400 uppercase tracking-wider">
@@ -11128,7 +11211,7 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                             </div>
 
                             <div className="border border-zinc-900 rounded-xl overflow-hidden bg-zinc-950">
-                              <div className="overflow-x-auto w-full">
+                              <div data-2d-scroll="true" className="overflow-x-auto w-full touch-auto [-webkit-overflow-scrolling:touch]">
                                 <table className="w-full text-left border-collapse min-w-max">
                                   <thead>
                                     <tr className="bg-zinc-900/50 border-b border-zinc-900 font-mono text-[9px] text-zinc-500 uppercase tracking-wider">
@@ -12275,43 +12358,48 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
 
       {/* ASSIGNED EDITORS / TEAM POPUP */}
       {assignedEditorsModalProd && createPortal(
-        <div id="production_assigned_team_modal" className="fixed inset-0 z-[2000] flex items-center justify-center p-4 bg-zinc-950/90 backdrop-blur-sm animate-fade-in overflow-y-auto">
-          <div className="bg-zinc-950 border border-zinc-800 w-full max-w-5xl rounded-2xl flex flex-col max-h-[92vh] shadow-2xl overflow-hidden my-auto">
+        <div id="production_assigned_team_modal" className="fixed inset-0 z-[2000] flex items-center justify-center p-2 sm:p-4 bg-zinc-950/90 backdrop-blur-sm animate-fade-in overflow-hidden">
+          <div className="bg-zinc-950 border border-zinc-800 w-full max-w-[calc(100vw-16px)] sm:max-w-5xl rounded-2xl flex flex-col max-h-[calc(100dvh-16px)] sm:max-h-[92vh] shadow-2xl overflow-hidden my-auto">
               {/* Header */}
-              <div className="px-5 py-4 sm:px-6 lg:px-8 border-b border-zinc-900 bg-[#0c0d10] flex items-center justify-between shrink-0">
-                <div>
+              <div className="px-4 py-3.5 sm:px-6 sm:py-4 lg:px-8 border-b border-zinc-900 bg-[#0c0d10] flex items-center justify-between gap-3 shrink-0">
+                <div className="min-w-0 flex-1">
                   <span className="text-[9px] font-mono font-black uppercase tracking-widest text-indigo-400 block mb-0.5">
                     Production Lead • Assigned Team
                   </span>
-                  <h3 className="text-sm sm:text-base font-black text-white uppercase tracking-wider font-mono flex items-center gap-2">
-                    <span>{assignedEditorsModalProd.production_id}</span>
+                  <h3 className="text-sm sm:text-base font-black text-white uppercase tracking-wider font-mono flex flex-wrap items-center gap-x-2 gap-y-0.5 min-w-0">
+                    <span className="shrink-0">{assignedEditorsModalProd.production_id}</span>
                     {(() => {
                       const order = getRowOrderDetails(assignedEditorsModalProd);
                       const name = order?.customer_name && order.customer_name !== 'Client' ? order.customer_name : '';
-                      return name ? <span className="text-zinc-400 font-sans font-normal text-xs sm:text-sm">• {name}</span> : null;
+                      return name ? <span className="text-zinc-400 font-sans font-normal text-xs sm:text-sm truncate max-w-full">• {name}</span> : null;
                     })()}
                   </h3>
                 </div>
                 <button
+                  type="button"
                   onClick={() => setAssignedEditorsModalProd(null)}
-                  className="text-zinc-500 hover:text-white transition-colors p-2 cursor-pointer bg-zinc-900/50 hover:bg-zinc-900 rounded-xl"
+                  className="text-zinc-500 hover:text-white transition-colors p-2 cursor-pointer bg-zinc-900/50 hover:bg-zinc-900 rounded-xl shrink-0"
                   title="Close"
                 >
                   <X className="w-5 h-5" />
                 </button>
               </div>
               
-              <div id="production_assigned_team_scroll_container" className="p-4 sm:p-6 lg:p-8 overflow-y-auto font-sans overflow-x-auto w-full">
-                <table className="w-full text-left text-xs sm:text-sm border-collapse min-w-max">
+              <div
+                id="production_assigned_team_scroll_container"
+                data-2d-scroll="true"
+                className="flex-1 min-h-0 min-w-0 w-full overflow-auto overscroll-contain touch-auto [-webkit-overflow-scrolling:touch] p-3 sm:p-6 lg:p-8 font-sans"
+              >
+                <table className="prod-scrollable-data-table w-max min-w-full sm:min-w-[780px] text-left text-xs sm:text-sm">
               <thead>
-                <tr className="border-b border-zinc-900 bg-zinc-950 text-zinc-400 font-mono text-[10px] sm:text-xs uppercase tracking-wider z-10">
-                  <th className="p-3.5 font-bold">Staff Name</th>
-                  <th className="p-3.5 font-bold">Event</th>
-                  <th className="p-3.5 font-bold">Assigned Deliverable</th>
-                  <th className="p-3.5 font-bold">Current Status</th>
-                  <th className="p-3.5 font-bold whitespace-nowrap">Server Upload</th>
-                  <th className="p-3.5 font-bold whitespace-nowrap">Final Drive Link</th>
-                  <th className="p-3.5 font-bold whitespace-nowrap">Customer Proof</th>
+                <tr className="border-b border-zinc-900 bg-zinc-950 text-zinc-400 font-mono text-[10px] sm:text-xs uppercase tracking-wider z-20">
+                  <th className="p-3 sm:p-3.5 font-bold whitespace-nowrap">Staff Name</th>
+                  <th className="p-3 sm:p-3.5 font-bold whitespace-nowrap">Event</th>
+                  <th className="p-3 sm:p-3.5 font-bold whitespace-nowrap">Assigned Deliverable</th>
+                  <th className="p-3 sm:p-3.5 font-bold whitespace-nowrap">Current Status</th>
+                  <th className="p-3 sm:p-3.5 font-bold whitespace-nowrap">Server Upload</th>
+                  <th className="p-3 sm:p-3.5 font-bold whitespace-nowrap">Final Drive Link</th>
+                  <th className="p-3 sm:p-3.5 font-bold whitespace-nowrap">Customer Proof</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-900 text-zinc-300 font-sans">
@@ -12570,22 +12658,40 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                             })()}
                           </td>
                           {/* Final Drive Link */}
-                          <td className="p-3">
-                            {hasFinalDriveLink ? (
-                              <a
-                                href={finalDriveLinkStr.startsWith('http') ? finalDriveLinkStr : `https://${finalDriveLinkStr}`}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                referrerPolicy="no-referrer"
-                                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-indigo-500/10 border border-indigo-500/20 text-indigo-400 hover:text-indigo-300 font-bold text-xs transition-colors cursor-pointer"
-                                title={finalDriveLinkStr}
-                              >
-                                <span>🔗 Open Link</span>
-                                <ExternalLink className="w-3.5 h-3.5" />
-                              </a>
-                            ) : (
-                              <span className="text-zinc-500 italic text-xs font-mono">Pending Upload</span>
-                            )}
+                          <td className="p-3 whitespace-nowrap">
+                            {(() => {
+                              if (!hasFinalDriveLink) {
+                                return <span className="text-zinc-500 italic text-xs font-mono">Pending Upload</span>;
+                              }
+                              const candidateHref = finalDriveLinkStr.startsWith('http://') || finalDriveLinkStr.startsWith('https://')
+                                ? finalDriveLinkStr
+                                : `https://${finalDriveLinkStr}`;
+                              let safeHref = '';
+                              try {
+                                const parsed = new URL(candidateHref);
+                                if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+                                  safeHref = parsed.toString();
+                                }
+                              } catch {
+                                safeHref = '';
+                              }
+                              if (!safeHref) {
+                                return <span className="text-zinc-500 italic text-xs font-mono">Pending Upload</span>;
+                              }
+                              return (
+                                <a
+                                  href={safeHref}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  referrerPolicy="no-referrer"
+                                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-indigo-500/10 border border-indigo-500/20 text-indigo-400 hover:text-indigo-300 font-bold text-xs transition-colors cursor-pointer whitespace-nowrap"
+                                  title={finalDriveLinkStr}
+                                >
+                                  <span>🔗 Open Link</span>
+                                  <ExternalLink className="w-3.5 h-3.5" />
+                                </a>
+                              );
+                            })()}
                           </td>
                           <td className="p-3 whitespace-nowrap">
                             {!proof.hasProof ? (
@@ -12610,19 +12716,41 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                                 <span>View Image</span>
                               </button>
                             ) : proof.linkUrl ? (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  if (proof.linkUrl) {
-                                    window.open(proof.linkUrl, '_blank', 'noopener,noreferrer');
+                              (() => {
+                                const candidateProofUrl = proof.linkUrl.startsWith('http://') || proof.linkUrl.startsWith('https://')
+                                  ? proof.linkUrl
+                                  : `https://${proof.linkUrl}`;
+                                let safeProofHref = '';
+                                try {
+                                  const parsed = new URL(candidateProofUrl);
+                                  if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+                                    safeProofHref = parsed.toString();
                                   }
-                                }}
-                                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-purple-500/10 hover:bg-purple-500/20 text-purple-400 border border-purple-500/25 font-bold font-mono text-xs transition-colors cursor-pointer shadow-sm hover:scale-[1.02] active:scale-[0.98] whitespace-nowrap"
-                                title="View Proof"
-                              >
-                                <CheckCircle2 className="w-3.5 h-3.5" />
-                                <span>View Proof</span>
-                              </button>
+                                } catch {
+                                  safeProofHref = '';
+                                }
+                                if (!safeProofHref) {
+                                  return (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-zinc-900 text-zinc-500 border border-zinc-800 text-[11px] font-mono">
+                                      <Clock className="w-3 h-3 text-zinc-600" />
+                                      <span>Pending</span>
+                                    </span>
+                                  );
+                                }
+                                return (
+                                  <a
+                                    href={safeProofHref}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    referrerPolicy="no-referrer"
+                                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-purple-500/10 hover:bg-purple-500/20 text-purple-400 border border-purple-500/25 font-bold font-mono text-xs transition-colors cursor-pointer shadow-sm hover:scale-[1.02] active:scale-[0.98] whitespace-nowrap"
+                                    title="View Proof"
+                                  >
+                                    <CheckCircle2 className="w-3.5 h-3.5" />
+                                    <span>View Proof</span>
+                                  </a>
+                                );
+                              })()
                             ) : (
                               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-zinc-900 text-zinc-500 border border-zinc-800 text-[11px] font-mono">
                                 <Clock className="w-3 h-3 text-zinc-600" />

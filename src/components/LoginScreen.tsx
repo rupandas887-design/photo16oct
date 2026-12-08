@@ -222,6 +222,17 @@ export const LoginScreen: React.FC = () => {
   useEffect(() => {
     setDbStatus('connected');
     setDbErrorReason('Ready');
+
+    // Pre-warm server directory & gzipped dashboard dataset while user types credentials
+    fetch('/api/auth/prewarm', { method: 'POST', credentials: 'include' }).catch(() => {});
+
+    // Preload staff dashboard chunks in idle time so post-login mount is instant
+    const preloadTimer = window.setTimeout(() => {
+      import('./ProductionStaffModule').catch(() => {});
+      import('./StaffModule').catch(() => {});
+    }, 150);
+
+    return () => window.clearTimeout(preloadTimer);
   }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {

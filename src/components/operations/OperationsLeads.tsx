@@ -74,6 +74,29 @@ const isPureUrlOrLocationLink = (str: any): boolean => {
   );
 };
 
+const toSafeExternalFootageHref = (rawLink?: string | null): string | null => {
+  if (!rawLink || typeof rawLink !== 'string') return null;
+  const trimmed = rawLink.trim();
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  if (
+    lower.startsWith('javascript:') ||
+    lower.startsWith('data:') ||
+    lower.startsWith('vbscript:') ||
+    lower.startsWith('file:')
+  ) {
+    return null;
+  }
+  if (lower.startsWith('http://') || lower.startsWith('https://')) {
+    return trimmed;
+  }
+  // If user entered a bare domain/path (e.g. drive.google.com/...), open safely via https://; if another scheme (e.g. s3://), return null so UI displays plain text safely
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+    return null;
+  }
+  return `https://${trimmed}`;
+};
+
 const getCleanVenueAddress = (val: any): string => {
   if (!val || typeof val !== 'string') return '';
   let text = val.trim();
@@ -1591,17 +1614,18 @@ export const OperationsLeads: React.FC = () => {
   const getStaffTaskStatus = (orderId: string, eventId: string | undefined, eventIndex: number, staffName: string, ord: Order, assignmentId?: string, staffRole?: string): string => {
     if (!staffName) return 'Pending';
     const nameLower = staffName.trim().toLowerCase();
+    const cleanTargetRole = staffRole ? staffRole.replace(/[\uFEFF]+/g, '').trim().toLowerCase() : '';
     
     // 1. Direct assignment match by assignment_id if available
     let sa = assignmentId ? staffAssignments?.find(s => s.assignment_id === assignmentId) : undefined;
     
-    // 2. Match by order_id + staff_name + event_id + staff_role
+    // 2. Match by order_id + staff_name + event_id + staff_role (stripping BOM padding)
     if (!sa) {
       sa = staffAssignments?.find(s => 
         (s.order_id === orderId || s.order_id === ord.lead_id) && 
         s.staff_name?.trim().toLowerCase() === nameLower &&
         (eventId && s.event_id ? (s.event_id === eventId || (s.event_id === `ev_${eventIndex}`)) : (!eventId || eventId === 'gen' || !s.event_id)) &&
-        (!staffRole || s.staff_role?.trim().toLowerCase() === staffRole.trim().toLowerCase())
+        (!cleanTargetRole || (s.staff_role || '').replace(/[\uFEFF]+/g, '').trim().toLowerCase() === cleanTargetRole)
       );
     }
 
@@ -1613,7 +1637,19 @@ export const OperationsLeads: React.FC = () => {
       );
     }
 
-    // 4. Check leadEquipmentHistory for live status proof/handover strictly isolated to this event
+    let saCandidateStatus = '';
+    if (sa) {
+      if (sa.task_status) {
+        saCandidateStatus = sa.task_status;
+      } else if (sa.assignment_status && !['Assigned', 'Unassigned'].includes(sa.assignment_status)) {
+        saCandidateStatus = sa.assignment_status;
+      }
+      if (sa.assignment_status === 'Completed' && getStageRank(saCandidateStatus) < getStageRank('Footage Handover')) {
+        saCandidateStatus = 'Footage Handover';
+      }
+    }
+
+    // 4. Check leadEquipmentHistory for live status proof/handover strictly isolated to this event/assignment
     const matchingHist = leadEquipmentHistory?.filter(h => {
       if (h.order_id !== orderId && (!ord.lead_id || h.lead_id !== ord.lead_id)) return false;
       const retBy = (h.returned_by || '').trim().toLowerCase();
@@ -1632,27 +1668,35 @@ export const OperationsLeads: React.FC = () => {
         return false;
       }
       return true;
-    }).sort((a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime())[0];
+    }).sort((a, b) => new Date(b.returned_at || b.created_at || 0).getTime() - new Date(a.returned_at || a.created_at || 0).getTime())[0];
 
+    let histCandidateStatus = '';
     if (matchingHist) {
       let histStatus = matchingHist.equipment_status;
       try {
         const parsed = JSON.parse(matchingHist.remarks || '{}');
         if (parsed.current_status) histStatus = parsed.current_status;
       } catch(e) {}
+      if (
+        histStatus === 'Equipment Handover' ||
+        histStatus === 'Equipment Handover Completed' ||
+        histStatus === 'Footage Handover Completed' ||
+        histStatus === 'Equipment Not Handover'
+      ) {
+        histStatus = 'Footage Handover';
+      }
       if (histStatus && ['Completed', 'Event Completed', 'Event Ended', 'Event Started', 'Footage Handover', 'Verified Footage'].includes(histStatus)) {
-        return histStatus;
+        histCandidateStatus = histStatus;
       }
     }
 
-    if (sa) {
-      if (sa.task_status) {
-        return sa.task_status;
-      }
-      if (sa.assignment_status && !['Assigned', 'Unassigned'].includes(sa.assignment_status)) {
-        return sa.assignment_status;
-      }
+    if (saCandidateStatus && histCandidateStatus) {
+      return getStageRank(histCandidateStatus) > getStageRank(saCandidateStatus)
+        ? histCandidateStatus
+        : saCandidateStatus;
     }
+    if (saCandidateStatus) return saCandidateStatus;
+    if (histCandidateStatus) return histCandidateStatus;
 
     return 'Pending';
   };
@@ -2296,13 +2340,15 @@ export const OperationsLeads: React.FC = () => {
 
         // 1. Match each sales slot to an assignment
         taskSlotRoles.forEach(slot => {
+          const cleanSlotRole = slot.roleName.replace(/[\uFEFF]+/g, '').trim().toLowerCase();
           let matchedSa = evOrderAssignments.find(sa => {
             const saId = sa.assignment_id || sa.id;
             if (usedSaIds.has(saId)) return false;
+            const cleanSaRole = (sa.staff_role || '').replace(/[\uFEFF]+/g, '').trim().toLowerCase();
             return (
               sa.task_id === slot.taskId ||
               sa.assignment_id === slot.assignId ||
-              ((sa.staff_role || '').trim().toLowerCase() === slot.roleName.toLowerCase() && Number(sa.slot_number || 1) === slot.slotNumber)
+              (cleanSaRole === cleanSlotRole && Number(sa.slot_number || 1) === slot.slotNumber)
             );
           });
 
@@ -2310,8 +2356,9 @@ export const OperationsLeads: React.FC = () => {
             matchedSa = evOrderAssignments.find(sa => {
               const saId = sa.assignment_id || sa.id;
               if (usedSaIds.has(saId)) return false;
+              const cleanSaRole = (sa.staff_role || '').replace(/[\uFEFF]+/g, '').trim().toLowerCase();
               return (
-                (sa.staff_role || '').trim().toLowerCase() === slot.roleName.toLowerCase() &&
+                cleanSaRole === cleanSlotRole &&
                 (sa.slot_number === undefined || sa.slot_number === null || Number(sa.slot_number) === 1)
               );
             });
@@ -3199,6 +3246,11 @@ export const OperationsLeads: React.FC = () => {
                const stRole = cleanRole + getEventRolePadding(evIdx, stSlotNum);
                const stAssignId = st.assignment_id || (st.id && !st.id.startsWith('slot_') ? st.id : generateDeterministicAssignmentId(assigningOrderId, evId, cleanRole, stSlotNum));
                const stTaskId = st.task_id || generateDeterministicTaskId(assigningOrderId, evId, cleanRole, stSlotNum);
+               const prevSaForSlot = (staffAssignments || []).find(sa =>
+                 sa &&
+                 sa.order_id === assigningOrderId &&
+                 (sa.assignment_id === stAssignId || (sa.task_id && sa.task_id === stTaskId))
+               );
                allAssignedStaff.push({
                  assignment_id: stAssignId,
                  task_id: stTaskId,
@@ -3211,8 +3263,8 @@ export const OperationsLeads: React.FC = () => {
                  equipment: st.equipment || [],
                  event_id: evId,
                  event_name: evName || st.event_name || '',
-                 task_status: st.task_status || 'Pending',
-                 assignment_status: st.assignment_status || 'Assigned'
+                 task_status: prevSaForSlot?.task_status || st.task_status || undefined,
+                 assignment_status: prevSaForSlot?.assignment_status || st.assignment_status || 'Assigned'
                });
             }
           });
@@ -4218,18 +4270,22 @@ export const OperationsLeads: React.FC = () => {
                                   setIsSaving(false);
                                 }
                               } else if (newStatus === 'Footage Handover Verified' || newStatus === 'Raw Footage Received') {
-                                const staffAssignmentsForOrder = staffAssignments?.filter(sa => sa.order_id === ord.order_id && sa.assignment_status !== 'Cancelled') || [];
-                                const allCompleted = staffAssignmentsForOrder.length > 0 && staffAssignmentsForOrder.every(sa => sa.assignment_status === 'Event Completed' || (sa as any).task_status === 'Event Completed');
+                                const staffAssignmentsForOrder = staffAssignments?.filter(sa => sa.order_id === ord.order_id && sa.assignment_status !== 'Cancelled' && sa.assignment_status !== 'Rejected') || [];
+                                const allCompleted = staffAssignmentsForOrder.length > 0 && staffAssignmentsForOrder.every(sa =>
+                                  getStageRank((sa as any).task_status || sa.assignment_status) >= 2 ||
+                                  sa.assignment_status === 'Completed' ||
+                                  sa.assignment_status === 'Event Completed'
+                                );
                                 if (!allCompleted) {
                                   alert('Operation staff have not completed the event yet.');
                                   e.target.value = '';
                                   return;
                                 }
                                 setReceivingFootageOrderId(ord.order_id);
-                                const existingRf = rawFootage?.find(f => f.order_id === ord.order_id);
+                                const existingConsolidatedRf = rawFootage?.find(f => !f.assignment_id && f.order_id === ord.order_id);
                                 const op = getOpDetails(ord.order_id);
                                 setFootageForm({
-                                  footage_link: op?.Raw_Footage_Drive_Link || op?.raw_footage_drive_link || ((existingRf && (existingRf.raw_received || existingRf.status === 'Received')) ? (existingRf.server_path || '') : ''),
+                                  footage_link: op?.Raw_Footage_Drive_Link || op?.raw_footage_drive_link || ((existingConsolidatedRf && (existingConsolidatedRf.raw_received || existingConsolidatedRf.status === 'Received')) ? (existingConsolidatedRf.server_path || '') : ''),
                                   storage_type: 'Google Drive',
                                   upload_notes: ''
                                 });
@@ -4264,8 +4320,8 @@ export const OperationsLeads: React.FC = () => {
                             {/* Staff updates status automatically, but if admin needs override */}
                             <option value="Event Cancelled">Event Cancelled</option>
                             
-                            {/* Footage Handover requires Event Completed stage first */}
-                            {currentStage === 'Event Completed' && (
+                            {/* Footage Handover verification available when staff completed handover */}
+                            {(currentStage === 'Footage Handover' || currentStage === 'Event Completed') && (
                               <option value="Footage Handover Verified">Verify Footage Handover</option>
                             )}
                           </select>
@@ -4286,25 +4342,22 @@ export const OperationsLeads: React.FC = () => {
                           const isVerifiedFootage = ['verified footage', 'footage handover verified', 'raw footage received', 'production handover', 'delivered', 'completed'].includes(stageNorm);
 
                           // Check if all assigned staff have uploaded raw footage links
-                          const orderStaffAssignments = (staffAssignments || []).filter(sa => sa.order_id === ord.order_id && sa.assignment_status !== 'Cancelled');
+                          const orderStaffAssignments = (staffAssignments || []).filter(sa => sa.order_id === ord.order_id && sa.assignment_status !== 'Cancelled' && sa.assignment_status !== 'Rejected');
                           let allStaffHaveFootage = false;
                           if (orderStaffAssignments.length > 0) {
                             allStaffHaveFootage = orderStaffAssignments.every(sa => {
-                              let link = sa.raw_footage_link || '';
-                              if (!link) {
-                                const hist = (leadEquipmentHistory || []).find(h => 
-                                  ((h.order_id && h.order_id === ord.order_id) || (ord.lead_id && h.lead_id === ord.lead_id)) &&
-                                  h.returned_by?.toLowerCase() === sa.staff_name.toLowerCase() &&
-                                  h.remarks
-                                );
-                                if (hist?.remarks) {
-                                  try {
-                                    const parsed = typeof hist.remarks === 'string' ? JSON.parse(hist.remarks) : hist.remarks;
-                                    link = parsed.raw_footage_link || link;
-                                  } catch (e) {}
-                                }
-                              }
-                              return !!(link && link.trim());
+                              const rfRes = getRawFootageData({
+                                assignmentId: sa.assignment_id,
+                                staffAssignment: sa,
+                                staffAssignments,
+                                rawFootage,
+                                leadEquipmentHistory,
+                                staffName: sa.staff_name,
+                                orderId: ord.order_id,
+                                eventId: sa.event_id
+                              });
+                              const link = rfRes.rawFootageLink || rfRes.link || '';
+                              return Boolean(link && link.trim());
                             });
                           }
 
@@ -4322,9 +4375,9 @@ export const OperationsLeads: React.FC = () => {
                           const handleFootageModal = () => {
                             setReceivingFootageOrderId(ord.order_id);
                             const op = getOpDetails(ord.order_id);
-                            const existingRf = rawFootage?.find(f => f.order_id === ord.order_id);
+                            const existingConsolidatedRf = rawFootage?.find(f => !f.assignment_id && f.order_id === ord.order_id);
                             setFootageForm({
-                              footage_link: op?.Raw_Footage_Drive_Link || op?.raw_footage_drive_link || ((existingRf && (existingRf.raw_received || existingRf.status === 'Received')) ? (existingRf.server_path || '') : ''),
+                              footage_link: op?.Raw_Footage_Drive_Link || op?.raw_footage_drive_link || ((existingConsolidatedRf && (existingConsolidatedRf.raw_received || existingConsolidatedRf.status === 'Received')) ? (existingConsolidatedRf.server_path || '') : ''),
                               storage_type: 'Google Drive',
                               upload_notes: ''
                             });
@@ -6115,20 +6168,27 @@ export const OperationsLeads: React.FC = () => {
                       <tbody className="divide-y divide-zinc-800/60">
                         {assignedCrewList.map((c, cIdx) => {
                           const hasLink = !!(c.raw_footage_link && c.raw_footage_link.trim());
+                          const safeHref = toSafeExternalFootageHref(c.raw_footage_link);
                           return (
                             <tr key={c.assignment_id || `${c.staff_name}_${cIdx}`} className="hover:bg-zinc-900/50">
                               <td className="py-2.5 px-3 font-bold text-white">{c.staff_name}</td>
                               <td className="py-2.5 px-3 text-zinc-300 font-mono text-[11px]">{c.staff_role}</td>
                               <td className="py-2.5 px-3">
                                 {hasLink ? (
-                                  <a
-                                    href={c.raw_footage_link}
-                                    target="_blank"
-                                    rel="noreferrer"
-                                    className="inline-flex items-center gap-1 text-purple-400 hover:text-purple-300 underline font-mono text-[11px]"
-                                  >
-                                    Open Drive Link ↗
-                                  </a>
+                                  safeHref ? (
+                                    <a
+                                      href={safeHref}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="inline-flex items-center gap-1 text-purple-400 hover:text-purple-300 underline font-mono text-[11px]"
+                                    >
+                                      Open Drive Link ↗
+                                    </a>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1 text-purple-300 font-mono text-[11px] break-all">
+                                      {c.raw_footage_link}
+                                    </span>
+                                  )
                                 ) : (
                                   <span className="text-amber-500/80 italic text-[11px]">Not Uploaded Yet</span>
                                 )}
@@ -6917,67 +6977,19 @@ export const OperationsLeads: React.FC = () => {
                                 if ((evEnd && getRecordMeta(evEnd).url) || evEndPhotoUrl) eventImageStatusText = '✅ Event End';
                                 else if ((evStart && getRecordMeta(evStart).url) || evStartPhotoUrl) eventImageStatusText = '✅ Event Start';
 
-                                // 4. Raw Footage Link
-                                 let rawFootageLink: string | null = null;
-                                if (rawFootage && rawFootage.length > 0) {
-                                  const rfMatch = rawFootage.find(rf => {
-                                    if (rf.order_id !== ord.order_id) return false;
-                                    if (member.assignment_id && rf.assignment_id && rf.assignment_id === member.assignment_id) return true;
-                                    if (memberEvId && memberEvId !== 'ev' && memberEvId !== 'gen' && rf.event_id && rf.event_id === memberEvId) {
-                                      const rfStaff = (rf.staff_name || rf.uploaded_by || '').trim().toLowerCase();
-                                      if (!rfStaff || rfStaff === normStaffName || rfStaff.includes(normStaffName) || normStaffName.includes(rfStaff)) return true;
-                                    }
-                                    return false;
-                                  });
-                                  if (rfMatch) {
-                                    rawFootageLink = rfMatch.server_path || rfMatch.drive_link || null;
-                                  }
-                                }
-                                if (!rawFootageLink && staffAssignments && staffAssignments.length > 0) {
-                                  const saMatch = staffAssignments.find(sa => {
-                                    if (sa.order_id !== ord.order_id) return false;
-                                    const saLink = sa.raw_footage_link || (sa as any).drive_link || (sa as any).raw_footage_location;
-                                    if (!saLink || !saLink.trim() || saLink.trim() === 'Pending') return false;
-                                    if (member.assignment_id && sa.assignment_id && sa.assignment_id === member.assignment_id) return true;
-                                    if (memberEvId && memberEvId !== 'ev' && memberEvId !== 'gen' && sa.event_id && sa.event_id === memberEvId) {
-                                      const stName = (sa.staff_name || "").trim().toLowerCase();
-                                      if (stName === normStaffName) return true;
-                                    }
-                                    return false;
-                                  });
-                                  if (saMatch) {
-                                    const saLink = saMatch.raw_footage_link || (saMatch as any).drive_link || (saMatch as any).raw_footage_location;
-                                    if (saLink && saLink.trim() && saLink.trim() !== 'Pending') {
-                                      rawFootageLink = saLink.trim();
-                                    }
-                                  }
-                                }
-
-                                if (!rawFootageLink && leadEquipmentHistory && leadEquipmentHistory.length > 0) {
-                                  const hMatch = leadEquipmentHistory.find(h => {
-                                    if (h.order_id !== ord.order_id) return false;
-                                    let parsed: any = {};
-                                    if (h.remarks) {
-                                      try { parsed = JSON.parse(h.remarks); } catch(e) {}
-                                    }
-                                    const rfLink = parsed.raw_footage_link || parsed.drive_link;
-                                    if (!rfLink) return false;
-                                    const hAssignmentId = parsed.assignment_id || h.assignment_id;
-                                    if (member.assignment_id && hAssignmentId && hAssignmentId === member.assignment_id) return true;
-                                    const hEventId = parsed.event_id || h.event_id;
-                                    if (memberEvId && memberEvId !== 'ev' && memberEvId !== 'gen' && hEventId === memberEvId) {
-                                      const retBy = (h.returned_by || parsed.staff_name || "").trim().toLowerCase();
-                                      if (!retBy || retBy === normStaffName) return true;
-                                    }
-                                    return false;
-                                  });
-                                  if (hMatch && hMatch.remarks) {
-                                    try {
-                                      const parsed = JSON.parse(hMatch.remarks);
-                                      rawFootageLink = parsed.raw_footage_link || parsed.drive_link || null;
-                                    } catch (e) {}
-                                  }
-                                }
+                                // 4. Raw Footage Link (unified latest-first resolution across raw_footage, staff_assignments, proofs, and handover history)
+                                const rfResolved = getRawFootageData({
+                                  assignmentId: member.assignment_id,
+                                  staffAssignment: saRecord,
+                                  staffAssignments,
+                                  rawFootage,
+                                  leadEquipmentHistory,
+                                  staffName: member.staff_name,
+                                  orderId: ord.order_id,
+                                  eventId: memberEvId
+                                });
+                                const rawFootageLink: string | null = rfResolved.rawFootageLink || rfResolved.link || null;
+                                const safeRawFootageHref = toSafeExternalFootageHref(rawFootageLink);
 
                                 const rfVerification = leadEquipmentHistory?.find(h =>
                                   h.order_id === ord.order_id &&
@@ -7061,14 +7073,20 @@ export const OperationsLeads: React.FC = () => {
                                     <td className="py-3 px-3.5 text-center whitespace-nowrap">
                                       {rawFootageLink ? (
                                         <div className="flex flex-col items-center gap-1.5">
-                                          <a
-                                            href={rawFootageLink.startsWith('http') ? rawFootageLink : `https://${rawFootageLink}`}
-                                            target="_blank"
-                                            rel="noopener noreferrer"
-                                            className="inline-flex items-center gap-1 text-indigo-400 hover:text-indigo-300 underline font-bold text-xs font-mono"
-                                          >
-                                            ✅ Uploaded ↗
-                                          </a>
+                                          {safeRawFootageHref ? (
+                                            <a
+                                              href={safeRawFootageHref}
+                                              target="_blank"
+                                              rel="noopener noreferrer"
+                                              className="inline-flex items-center gap-1 text-indigo-400 hover:text-indigo-300 underline font-bold text-xs font-mono"
+                                            >
+                                              ✅ Uploaded ↗
+                                            </a>
+                                          ) : (
+                                            <span className="inline-flex items-center gap-1 text-indigo-300 font-bold text-xs font-mono">
+                                              ✅ {rawFootageLink}
+                                            </span>
+                                          )}
                                           <div className="flex items-center gap-2">
                                              {verificationStatus === "Verified" && (
                                                <span className="text-[10px] font-bold text-emerald-400 bg-emerald-500/10 px-2 py-0.5 rounded border border-emerald-500/20">✅ Verified</span>

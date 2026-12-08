@@ -396,24 +396,30 @@ export const ProductionEventManager: React.FC = () => {
 
     handleProductionDOMUpdates();
 
+    let rafId: number | null = null;
+    const scheduleProductionDOMUpdates = () => {
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        handleProductionDOMUpdates();
+      });
+    };
+
     const observer = new MutationObserver(() => {
-      handleProductionDOMUpdates();
+      scheduleProductionDOMUpdates();
     });
 
     observer.observe(document.body, {
       childList: true,
       subtree: true,
-      attributes: true,
-      attributeFilter: ['style', 'class'],
     });
 
-    window.addEventListener('resize', handleProductionDOMUpdates);
-    window.addEventListener('scroll', handleProductionDOMUpdates, { capture: true, passive: true });
+    window.addEventListener('resize', scheduleProductionDOMUpdates);
 
     return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
       observer.disconnect();
-      window.removeEventListener('resize', handleProductionDOMUpdates);
-      window.removeEventListener('scroll', handleProductionDOMUpdates, { capture: true });
+      window.removeEventListener('resize', scheduleProductionDOMUpdates);
     };
   }, [leads, orders, production, rawFootage]);
 

@@ -718,7 +718,7 @@ export const StaffModule: React.FC = () => {
   const staffName = staffMember?.name || currentUser?.name || 'Staff';
   const staffMobile = staffMember?.mobile || currentUser?.mobile || '';
 
-  // Helper to strictly resolve raw footage link by exact assignment_id from raw_footage.server_path
+  // Helper to reliably resolve raw footage link for this staff assignment across raw_footage, staff_assignments, and handover history
   const resolveRawFootageLink = (
     orderId: string,
     assignmentId: string | null | undefined,
@@ -726,12 +726,80 @@ export const StaffModule: React.FC = () => {
     eventName: string | null | undefined,
     directRawLink?: string | null
   ): string => {
+    const cleanCandidate = (val?: string | null): string => {
+      const s = typeof val === 'string' ? val.trim() : '';
+      return s && s.toLowerCase() !== 'pending' && s.toLowerCase() !== 'null' && s.toLowerCase() !== 'undefined' ? s : '';
+    };
+    const normStaffLower = (staffName || '').trim().toLowerCase();
+
+    // 1. Latest raw_footage row matching exact assignment_id
     if (assignmentId && rawFootage && rawFootage.length > 0) {
-      const match = rawFootage.find(r => r.assignment_id === assignmentId);
-      if (match) {
-        return match.server_path || '';
+      const matches = rawFootage
+        .filter(r => r && r.assignment_id === assignmentId && cleanCandidate(r.server_path || r.drive_link))
+        .sort((a, b) => new Date(b.uploaded_date || 0).getTime() - new Date(a.uploaded_date || 0).getTime());
+      if (matches.length > 0) {
+        return cleanCandidate(matches[0].server_path || matches[0].drive_link);
       }
     }
+
+    // 2. Direct raw_footage_link saved on staff_assignments (or proofs)
+    const cleanDirect = cleanCandidate(directRawLink);
+    if (cleanDirect) {
+      return cleanDirect;
+    }
+
+    // 3. Fallback raw_footage row for same order + event uploaded by this exact staff member (when assignment_id was blank)
+    if (orderId && rawFootage && rawFootage.length > 0 && normStaffLower) {
+      const fallbackMatches = rawFootage
+        .filter(r => {
+          if (!r || r.order_id !== orderId || r.assignment_id) return false;
+          const upBy = (r.uploaded_by || '').trim().toLowerCase();
+          if (!upBy || upBy !== normStaffLower) return false;
+          if (eventId && eventId !== 'gen' && eventId !== 'ev' && r.event_id && r.event_id !== eventId) return false;
+          return Boolean(cleanCandidate(r.server_path || r.drive_link));
+        })
+        .sort((a, b) => new Date(b.uploaded_date || 0).getTime() - new Date(a.uploaded_date || 0).getTime());
+      if (fallbackMatches.length > 0) {
+        return cleanCandidate(fallbackMatches[0].server_path || fallbackMatches[0].drive_link);
+      }
+    }
+
+    // 4. Fallback to leadEquipmentHistory remarks for this exact assignment / staff / event
+    if (leadEquipmentHistory && leadEquipmentHistory.length > 0) {
+      const histMatches = leadEquipmentHistory
+        .filter(h => {
+          if (!h || !h.remarks) return false;
+          let parsed: any = {};
+          try {
+            parsed = typeof h.remarks === 'string' ? JSON.parse(h.remarks) : h.remarks;
+          } catch (_) {
+            return false;
+          }
+          const link = cleanCandidate(parsed?.raw_footage_link || parsed?.drive_link);
+          if (!link) return false;
+          const hAsg = parsed?.assignment_id || (h as any).assignment_id || '';
+          if (assignmentId && hAsg) {
+            return hAsg === assignmentId;
+          }
+          if (h.order_id !== orderId && parsed?.order_id !== orderId) return false;
+          const retBy = (h.returned_by || parsed?.staff_name || parsed?.uploaded_by || '').trim().toLowerCase();
+          if (normStaffLower && retBy && retBy !== normStaffLower) return false;
+          const hEv = parsed?.event_id || (h as any).event_id || '';
+          if (eventId && eventId !== 'gen' && eventId !== 'ev' && hEv && hEv !== 'gen' && hEv !== 'ev' && hEv !== eventId) {
+            return false;
+          }
+          return true;
+        })
+        .sort((a, b) => new Date(b.returned_at || (b as any).created_at || 0).getTime() - new Date(a.returned_at || (a as any).created_at || 0).getTime());
+      if (histMatches.length > 0) {
+        try {
+          const parsed = typeof histMatches[0].remarks === 'string' ? JSON.parse(histMatches[0].remarks) : histMatches[0].remarks;
+          const link = cleanCandidate(parsed?.raw_footage_link || parsed?.drive_link);
+          if (link) return link;
+        } catch (_) {}
+      }
+    }
+
     return '';
   };
 
@@ -768,25 +836,40 @@ export const StaffModule: React.FC = () => {
 
     const newStatuses: Record<string, string> = {};
     const newProofs: Record<string, EventProofData> = {};
+    const setProgressiveStatus = (key: string, candidate: string) => {
+      if (!key || !candidate) return;
+      const prevVal = newStatuses[key];
+      if (!prevVal || getStageRank(candidate) >= getStageRank(prevVal)) {
+        newStatuses[key] = candidate;
+      }
+    };
 
     // 1. Restore staff task status from staffAssignments
     if (staffAssignments && staffAssignments.length > 0) {
       staffAssignments.forEach(sa => {
-        if (sa.staff_name && sa.staff_name.toLowerCase() === staffName.toLowerCase()) {
-          const statusVal = (sa as any).task_status || sa.assignment_status;
+        if (sa.staff_name && sa.staff_name.trim().toLowerCase() === staffName.trim().toLowerCase()) {
+          let statusVal = (sa as any).task_status || sa.assignment_status;
+          if ((!statusVal || statusVal === 'Assigned' || statusVal === 'Pending') && sa.assignment_status === 'Completed') {
+            statusVal = 'Footage Handover';
+          }
           if (statusVal && statusVal !== 'Assigned') {
-            const normName = staffName.toLowerCase();
+            const normName = staffName.trim().toLowerCase();
+            const cleanRole = (sa.staff_role || '').replace(/[\uFEFF]+/g, '').trim().toLowerCase();
             if (sa.assignment_id) {
-              newStatuses[`${sa.order_id}_${sa.assignment_id}_${normName}`] = statusVal;
+              setProgressiveStatus(`${sa.order_id}_${sa.assignment_id}_${normName}`, statusVal);
+              if (sa.event_id) {
+                setProgressiveStatus(`${sa.order_id}_${sa.assignment_id}_${sa.event_id}_${normName}`, statusVal);
+              }
+              setProgressiveStatus(`${sa.order_id}_${sa.assignment_id}_gen_${normName}`, statusVal);
             }
             if (sa.event_id) {
-              newStatuses[`${sa.order_id}_${sa.event_id}_${normName}`] = statusVal;
+              setProgressiveStatus(`${sa.order_id}_${sa.event_id}_${normName}`, statusVal);
             }
-            if (sa.event_id && sa.staff_role) {
-              newStatuses[`${sa.order_id}_${sa.event_id}_${sa.staff_role.toLowerCase()}_${normName}`] = statusVal;
+            if (sa.event_id && cleanRole) {
+              setProgressiveStatus(`${sa.order_id}_${sa.event_id}_${cleanRole}_${normName}`, statusVal);
             }
             if (!sa.event_id && !sa.assignment_id) {
-              newStatuses[`${sa.order_id}_gen_${normName}`] = statusVal;
+              setProgressiveStatus(`${sa.order_id}_gen_${normName}`, statusVal);
             }
           }
         }
@@ -797,7 +880,7 @@ export const StaffModule: React.FC = () => {
     if (leadEquipmentHistory && leadEquipmentHistory.length > 0) {
       // Sort history to process older ones first, then newer ones can override status
       const sortedHistory = [...leadEquipmentHistory].sort((a, b) => 
-        new Date(a.returned_at || 0).getTime() - new Date(b.returned_at || 0).getTime()
+        new Date(a.returned_at || (a as any).created_at || 0).getTime() - new Date(b.returned_at || (b as any).created_at || 0).getTime()
       );
       
       sortedHistory.forEach(leh => {
@@ -817,12 +900,13 @@ export const StaffModule: React.FC = () => {
                                   (recordStaffId && currentStaffId && recordStaffId === currentStaffId);
 
         if (isForCurrentStaff) {
-          let eventId = 'gen';
+          let eventId = (leh as any).event_id || 'gen';
           let photoUrl = (leh as any).photo_url || '';
           let assetId = (leh as any).asset_id || '';
           let parsedStatus = '';
-          let parsedAssignmentId = parsed.assignment_id || '';
-          let parsedRole = parsed.staff_role || '';
+          let parsedAssignmentId = parsed.assignment_id || (leh as any).assignment_id || '';
+          let parsedRole = (parsed.staff_role || '').replace(/[\uFEFF]+/g, '').trim();
+          const canonicalOrdId = (parsedAssignmentId && staffAssignments?.find(s => s.assignment_id === parsedAssignmentId)?.order_id) || leh.order_id || parsed.order_id || '';
           
           if (parsed.photo_url) photoUrl = parsed.photo_url;
           if (parsed.asset_id) assetId = parsed.asset_id;
@@ -830,32 +914,47 @@ export const StaffModule: React.FC = () => {
           if (parsed.current_status) parsedStatus = parsed.current_status;
           
           const keysToUpdate: string[] = [];
-          if (parsedAssignmentId) {
-            keysToUpdate.push(`${leh.order_id}_${parsedAssignmentId}_${currentStaffNorm}`);
-          } else if (eventId && parsedRole) {
-            keysToUpdate.push(`${leh.order_id}_${eventId}_${parsedRole.toLowerCase()}_${currentStaffNorm}`);
-          } else if (eventId) {
-            keysToUpdate.push(`${leh.order_id}_${eventId}_${currentStaffNorm}`);
+          if (parsedAssignmentId && canonicalOrdId) {
+            keysToUpdate.push(`${canonicalOrdId}_${parsedAssignmentId}_${currentStaffNorm}`);
+            if (eventId) {
+              keysToUpdate.push(`${canonicalOrdId}_${parsedAssignmentId}_${eventId}_${currentStaffNorm}`);
+            }
+            if (leh.order_id && leh.order_id !== canonicalOrdId) {
+              keysToUpdate.push(`${leh.order_id}_${parsedAssignmentId}_${currentStaffNorm}`);
+              if (eventId) keysToUpdate.push(`${leh.order_id}_${parsedAssignmentId}_${eventId}_${currentStaffNorm}`);
+            }
+          } else if (eventId && parsedRole && canonicalOrdId) {
+            keysToUpdate.push(`${canonicalOrdId}_${eventId}_${parsedRole.toLowerCase()}_${currentStaffNorm}`);
+          } else if (eventId && canonicalOrdId) {
+            keysToUpdate.push(`${canonicalOrdId}_${eventId}_${currentStaffNorm}`);
           }
 
           let effStatus = parsedStatus;
           if (!effStatus || effStatus === 'Assigned Crew') {
             if (leh.equipment_status === 'Event Started') effStatus = 'Event Started';
             else if (leh.equipment_status === 'Event Complete') effStatus = 'Event Ended';
-            else if (leh.equipment_status === 'Equipment Handover') effStatus = 'Footage Handover';
+            else if (
+              leh.equipment_status === 'Equipment Handover' ||
+              leh.equipment_status === 'Equipment Handover Completed' ||
+              leh.equipment_status === 'Footage Handover Completed' ||
+              leh.equipment_status === 'Equipment Not Handover'
+            ) {
+              effStatus = 'Footage Handover';
+            } else if (leh.equipment_status === 'Verified Footage') {
+              effStatus = 'Verified Footage';
+            }
           }
 
           keysToUpdate.forEach(key => {
-            // Status restoration: If effStatus exists, override status for this key
             if (effStatus && effStatus !== 'Assigned Crew') {
-               newStatuses[key] = effStatus;
+              setProgressiveStatus(key, effStatus);
             }
 
             if (photoUrl) {
               const stage = leh.equipment_status;
               const proofField = stage === 'Equipment Received' ? 'equipmentReceivedProofs' :
                                  stage === 'Event Start' || stage === 'Event Started' ? 'eventStartProofs' :
-                                 stage === 'Equipment Handover' ? 'equipmentHandoverProofs' :
+                                 stage === 'Equipment Handover' || stage === 'Equipment Handover Completed' ? 'equipmentHandoverProofs' :
                                  stage === 'Event Complete' || stage === 'Event Ended' ? 'completeProofs' : 'startProofs';
               
               const existing = newProofs[key] || {};
@@ -882,9 +981,14 @@ export const StaffModule: React.FC = () => {
       });
     }
 
-    // Merge with local storage state
+    // Merge with local storage state without letting lower-ranked statuses downgrade completed statuses
     setStaffStatuses(prev => {
-       const merged = { ...prev, ...newStatuses };
+       const merged: Record<string, string> = { ...prev };
+       for (const [k, v] of Object.entries(newStatuses)) {
+         if (!merged[k] || getStageRank(v) >= getStageRank(merged[k])) {
+           merged[k] = v;
+         }
+       }
        localStorage.setItem('staff_event_statuses_v2', JSON.stringify(merged));
        return merged;
     });
@@ -1106,7 +1210,7 @@ export const StaffModule: React.FC = () => {
       return false;
     };
 
-    // Gather all distinct order / lead contexts
+    // Gather all distinct order / lead contexts without creating synthetic OR-<lead> aliases when a real order_id exists
     const orderMap = new Map<string, { order?: Order; lead?: Lead; op?: Operation }>();
 
     (orders || []).forEach(o => {
@@ -1118,7 +1222,15 @@ export const StaffModule: React.FC = () => {
 
     (leads || []).forEach(l => {
       const matchingOrd = (orders || []).find(o => o.lead_id === l.lead_id);
-      const oId = matchingOrd?.order_id || `OR-${l.lead_id.replace(/^LD-?/, '')}`;
+      const matchingSaOrderId = !matchingOrd
+        ? (staffAssignments || []).find(sa =>
+            sa &&
+            sa.lead_id === l.lead_id &&
+            sa.order_id &&
+            !String(sa.order_id).startsWith('OR-')
+          )?.order_id
+        : undefined;
+      const oId = matchingOrd?.order_id || matchingSaOrderId || `OR-${l.lead_id.replace(/^LD-?/, '')}`;
       if (!orderMap.has(oId)) {
         const op = (operations || []).find(op => op.order_id === oId || op.order_id === l.lead_id);
         orderMap.set(oId, { order: matchingOrd, lead: l, op });
@@ -1137,6 +1249,121 @@ export const StaffModule: React.FC = () => {
       }
     });
 
+    // Authoritative status resolver combining DB staff_assignments, raw_footage handover records, lead_equipment_history, and optimistic staffStatuses
+    const resolveAuthoritativeStaffTaskStatus = (
+      saObj: any,
+      orderIdStr: string,
+      leadIdStr: string,
+      evIdStr: string,
+      assignmentIdStr: string,
+      uniqueKeyStr: string,
+      cleanRoleStr: string,
+      resolvedRawLinkStr: string,
+      fallbackStatus?: string
+    ): string => {
+      let bestStatus = saObj?.task_status || fallbackStatus || 'Assigned Crew';
+      if (
+        saObj?.assignment_status === 'Completed' &&
+        getStageRank(bestStatus) < getStageRank('Footage Handover')
+      ) {
+        bestStatus = 'Footage Handover';
+      }
+
+      const considerCandidate = (candidate?: string | null) => {
+        if (!candidate || typeof candidate !== 'string') return;
+        const c = candidate.trim();
+        if (!c) return;
+        if (getStageRank(c) > getStageRank(bestStatus)) {
+          bestStatus = c;
+        }
+      };
+
+      // Check raw_footage + handover metadata on this exact assignment
+      if (resolvedRawLinkStr && saObj) {
+        let saProofsObj: any = {};
+        if (saObj.proofs) {
+          try {
+            saProofsObj = typeof saObj.proofs === 'string' ? JSON.parse(saObj.proofs) : saObj.proofs;
+          } catch (_) {}
+        }
+        const hasHandoverMeta = Boolean(
+          saObj.raw_footage_link ||
+          saObj.equipment_handover_to ||
+          saObj.equipment_handover_photo ||
+          saProofsObj?.raw_footage_link ||
+          saProofsObj?.equipment_handover_time ||
+          saProofsObj?.equipment_handover_photo ||
+          (assignmentIdStr && rawFootage?.some(rf => rf && rf.assignment_id === assignmentIdStr && (rf.raw_received || rf.status === 'Received') && (rf.server_path || rf.drive_link)))
+        );
+        if (hasHandoverMeta) {
+          considerCandidate('Footage Handover');
+        }
+      }
+
+      // Check leadEquipmentHistory for this exact assignment/staff/event
+      if (leadEquipmentHistory && leadEquipmentHistory.length > 0) {
+        leadEquipmentHistory.forEach(h => {
+          if (!h) return;
+          let parsed: any = {};
+          if (h.remarks) {
+            try {
+              parsed = typeof h.remarks === 'string' ? JSON.parse(h.remarks) : h.remarks;
+            } catch (_) {}
+          }
+          const hAsg = parsed?.assignment_id || (h as any).assignment_id || '';
+          if (assignmentIdStr && hAsg) {
+            if (hAsg !== assignmentIdStr) return;
+          } else {
+            if (h.order_id !== orderIdStr && parsed?.order_id !== orderIdStr && (!leadIdStr || h.lead_id !== leadIdStr)) return;
+            const recStaff = (h.returned_by || parsed?.staff_name || parsed?.uploaded_by || '').trim().toLowerCase();
+            if (!recStaff || recStaff !== normStaff) return;
+            const hEv = parsed?.event_id || (h as any).event_id || '';
+            if (evIdStr && evIdStr !== 'gen' && evIdStr !== 'ev' && hEv && hEv !== 'gen' && hEv !== 'ev' && hEv !== evIdStr) {
+              return;
+            }
+          }
+          if (parsed?.current_status) {
+            considerCandidate(parsed.current_status);
+          }
+          const eqSt = String(h.equipment_status || '').trim();
+          if (
+            eqSt === 'Equipment Handover' ||
+            eqSt === 'Equipment Handover Completed' ||
+            eqSt === 'Footage Handover Completed' ||
+            eqSt === 'Equipment Not Handover'
+          ) {
+            considerCandidate('Footage Handover');
+          } else if (eqSt === 'Verified Footage') {
+            considerCandidate('Verified Footage');
+          } else if (eqSt === 'Event Complete' || eqSt === 'Event Ended') {
+            considerCandidate('Event Ended');
+          } else if (eqSt === 'Event Start' || eqSt === 'Event Started') {
+            considerCandidate('Event Started');
+          }
+        });
+      }
+
+      // Check optimistic/local staffStatuses strictly isolated to this assignment/event/staff
+      const statusLookupKeys = [
+        uniqueKeyStr,
+        ...(assignmentIdStr ? [
+          `${orderIdStr}_${assignmentIdStr}_${evIdStr}_${normStaff}`,
+          `${orderIdStr}_${assignmentIdStr}_gen_${normStaff}`,
+          `${orderIdStr}_${assignmentIdStr}_${normStaff}`
+        ] : [
+          ...(cleanRoleStr ? [`${orderIdStr}_${evIdStr}_${cleanRoleStr.toLowerCase()}_${normStaff}`] : []),
+          `${orderIdStr}_${evIdStr}_${normStaff}`
+        ])
+      ];
+      for (const k of statusLookupKeys) {
+        if (staffStatuses[k]) {
+          considerCandidate(staffStatuses[k]);
+        }
+      }
+
+      return bestStatus;
+    };
+
     // Evaluate each order/lead strictly by event-level assignment
     orderMap.forEach(({ order, lead, op }, orderId) => {
       const leadId = lead?.lead_id || order?.lead_id || '';
@@ -1150,18 +1377,15 @@ export const StaffModule: React.FC = () => {
       if (orderEvents.length > 0) {
         // MULTIPLE or EXPLICIT EVENTS:
         // A logged-in Operations Staff member must see ONLY the events specifically assigned to that staff member.
-        // Do NOT show events assigned to other Operations Staff members.
-        // Do NOT show unassigned events.
-        // Do NOT show all events from the order.
         orderEvents.forEach((ev: any, evIdx: number) => {
           const evIdentifier = String(ev.id || ev.event_id || `evt_${evIdx}`);
           const evName = (ev.event_name || ev.custom_event_name || ev.event_type || '').trim();
           const evType = (ev.event_type || ev.custom_event_type || 'Event').trim();
 
-          // 1. Check in staffAssignments table for this exact event
-          const sa = (staffAssignments || []).find(s => {
+          // 1. Check in staffAssignments table for ALL slots assigned to this staff member on this exact event
+          const matchingSasForEvent = (staffAssignments || []).filter(s => {
             if (!s || s.assignment_status === 'Cancelled' || s.assignment_status === 'Rejected') return false;
-            if (s.order_id !== orderId && s.lead_id !== leadId) return false;
+            if (s.order_id !== orderId && (!leadId || s.lead_id !== leadId)) return false;
             if (!isStaffAssigned(s.staff_name, s.staff_id)) return false;
 
             if (s.event_id && evIdentifier) {
@@ -1180,124 +1404,164 @@ export const StaffModule: React.FC = () => {
             return false;
           });
 
-          // 2. Check in ev.assigned_staff_names / ev.assigned_staff_ids
+          // Check if this event has ANY active staff_assignments rows (for any staff) so legacy assigned_staff_names fallback is only used when no staff_assignments rows exist for this event/staff
+          const hasAnySaForThisStaffOnOrder = (staffAssignments || []).some(s =>
+            s &&
+            s.assignment_status !== 'Cancelled' &&
+            s.assignment_status !== 'Rejected' &&
+            (s.order_id === orderId || (leadId && s.lead_id === leadId)) &&
+            isStaffAssigned(s.staff_name, s.staff_id)
+          );
+
+          // 2. Check in ev.assigned_staff_names / ev.assigned_staff_ids (fallback only if no explicit staff_assignments rows exist for this staff on this event)
           const assignedNames = ev.assigned_staff_names
             ? ev.assigned_staff_names.split(',').map((n: string) => n.trim().toLowerCase())
             : [];
           const assignedIds = ev.assigned_staff_ids
             ? ev.assigned_staff_ids.split(',').map((id: string) => id.trim())
             : [];
-          const isDirectlyAssignedInEvent = assignedNames.some((n: string) => isStaffAssigned(n, null)) ||
-                                            assignedIds.some((id: string) => isStaffAssigned(null, id));
+          const isDirectlyAssignedInEvent = !hasAnySaForThisStaffOnOrder && (
+            assignedNames.some((n: string) => isStaffAssigned(n, null)) ||
+            assignedIds.some((id: string) => isStaffAssigned(null, id))
+          );
 
-          // 3. For strictly single-event orders only: check op fields
-          const isSingleEventOpMatch = orderEvents.length === 1 && op && (
+          // 3. For strictly single-event orders only: check op fields when no staff_assignments exist
+          const isSingleEventOpMatch = !hasAnySaForThisStaffOnOrder && orderEvents.length === 1 && op && (
             isStaffAssigned(op.photographer_assigned) ||
             isStaffAssigned(op.videographer_assigned) ||
             isStaffAssigned(op.drone_operator_assigned) ||
             isStaffAssigned(op.assistant_assigned)
           );
 
-          const isAssignedToThisStaff = Boolean(sa || isDirectlyAssignedInEvent || isSingleEventOpMatch);
+          const slotsToEvaluate: any[] = matchingSasForEvent.length > 0
+            ? matchingSasForEvent
+            : ((isDirectlyAssignedInEvent || isSingleEventOpMatch) ? [null] : []);
 
-          // If NOT assigned to this staff member, DO NOT DISPLAY
-          if (!isAssignedToThisStaff) {
+          if (slotsToEvaluate.length === 0) {
             return;
           }
 
-          const assignmentId = sa?.assignment_id || '';
-          if (assignmentId && processedAssignmentIds.has(assignmentId)) {
-            return;
-          }
+          slotsToEvaluate.forEach((sa: any) => {
+            const canonicalOrderId = sa?.order_id || orderId;
+            const assignmentId = sa?.assignment_id || '';
+            if (assignmentId && processedAssignmentIds.has(assignmentId)) {
+              return;
+            }
 
-          const staffObj = staff?.find(s => isStaffAssigned(s.name, s.staff_id || (s as any).id));
-          let assignedRole = staffObj ? staffObj.role : 'Crew Member';
-          if (sa?.staff_role) {
-            assignedRole = sa.staff_role;
-          } else if (orderEvents.length === 1 && op) {
-            if (isStaffAssigned(op.photographer_assigned)) assignedRole = 'Photographer';
-            else if (isStaffAssigned(op.videographer_assigned)) assignedRole = 'Videographer';
-            else if (isStaffAssigned(op.drone_operator_assigned)) assignedRole = 'Drone Operator';
-            else if (isStaffAssigned(op.assistant_assigned)) assignedRole = 'Assistant';
-          }
+            const staffObj = staff?.find(s => isStaffAssigned(s.name, s.staff_id || (s as any).id));
+            let assignedRole = staffObj ? staffObj.role : 'Crew Member';
+            if (sa?.staff_role) {
+              assignedRole = String(sa.staff_role).replace(/[\uFEFF]+/g, '').trim() || assignedRole;
+            } else if (orderEvents.length === 1 && op) {
+              if (isStaffAssigned(op.photographer_assigned)) assignedRole = 'Photographer';
+              else if (isStaffAssigned(op.videographer_assigned)) assignedRole = 'Videographer';
+              else if (isStaffAssigned(op.drone_operator_assigned)) assignedRole = 'Drone Operator';
+              else if (isStaffAssigned(op.assistant_assigned)) assignedRole = 'Assistant';
+            }
 
-          const staffIdx = assignedNames.findIndex((n: string) => isStaffAssigned(n, null));
-          const assignedEqItems = resolveAssignedEqListForStaff(staffName, sa, ev, staffIdx, orderId, leadId, op);
+            const staffIdx = assignedNames.findIndex((n: string) => isStaffAssigned(n, null));
+            const assignedEqItems = resolveAssignedEqListForStaff(staffName, sa, ev, staffIdx, canonicalOrderId, leadId, op);
 
-          const uniqueKey = assignmentId 
-            ? `${orderId}_${assignmentId}_${evIdentifier}_${normStaff}`
-            : `${orderId}_${evIdentifier}_${(assignedRole || 'crew').toLowerCase()}_${normStaff}`;
+            const uniqueKey = assignmentId 
+              ? `${canonicalOrderId}_${assignmentId}_${evIdentifier}_${normStaff}`
+              : `${canonicalOrderId}_${evIdentifier}_${(assignedRole || 'crew').toLowerCase()}_${normStaff}`;
 
-          if (processedUniqueKeys.has(uniqueKey)) {
-            return;
-          }
+            if (processedUniqueKeys.has(uniqueKey)) {
+              return;
+            }
 
-          const currentStaffStatus = sa?.task_status || (ev as any)?.status || 'Assigned Crew';
-
-          const resolvedRawLink = resolveRawFootageLink(
-            orderId,
-            assignmentId,
-            evIdentifier,
-            ev.event_type === 'Other' ? (ev.event_name || 'Other Event') : (ev.event_type || 'N/A'),
-            sa?.raw_footage_link
-          );
-
-          if (!finishedStatuses.includes((currentStaffStatus || '').trim().toLowerCase())) {
-            bookings.push({
-              key: uniqueKey,
-              assignmentId: assignmentId,
-              orderId: orderId,
-              leadId: leadId,
-              eventId: evIdentifier,
-              eventName: ev.event_type === 'Other' ? (ev.event_name || 'Other Event') : (ev.event_type || ev.event_name || 'N/A'),
-              staffName: staffName,
-              assignedStaff: staffName,
-              customerName: lead?.customer_name || order?.customer_name || 'N/A',
-              customerMobile: lead?.mobile || order?.mobile || 'N/A',
-              customerWhatsapp: lead?.whatsapp_number || lead?.mobile || order?.whatsapp_number || order?.mobile || 'N/A',
-              customerAddress: lead?.address || lead?.client_residence_address || lead?.city || 'N/A',
-              shootType: ev.event_shoot_type || lead?.shoot_type || sa?.staff_role || 'N/A',
-              assignedRole: assignedRole,
-              eventDate: ev.event_date || lead?.event_date || sa?.event_date || 'N/A',
-              eventStartTime: ev.event_start_time || ev.event_time || lead?.event_time || 'N/A',
-              eventEndDate: ev.event_end_date || ev.event_date || lead?.event_date || 'N/A',
-              eventEndTime: ev.event_end_time || 'N/A',
-              reportingDate: ev.Reporting_date || ev.reporting_date || (sa as any)?.Reporting_date || (sa as any)?.reporting_date || lead?.Reporting_date || lead?.reporting_date || '—',
-              reportingTime: ev.reporting_time || ev.Reporting_time || (sa as any)?.reporting_time || (sa as any)?.Reporting_time || op?.reporting_time || lead?.reporting_time || '—',
-              venue: ev.event_location || lead?.event_location || 'N/A',
-              googleMapsLink: ev.google_maps_link || ((orderEvents.length === 1) ? (lead?.google_maps_link || 'N/A') : 'N/A'),
-              guestPax: ev.guest_pax || (lead as any)?.guest_pax || 'N/A',
-              equipmentItems: assignedEqItems,
-              taskStatus: currentStaffStatus,
-              rawFootageVerificationStatus: getVerificationStatus(orderId, evIdentifier, assignmentId),
-              rawFootageLink: resolvedRawLink,
-              coordinator: op?.operations_coordinator || 'Unassigned',
-              createdAt: lead?.created_at || order?.created_at || (ev as any)?.created_at || sa?.created_at || '',
-              equipmentReceivedTime: sa?.equipment_received_time || (sa as any)?.equipment_received_time || null,
-              equipmentHandoverTime: sa?.equipment_handover_time || (sa as any)?.equipment_handover_time || null,
-              eventStartPhotoTime: sa?.event_start_time || (sa as any)?.event_start_time || null,
-              eventEndPhotoTime: sa?.event_end_time || (sa as any)?.event_end_time || null
-            });
+            // Always mark processed BEFORE finishedStatuses filtering so completed tasks never fall through to standalone branch 4
             if (assignmentId) processedAssignmentIds.add(assignmentId);
             processedUniqueKeys.add(uniqueKey);
-          }
+
+            let saProofsRawLink: string | null = null;
+            if (sa?.proofs) {
+              try {
+                const pObj = typeof sa.proofs === 'string' ? JSON.parse(sa.proofs) : sa.proofs;
+                saProofsRawLink = pObj?.raw_footage_link || null;
+              } catch (_) {}
+            }
+
+            const resolvedRawLink = resolveRawFootageLink(
+              canonicalOrderId,
+              assignmentId,
+              evIdentifier,
+              ev.event_type === 'Other' ? (ev.event_name || 'Other Event') : (ev.event_type || 'N/A'),
+              sa?.raw_footage_link || saProofsRawLink
+            );
+
+            const currentStaffStatus = resolveAuthoritativeStaffTaskStatus(
+              sa,
+              canonicalOrderId,
+              leadId,
+              evIdentifier,
+              assignmentId,
+              uniqueKey,
+              assignedRole,
+              resolvedRawLink,
+              (ev as any)?.status || 'Assigned Crew'
+            );
+
+            if (!finishedStatuses.includes((currentStaffStatus || '').trim().toLowerCase())) {
+              bookings.push({
+                key: uniqueKey,
+                assignmentId: assignmentId,
+                orderId: canonicalOrderId,
+                leadId: leadId,
+                eventId: evIdentifier,
+                eventName: ev.event_type === 'Other' ? (ev.event_name || 'Other Event') : (ev.event_type || ev.event_name || 'N/A'),
+                staffName: staffName,
+                assignedStaff: staffName,
+                customerName: lead?.customer_name || order?.customer_name || 'N/A',
+                customerMobile: lead?.mobile || order?.mobile || 'N/A',
+                customerWhatsapp: lead?.whatsapp_number || lead?.mobile || order?.whatsapp_number || order?.mobile || 'N/A',
+                customerAddress: lead?.address || lead?.client_residence_address || lead?.city || 'N/A',
+                shootType: ev.event_shoot_type || lead?.shoot_type || assignedRole || 'N/A',
+                assignedRole: assignedRole,
+                eventDate: ev.event_date || lead?.event_date || sa?.event_date || 'N/A',
+                eventStartTime: ev.event_start_time || ev.event_time || lead?.event_time || 'N/A',
+                eventEndDate: ev.event_end_date || ev.event_date || lead?.event_date || 'N/A',
+                eventEndTime: ev.event_end_time || 'N/A',
+                reportingDate: ev.Reporting_date || ev.reporting_date || (sa as any)?.Reporting_date || (sa as any)?.reporting_date || lead?.Reporting_date || lead?.reporting_date || '—',
+                reportingTime: ev.reporting_time || ev.Reporting_time || (sa as any)?.reporting_time || (sa as any)?.Reporting_time || op?.reporting_time || lead?.reporting_time || '—',
+                venue: ev.event_location || lead?.event_location || 'N/A',
+                googleMapsLink: ev.google_maps_link || ((orderEvents.length === 1) ? (lead?.google_maps_link || 'N/A') : 'N/A'),
+                guestPax: ev.guest_pax || (lead as any)?.guest_pax || 'N/A',
+                equipmentItems: assignedEqItems,
+                taskStatus: currentStaffStatus,
+                rawFootageVerificationStatus: getVerificationStatus(canonicalOrderId, evIdentifier, assignmentId),
+                rawFootageLink: resolvedRawLink,
+                coordinator: op?.operations_coordinator || 'Unassigned',
+                createdAt: lead?.created_at || order?.created_at || (ev as any)?.created_at || sa?.created_at || '',
+                equipmentReceivedTime: sa?.equipment_received_time || (sa as any)?.equipment_received_time || null,
+                equipmentHandoverTime: sa?.equipment_handover_time || (sa as any)?.equipment_handover_time || null,
+                eventStartPhotoTime: sa?.event_start_time || (sa as any)?.event_start_time || null,
+                eventEndPhotoTime: sa?.event_end_time || (sa as any)?.event_end_time || null
+              });
+            }
+          });
         });
       } else {
         // NO EVENTS ARRAY (Single general event order):
-        const sa = (staffAssignments || []).find(s => {
+        const matchingGeneralSas = (staffAssignments || []).filter(s => {
           if (!s || s.assignment_status === 'Cancelled' || s.assignment_status === 'Rejected') return false;
-          if (s.order_id !== orderId && s.lead_id !== leadId) return false;
+          if (s.order_id !== orderId && (!leadId || s.lead_id !== leadId)) return false;
           return isStaffAssigned(s.staff_name, s.staff_id);
         });
 
-        const isAssignedInOp = op && (
+        const isAssignedInOp = matchingGeneralSas.length === 0 && op && (
           isStaffAssigned(op.photographer_assigned) ||
           isStaffAssigned(op.videographer_assigned) ||
           isStaffAssigned(op.drone_operator_assigned) ||
           isStaffAssigned(op.assistant_assigned)
         );
 
-        if (sa || isAssignedInOp) {
+        const generalSlots: any[] = matchingGeneralSas.length > 0
+          ? matchingGeneralSas
+          : (isAssignedInOp ? [null] : []);
+
+        generalSlots.forEach((sa: any) => {
+          const canonicalOrderId = sa?.order_id || orderId;
           const assignmentId = sa?.assignment_id || '';
           if (assignmentId && processedAssignmentIds.has(assignmentId)) {
             return;
@@ -1305,7 +1569,7 @@ export const StaffModule: React.FC = () => {
 
           let assignedRole = 'Crew Member';
           if (sa?.staff_role) {
-            assignedRole = sa.staff_role;
+            assignedRole = String(sa.staff_role).replace(/[\uFEFF]+/g, '').trim() || assignedRole;
           } else if (op) {
             if (isStaffAssigned(op.photographer_assigned)) assignedRole = 'Photographer';
             else if (isStaffAssigned(op.videographer_assigned)) assignedRole = 'Videographer';
@@ -1313,31 +1577,53 @@ export const StaffModule: React.FC = () => {
             else if (isStaffAssigned(op.assistant_assigned)) assignedRole = 'Assistant';
           }
 
-          const assignedEqItems = resolveAssignedEqListForStaff(staffName, sa, null, -1, orderId, leadId, op);
+          const assignedEqItems = resolveAssignedEqListForStaff(staffName, sa, null, -1, canonicalOrderId, leadId, op);
           const evIdentifier = sa?.event_id || 'gen';
 
           const uniqueKey = assignmentId 
-            ? `${orderId}_${assignmentId}_gen_${normStaff}`
-            : `${orderId}_gen_${(assignedRole || 'crew').toLowerCase()}_${normStaff}`;
+            ? `${canonicalOrderId}_${assignmentId}_gen_${normStaff}`
+            : `${canonicalOrderId}_gen_${(assignedRole || 'crew').toLowerCase()}_${normStaff}`;
 
           if (processedUniqueKeys.has(uniqueKey)) {
             return;
           }
 
-          const currentStaffStatus = sa?.task_status || 'Assigned Crew';
+          if (assignmentId) processedAssignmentIds.add(assignmentId);
+          processedUniqueKeys.add(uniqueKey);
+
+          let saProofsRawLink: string | null = null;
+          if (sa?.proofs) {
+            try {
+              const pObj = typeof sa.proofs === 'string' ? JSON.parse(sa.proofs) : sa.proofs;
+              saProofsRawLink = pObj?.raw_footage_link || null;
+            } catch (_) {}
+          }
+
           const resolvedRawLink = resolveRawFootageLink(
-            orderId,
+            canonicalOrderId,
             assignmentId,
             evIdentifier,
             sa?.event_name || lead?.event_name || lead?.shoot_type || 'General Event',
-            sa?.raw_footage_link
+            sa?.raw_footage_link || saProofsRawLink
+          );
+
+          const currentStaffStatus = resolveAuthoritativeStaffTaskStatus(
+            sa,
+            canonicalOrderId,
+            leadId,
+            evIdentifier,
+            assignmentId,
+            uniqueKey,
+            assignedRole,
+            resolvedRawLink,
+            'Assigned Crew'
           );
 
           if (!finishedStatuses.includes((currentStaffStatus || '').trim().toLowerCase())) {
             bookings.push({
               key: uniqueKey,
               assignmentId: assignmentId,
-              orderId: orderId,
+              orderId: canonicalOrderId,
               leadId: leadId,
               eventId: evIdentifier,
               eventName: sa?.event_name || lead?.event_name || lead?.shoot_type || 'General Event',
@@ -1347,7 +1633,7 @@ export const StaffModule: React.FC = () => {
               customerMobile: lead?.mobile || order?.mobile || 'N/A',
               customerWhatsapp: lead?.whatsapp_number || lead?.mobile || order?.whatsapp_number || order?.mobile || 'N/A',
               customerAddress: lead?.address || lead?.client_residence_address || lead?.city || 'N/A',
-              shootType: lead?.shoot_type || sa?.staff_role || 'N/A',
+              shootType: lead?.shoot_type || assignedRole || 'N/A',
               assignedRole: assignedRole,
               eventDate: sa?.event_date || lead?.event_date || 'N/A',
               eventStartTime: lead?.event_time || 'N/A',
@@ -1360,7 +1646,7 @@ export const StaffModule: React.FC = () => {
               guestPax: (lead as any)?.guest_pax || 'N/A',
               equipmentItems: assignedEqItems,
               taskStatus: currentStaffStatus,
-              rawFootageVerificationStatus: getVerificationStatus(orderId, evIdentifier, assignmentId),
+              rawFootageVerificationStatus: getVerificationStatus(canonicalOrderId, evIdentifier, assignmentId),
               rawFootageLink: resolvedRawLink,
               coordinator: op?.operations_coordinator || 'Unassigned',
               createdAt: lead?.created_at || order?.created_at || sa?.created_at || '',
@@ -1369,10 +1655,8 @@ export const StaffModule: React.FC = () => {
               eventStartPhotoTime: sa?.event_start_time || (sa as any)?.event_start_time || null,
               eventEndPhotoTime: sa?.event_end_time || (sa as any)?.event_end_time || null
             });
-            if (assignmentId) processedAssignmentIds.add(assignmentId);
-            processedUniqueKeys.add(uniqueKey);
           }
-        }
+        });
       }
     });
 
@@ -1413,7 +1697,7 @@ export const StaffModule: React.FC = () => {
       const assignedEqItems = resolveAssignedEqListForStaff(staffName, sa, ev, -1, orderId, matchedLead?.lead_id, op);
       const staffObj = staff?.find(s => isStaffAssigned(s.name, s.staff_id || (s as any).id));
       let assignedRole = staffObj ? staffObj.role : 'Crew Member';
-      if (sa.staff_role) assignedRole = sa.staff_role;
+      if (sa.staff_role) assignedRole = String(sa.staff_role).replace(/[\uFEFF]+/g, '').trim() || assignedRole;
 
       const assignmentId = sa.assignment_id || '';
       const evIdentifier = ev?.id || sa.event_id || 'ev';
@@ -1422,14 +1706,35 @@ export const StaffModule: React.FC = () => {
         : `${orderId}_${evIdentifier}_${(assignedRole || 'crew').toLowerCase()}_${normStaff}`;
 
       if (processedUniqueKeys.has(uniqueKey)) return;
+      if (assignmentId) processedAssignmentIds.add(assignmentId);
+      processedUniqueKeys.add(uniqueKey);
 
-      const currentStaffStatus = sa.task_status || 'Assigned Crew';
+      let saProofsRawLink: string | null = null;
+      if (sa.proofs) {
+        try {
+          const pObj = typeof sa.proofs === 'string' ? JSON.parse(sa.proofs) : sa.proofs;
+          saProofsRawLink = pObj?.raw_footage_link || null;
+        } catch (_) {}
+      }
+
       const resolvedRawLink = resolveRawFootageLink(
         orderId,
         assignmentId,
         evIdentifier,
         ev ? (ev.event_type === 'Other' ? (ev.event_name || 'Other Event') : (ev.event_type || 'N/A')) : (sa.event_name || 'General Event'),
-        sa.raw_footage_link
+        sa.raw_footage_link || saProofsRawLink
+      );
+
+      const currentStaffStatus = resolveAuthoritativeStaffTaskStatus(
+        sa,
+        orderId,
+        matchedLead?.lead_id || sa.lead_id || '',
+        evIdentifier,
+        assignmentId,
+        uniqueKey,
+        assignedRole,
+        resolvedRawLink,
+        'Assigned Crew'
       );
 
       if (!finishedStatuses.includes((currentStaffStatus || '').trim().toLowerCase())) {
@@ -1444,7 +1749,7 @@ export const StaffModule: React.FC = () => {
           customerMobile: matchedLead?.mobile || matchedOrd?.mobile || 'N/A',
           customerWhatsapp: matchedLead?.whatsapp_number || matchedLead?.mobile || matchedOrd?.whatsapp_number || matchedOrd?.mobile || 'N/A',
           customerAddress: matchedLead?.address || matchedLead?.client_residence_address || matchedLead?.city || 'N/A',
-          shootType: ev?.event_shoot_type || matchedLead?.shoot_type || sa.staff_role || 'N/A',
+          shootType: ev?.event_shoot_type || matchedLead?.shoot_type || assignedRole || 'N/A',
           assignedRole: assignedRole,
           eventDate: ev?.event_date || matchedLead?.event_date || sa.event_date || 'N/A',
           eventStartTime: ev?.event_start_time || matchedLead?.event_time || 'N/A',
@@ -1470,8 +1775,6 @@ export const StaffModule: React.FC = () => {
           eventEndPhotoTime: sa.event_end_time || (sa as any).event_end_time || null,
           eventEndPhoto: sa.event_end_photo || (sa as any).event_end_photo || null
         });
-        if (assignmentId) processedAssignmentIds.add(assignmentId);
-        processedUniqueKeys.add(uniqueKey);
       }
     });
 
@@ -1492,7 +1795,7 @@ export const StaffModule: React.FC = () => {
     // Strictly sort all assigned bookings Latest -> Oldest
     deduplicatedBookings.sort(sortBookingsLatestFirst);
     setActiveBookings(deduplicatedBookings);
-  }, [leads, orders, operations, staffAssignments, leadEquipmentHistory, staffName, staff, equipment, staffStatuses]);
+  }, [leads, orders, operations, staffAssignments, rawFootage, leadEquipmentHistory, staffName, staff, equipment, staffStatuses]);
 
   // Helper to safely upload base64 images without throwing SyntaxError on HTML server error responses
   const safeUploadImage = async (base64Url: string, fileName: string): Promise<string> => {
@@ -2783,38 +3086,62 @@ export const StaffModule: React.FC = () => {
         nextStatus = stage;
       }
 
-      const matchingSA = staffAssignments?.find(sa => {
-        if (!sa || sa.order_id !== booking.orderId) return false;
-        if ((sa.staff_name || '').trim().toLowerCase() !== staffName.trim().toLowerCase()) return false;
-        if (booking.assignmentId && sa.assignment_id && sa.assignment_id === booking.assignmentId) return true;
-        if (booking.eventId && booking.eventId !== 'ev' && sa.event_id && sa.event_id === booking.eventId) return true;
-        if ((!booking.eventId || booking.eventId === 'ev') && booking.eventName && sa.event_name && sa.event_name.trim().toLowerCase() === booking.eventName.trim().toLowerCase()) return true;
-        return false;
-      });
+      const cleanRawFootageLink = (modalRawFootageLink || '').trim();
 
-      let targetAssignmentId = booking.assignmentId || matchingSA?.assignment_id;
-      if (!targetAssignmentId && staffAssignments) {
-        const fallbackSA = staffAssignments.find(sa => 
-          sa.order_id === booking.orderId && 
-          (sa.staff_name || '').trim().toLowerCase() === staffName.trim().toLowerCase() &&
-          ((booking.eventId && sa.event_id === booking.eventId) || (booking.eventName && sa.event_name?.trim().toLowerCase() === booking.eventName.trim().toLowerCase()))
-        );
-        if (fallbackSA) {
-          targetAssignmentId = fallbackSA.assignment_id;
+      // Match assignment_id first (even across synthetic OR-<lead> vs canonical ORxxx order IDs), then order/lead + staff + event
+      const findCanonicalMatchingSA = () => {
+        if (!staffAssignments || staffAssignments.length === 0) return undefined;
+        if (booking.assignmentId) {
+          const directById = staffAssignments.find(sa => sa && sa.assignment_id === booking.assignmentId);
+          if (directById) return directById;
         }
-      }
+        const byEvent = staffAssignments.find(sa => {
+          if (!sa || sa.assignment_status === 'Cancelled' || sa.assignment_status === 'Rejected') return false;
+          const sameOrderOrLead = sa.order_id === booking.orderId || (booking.leadId && sa.lead_id === booking.leadId);
+          if (!sameOrderOrLead) return false;
+          if ((sa.staff_name || '').trim().toLowerCase() !== staffName.trim().toLowerCase()) return false;
+          if (booking.eventId && booking.eventId !== 'ev' && booking.eventId !== 'gen' && sa.event_id && sa.event_id === booking.eventId) return true;
+          if (booking.eventName && sa.event_name && sa.event_name.trim().toLowerCase() === booking.eventName.trim().toLowerCase()) return true;
+          return false;
+        });
+        if (byEvent) return byEvent;
+
+        const sameStaffOnOrder = staffAssignments.filter(sa =>
+          sa &&
+          sa.assignment_status !== 'Cancelled' &&
+          sa.assignment_status !== 'Rejected' &&
+          (sa.order_id === booking.orderId || (booking.leadId && sa.lead_id === booking.leadId)) &&
+          (sa.staff_name || '').trim().toLowerCase() === staffName.trim().toLowerCase()
+        );
+        return sameStaffOnOrder.length === 1 ? sameStaffOnOrder[0] : undefined;
+      };
+
+      const matchingSA = findCanonicalMatchingSA();
+      let targetAssignmentId = matchingSA?.assignment_id || booking.assignmentId || '';
+      const resolvedOrdFromLead = booking.leadId ? orders?.find(o => o.lead_id === booking.leadId) : undefined;
+      const effectiveOrderId =
+        matchingSA?.order_id ||
+        (booking.orderId && !String(booking.orderId).startsWith('OR-') ? booking.orderId : resolvedOrdFromLead?.order_id) ||
+        booking.orderId ||
+        '';
+      const effectiveLeadId =
+        matchingSA?.lead_id ||
+        booking.leadId ||
+        orders?.find(o => o.order_id === effectiveOrderId)?.lead_id ||
+        null;
 
       // Record lead equipment history
       if (uploadedProofs.length > 0) {
         for (const p of uploadedProofs) {
           const historyRecord = {
-            lead_id: booking.leadId || null,
-            order_id: booking.orderId || null,
+            lead_id: effectiveLeadId,
+            order_id: effectiveOrderId || null,
             assignment_id: targetAssignmentId || booking.assignmentId || null,
             equipment_name: p.equipmentName,
             equipment_status: effectiveEquipmentStatus,
             returned_by: staffName,
             returned_at: p.capturedAt || timestamp,
+            created_at: timestamp,
             photo_url: p.photoUrl || null,
             asset_id: p.assetId || null,
             event_id: booking.eventId || null,
@@ -2830,9 +3157,9 @@ export const StaffModule: React.FC = () => {
               photo_url: p.photoUrl,
               event_id: booking.eventId,
               event_name: booking.eventName,
-              order_id: booking.orderId,
-              lead_id: booking.leadId,
-              raw_footage_link: modalRawFootageLink || null,
+              order_id: effectiveOrderId,
+              lead_id: effectiveLeadId,
+              raw_footage_link: cleanRawFootageLink || null,
               uploaded_at: p.capturedAt || timestamp,
               uploaded_by: staffName,
               current_status: nextStatus
@@ -2856,13 +3183,14 @@ export const StaffModule: React.FC = () => {
         if (hasEquipment) {
           // Record Equipment Not Handover when photo was not uploaded for assigned equipment
           const historyRecord = {
-            lead_id: booking.leadId || null,
-            order_id: booking.orderId || null,
+            lead_id: effectiveLeadId,
+            order_id: effectiveOrderId || null,
             assignment_id: targetAssignmentId || booking.assignmentId || null,
             equipment_name: 'Equipment Handover Photo Proof',
             equipment_status: 'Equipment Not Handover',
             returned_by: staffName,
             returned_at: timestamp,
+            created_at: timestamp,
             photo_url: null,
             asset_id: 'Equipment Handover',
             proof_type: 'Equipment Handover',
@@ -2878,9 +3206,9 @@ export const StaffModule: React.FC = () => {
               photo_url: null,
               event_id: booking.eventId,
               event_name: booking.eventName,
-              order_id: booking.orderId,
-              lead_id: booking.leadId,
-              raw_footage_link: modalRawFootageLink || null,
+              order_id: effectiveOrderId,
+              lead_id: effectiveLeadId,
+              raw_footage_link: cleanRawFootageLink || null,
               uploaded_at: timestamp,
               uploaded_by: staffName,
               current_status: nextStatus
@@ -2891,13 +3219,14 @@ export const StaffModule: React.FC = () => {
         } else {
           // Staff has NO equipment assigned -> Record Footage Handover
           const historyRecord = {
-            lead_id: booking.leadId || null,
-            order_id: booking.orderId || null,
+            lead_id: effectiveLeadId,
+            order_id: effectiveOrderId || null,
             assignment_id: targetAssignmentId || booking.assignmentId || null,
             equipment_name: 'Equipment Handover',
             equipment_status: 'Footage Handover Completed',
             returned_by: staffName,
             returned_at: timestamp,
+            created_at: timestamp,
             photo_url: null,
             asset_id: 'Footage Handover',
             proof_type: 'Footage Handover',
@@ -2913,9 +3242,9 @@ export const StaffModule: React.FC = () => {
               photo_url: null,
               event_id: booking.eventId,
               event_name: booking.eventName,
-              order_id: booking.orderId,
-              lead_id: booking.leadId,
-              raw_footage_link: modalRawFootageLink || null,
+              order_id: effectiveOrderId,
+              lead_id: effectiveLeadId,
+              raw_footage_link: cleanRawFootageLink || null,
               uploaded_at: timestamp,
               uploaded_by: staffName,
               current_status: nextStatus
@@ -2941,13 +3270,14 @@ export const StaffModule: React.FC = () => {
           if (!eqItem?.name) continue;
           handoverTasks.push(
             pushInsert('lead_equipment_history', {
-              lead_id: booking.leadId || null,
-              order_id: booking.orderId || null,
+              lead_id: effectiveLeadId,
+              order_id: effectiveOrderId || null,
               assignment_id: targetAssignmentId || booking.assignmentId || null,
               equipment_name: 'Equipment Handover',
               equipment_status: 'Equipment Handover Completed',
               returned_by: staffName,
               returned_at: timestamp,
+              created_at: timestamp,
               photo_url: handoverProofPhotoUrl,
               asset_id: eqItem.assetId || null,
               proof_type: 'Equipment Handover',
@@ -2963,9 +3293,9 @@ export const StaffModule: React.FC = () => {
                 photo_url: handoverProofPhotoUrl,
                 event_id: booking.eventId,
                 event_name: booking.eventName,
-                order_id: booking.orderId,
-                lead_id: booking.leadId,
-                raw_footage_link: modalRawFootageLink || null,
+                order_id: effectiveOrderId,
+                lead_id: effectiveLeadId,
+                raw_footage_link: cleanRawFootageLink || null,
                 uploaded_at: timestamp,
                 uploaded_by: staffName,
                 current_status: nextStatus
@@ -2976,7 +3306,7 @@ export const StaffModule: React.FC = () => {
           handoverTasks.push(
             pushInsert('equipment_handovers', {
               handover_id: `HND-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`,
-              order_id: booking.orderId || booking.leadId || '',
+              order_id: effectiveOrderId || effectiveLeadId || '',
               equipment_name: eqItem.name,
               return_status: 'Returned',
               return_date: timestamp.split('T')[0],
@@ -2991,84 +3321,86 @@ export const StaffModule: React.FC = () => {
         }
       }
 
-      if (booking.orderId) {
-        const matchingSA = staffAssignments?.find(sa => {
-          if (!sa || sa.order_id !== booking.orderId) return false;
-          if ((sa.staff_name || '').trim().toLowerCase() !== staffName.trim().toLowerCase()) return false;
-          
-          if (booking.assignmentId && sa.assignment_id) {
-            return sa.assignment_id === booking.assignmentId;
-          }
-          if (booking.eventId && booking.eventId !== 'ev' && sa.event_id) {
-            return sa.event_id === booking.eventId;
-          }
-          if (booking.eventName && sa.event_name) {
-            return sa.event_name.trim().toLowerCase() === booking.eventName.trim().toLowerCase();
-          }
-          return false;
-        });
+      if (effectiveOrderId) {
+        const existingSA =
+          (targetAssignmentId ? staffAssignments?.find(sa => sa && sa.assignment_id === targetAssignmentId) : undefined) ||
+          matchingSA;
+        const effectiveAssignmentId = existingSA
+          ? existingSA.assignment_id
+          : (targetAssignmentId || `SA-${effectiveOrderId}-${booking.eventId || 'ev'}-${Date.now()}`);
+        targetAssignmentId = effectiveAssignmentId;
 
-        let targetAssignmentId = booking.assignmentId || matchingSA?.assignment_id;
-        if (!targetAssignmentId && staffAssignments) {
-          const fallbackSA = staffAssignments.find(sa => {
-            if (sa.order_id !== booking.orderId) return false;
-            if ((sa.staff_name || '').trim().toLowerCase() !== staffName.trim().toLowerCase()) return false;
-            
-            if (booking.eventId && booking.eventId !== 'ev' && sa.event_id) {
-              return sa.event_id === booking.eventId;
-            }
-            if (booking.eventName && sa.event_name) {
-              return sa.event_name.trim().toLowerCase() === booking.eventName.trim().toLowerCase();
-            }
-            
-            const otherSameStaffAssignments = staffAssignments.filter(s => 
-              s.order_id === booking.orderId && 
-              (s.staff_name || '').trim().toLowerCase() === staffName.trim().toLowerCase()
-            );
-            if (otherSameStaffAssignments.length > 1) {
-              return false;
-            }
-            return true;
-          });
-          if (fallbackSA) {
-            targetAssignmentId = fallbackSA.assignment_id;
-          }
+        let dbExistingProofs: any = {};
+        if (existingSA?.proofs) {
+          try {
+            dbExistingProofs = typeof existingSA.proofs === 'string' ? JSON.parse(existingSA.proofs) : existingSA.proofs;
+          } catch (e) {}
         }
 
-        // Prepare raw_footage task to run in parallel with staff_assignments + audit + parent updates
+        const persistedRawFootageLink =
+          cleanRawFootageLink ||
+          existingSA?.raw_footage_link ||
+          dbExistingProofs?.raw_footage_link ||
+          '';
+
+        // Prepare raw_footage task ONLY when submitting Equipment/Footage Handover or an explicit raw footage link (never blank out existing raw_footage on earlier stages)
         const rfWriteTask = (async () => {
-          if (!booking.orderId) return;
-          try {
-            const targetAsgId = targetAssignmentId || booking.assignmentId || '';
-            const existingRf = rawFootage?.find(rf => targetAsgId && rf.assignment_id === targetAsgId);
-            const rfTrackingId = existingRf?.tracking_id || `TRK-${Date.now().toString(36).toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`;
-            const rfPayload = {
-              tracking_id: rfTrackingId,
-              order_id: booking.orderId,
-              assignment_id: targetAsgId || null,
-              event_id: booking.eventId || null,
-              event_name: booking.eventName || null,
-              event_completed_date: booking.eventDate || timestamp.split('T')[0],
-              server_path: modalRawFootageLink || '',
-              drive_link: modalRawFootageLink || '',
-              uploaded_by: staffName,
-              uploaded_date: timestamp,
-              raw_received: Boolean(modalRawFootageLink),
-              status: modalRawFootageLink ? 'Received' : 'Pending'
-            };
-            if (existingRf) {
-              await pushUpdate('raw_footage', 'tracking_id', existingRf.tracking_id, rfPayload);
-            } else if (modalRawFootageLink) {
-              await pushInsert('raw_footage', rfPayload);
-            }
-          } catch (rfErr) {
-            console.warn('[StatusUpdate] raw_footage save warning:', rfErr);
+          if (!effectiveOrderId) return;
+          if (stage !== 'Equipment Handover' && !cleanRawFootageLink) return;
+          const targetAsgId = effectiveAssignmentId || booking.assignmentId || '';
+          const normStaffLower = staffName.trim().toLowerCase();
+          const matchingRfRows = (rawFootage || [])
+            .filter(rf => {
+              if (!rf) return false;
+              if (targetAsgId && rf.assignment_id) return rf.assignment_id === targetAsgId;
+              if (!rf.assignment_id && rf.order_id === effectiveOrderId) {
+                const upBy = (rf.uploaded_by || '').trim().toLowerCase();
+                const sameStaff = upBy && upBy === normStaffLower;
+                const sameEv = !booking.eventId || booking.eventId === 'gen' || booking.eventId === 'ev' || !rf.event_id || rf.event_id === booking.eventId;
+                return Boolean(sameStaff && sameEv);
+              }
+              return false;
+            })
+            .sort((a, b) => new Date(b.uploaded_date || 0).getTime() - new Date(a.uploaded_date || 0).getTime());
+          const existingRf = matchingRfRows[0];
+          const rfTrackingId = existingRf?.tracking_id || `TRK-${Date.now().toString(36).toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`;
+          const linkToPersist = cleanRawFootageLink || existingRf?.server_path || existingRf?.drive_link || '';
+          const rfPayload = {
+            tracking_id: rfTrackingId,
+            order_id: effectiveOrderId,
+            assignment_id: targetAsgId || null,
+            event_id: existingSA?.event_id || booking.eventId || null,
+            event_name: existingSA?.event_name || booking.eventName || null,
+            event_completed_date: booking.eventDate && booking.eventDate !== 'N/A' ? booking.eventDate : timestamp.split('T')[0],
+            server_path: linkToPersist,
+            drive_link: linkToPersist,
+            uploaded_by: staffName,
+            uploaded_date: timestamp,
+            raw_received: Boolean(linkToPersist),
+            status: linkToPersist ? 'Received' : 'Pending'
+          };
+          let rfRes: any = null;
+          if (existingRf) {
+            rfRes = await pushUpdate('raw_footage', 'tracking_id', existingRf.tracking_id, rfPayload);
+          } else if (linkToPersist) {
+            rfRes = await pushInsert('raw_footage', rfPayload);
+          }
+          if (stage === 'Equipment Handover' && rfRes && rfRes.success === false) {
+            throw new Error(rfRes.error || 'Failed to save raw footage link to database.');
           }
         })();
 
-        const nextStatuses = {
+        const normStaffKey = staffName.trim().toLowerCase();
+        const nextStatuses: Record<string, string> = {
           ...staffStatuses,
-          [booking.key]: nextStatus
+          [booking.key]: nextStatus,
+          ...(effectiveAssignmentId ? {
+            [`${effectiveOrderId}_${effectiveAssignmentId}_${normStaffKey}`]: nextStatus,
+            [`${effectiveOrderId}_${effectiveAssignmentId}_${booking.eventId || 'ev'}_${normStaffKey}`]: nextStatus,
+            [`${effectiveOrderId}_${effectiveAssignmentId}_gen_${normStaffKey}`]: nextStatus
+          } : {
+            [`${effectiveOrderId}_${booking.eventId || 'gen'}_${normStaffKey}`]: nextStatus
+          })
         };
         setStaffStatuses(nextStatuses);
         localStorage.setItem('staff_event_statuses_v2', JSON.stringify(nextStatuses));
@@ -3111,19 +3443,14 @@ export const StaffModule: React.FC = () => {
           updateAssignmentPayload.equipment_handover_to = staffName;
           updateAssignmentPayload.equipment_handover_time = targetPhotoTime;
           updateAssignmentPayload.equipment_handover_date = targetPhotoTime.split('T')[0];
+          if (persistedRawFootageLink) {
+            updateAssignmentPayload.raw_footage_link = persistedRawFootageLink;
+          }
         } else if (stage === 'Event Complete') {
           if (targetPhotoUrl) {
             updateAssignmentPayload.event_end_photo = targetPhotoUrl;
           }
           updateAssignmentPayload.event_end_time = targetPhotoTime;
-        }
-
-        const existingSA = staffAssignments?.find(sa => sa.assignment_id === targetAssignmentId || (matchingSA && sa.assignment_id === matchingSA.assignment_id));
-        let dbExistingProofs: any = {};
-        if (existingSA?.proofs) {
-          try {
-            dbExistingProofs = typeof existingSA.proofs === 'string' ? JSON.parse(existingSA.proofs) : existingSA.proofs;
-          } catch (e) {}
         }
 
         if (stage === 'Equipment Handover' && !updateAssignmentPayload.equipment_handover_photo) {
@@ -3143,21 +3470,24 @@ export const StaffModule: React.FC = () => {
           ...(stage === 'Equipment Handover' ? {
             equipment_handover_photo: targetPhotoUrl || existingSA?.equipment_handover_photo || dbExistingProofs?.equipment_handover_photo || null,
             equipment_handover_time: targetPhotoTime,
-            equipment_handover_date: targetPhotoTime.split('T')[0]
+            equipment_handover_date: targetPhotoTime.split('T')[0],
+            ...(persistedRawFootageLink ? { raw_footage_link: persistedRawFootageLink } : {})
           } : {})
         };
         updateAssignmentPayload.proofs = updatedProofs;
 
-        const effectiveAssignmentId = existingSA
-          ? existingSA.assignment_id
-          : (targetAssignmentId || `SA-${booking.orderId}-${booking.eventId || 'ev'}-${Date.now()}`);
-        targetAssignmentId = effectiveAssignmentId;
+        const resolvedAssignmentStatus =
+          stage === 'Equipment Handover'
+            ? 'Completed'
+            : stage === 'Event Complete'
+              ? 'Event Completed'
+              : 'Assigned';
 
         const assignmentWriteTask = (async () => {
           if (existingSA) {
             const updRes = await pushUpdate('staff_assignments', 'assignment_id', effectiveAssignmentId, {
               ...updateAssignmentPayload,
-              assignment_status: 'Assigned'
+              assignment_status: resolvedAssignmentStatus
             });
             if (updRes && updRes.success === false) {
               throw new Error(updRes.error || `Failed to save ${stage} status to database.`);
@@ -3165,14 +3495,14 @@ export const StaffModule: React.FC = () => {
           } else {
             const insRes = await pushInsert('staff_assignments', {
               assignment_id: effectiveAssignmentId,
-              order_id: booking.orderId,
-              lead_id: booking.leadId || null,
+              order_id: effectiveOrderId,
+              lead_id: effectiveLeadId,
               event_id: booking.eventId || null,
               event_name: booking.eventName || null,
-              event_date: booking.eventDate || null,
+              event_date: booking.eventDate && booking.eventDate !== 'N/A' ? booking.eventDate : null,
               staff_name: staffName,
               staff_role: booking.assignedRole || 'Staff',
-              assignment_status: 'Assigned',
+              assignment_status: resolvedAssignmentStatus,
               ...updateAssignmentPayload
             });
             if (insRes && insRes.success === false) {
@@ -3190,8 +3520,8 @@ export const StaffModule: React.FC = () => {
           assignmentWriteTask,
           pushInsert('staff_task_submissions', {
             assignment_id: effectiveAssignmentId || null,
-            order_id: booking.orderId,
-            lead_id: booking.leadId || null,
+            order_id: effectiveOrderId,
+            lead_id: effectiveLeadId,
             event_id: booking.eventId || null,
             event_name: booking.eventName || null,
             staff_name: staffName,
@@ -3201,16 +3531,25 @@ export const StaffModule: React.FC = () => {
             task_status: nextStatus,
             photo_url: targetPhotoUrl || null,
             proof_photos: uploadedProofs,
-            raw_footage_link: modalRawFootageLink || null,
+            raw_footage_link: persistedRawFootageLink || null,
             remarks: `${stage} updated by ${staffName} on ${timestamp}`,
             created_at: timestamp
           }).catch(subErr => console.warn('[StaffModule] staff_task_submissions insert fallback note:', subErr))
         ];
 
         try {
-          const allStaffStatuses = getAllStaffStatusesForOrder(booking.orderId, staffName, nextStatus, nextStatuses, orders, leads, staffAssignments);
-          const currentOrd = orders?.find(o => o.order_id === booking.orderId);
-          const currentLead = leads?.find(l => l.lead_id === (currentOrd?.lead_id || booking.leadId || booking.orderId));
+          const allStaffStatuses = getAllStaffStatusesForOrder(
+            effectiveOrderId,
+            staffName,
+            nextStatus,
+            nextStatuses,
+            orders,
+            leads,
+            staffAssignments,
+            effectiveAssignmentId
+          );
+          const currentOrd = orders?.find(o => o.order_id === effectiveOrderId);
+          const currentLead = leads?.find(l => l.lead_id === (currentOrd?.lead_id || effectiveLeadId || effectiveOrderId));
           const calculatedOverallStage = getCalculatedOrderStage(
             currentOrd?.current_stage || currentLead?.current_status || currentLead?.status || 'Assigned Crew',
             allStaffStatuses
@@ -3227,18 +3566,18 @@ export const StaffModule: React.FC = () => {
             opsPayload.remarks += ` (Parent status updated to ${calculatedOverallStage})`;
 
             parallelStageTasks.push(
-              pushUpdate('operations', 'order_id', booking.orderId, opsPayload)
+              pushUpdate('operations', 'order_id', effectiveOrderId, opsPayload)
                 .catch(e => console.warn('[StaffModule] Operations update error ignored:', e)),
-              pushUpdate('orders', 'order_id', booking.orderId, { 
+              pushUpdate('orders', 'order_id', effectiveOrderId, { 
                 current_stage: calculatedOverallStage,
                 updated_by: staffName,
                 updated_at: timestamp
               }).catch(e => console.warn('[StaffModule] Orders update error ignored:', e))
             );
 
-            if (booking.leadId) {
+            if (effectiveLeadId) {
               parallelStageTasks.push(
-                updateLead(booking.leadId, { 
+                updateLead(effectiveLeadId, { 
                   status: calculatedOverallStage as any,
                   current_status: calculatedOverallStage as any,
                   updated_by: staffName
@@ -3248,7 +3587,7 @@ export const StaffModule: React.FC = () => {
           } else {
             opsPayload.remarks += ' (Waiting for remaining assigned crew)';
             parallelStageTasks.push(
-              pushUpdate('operations', 'order_id', booking.orderId, opsPayload)
+              pushUpdate('operations', 'order_id', effectiveOrderId, opsPayload)
                 .catch(e => console.warn('[StaffModule] Operations update error ignored:', e))
             );
           }
@@ -3261,7 +3600,7 @@ export const StaffModule: React.FC = () => {
 
       // Close modal immediately and restore scrolling
       closePhotoModal();
-      const stageLabel = stage === 'Event Complete' ? 'Event End' : stage;
+      const stageLabel = stage === 'Event Complete' ? 'Event End' : (stage === 'Equipment Handover' ? 'Footage Handover' : stage);
       showToast(`✅ ${stageLabel} submitted & saved successfully!`);
 
       refreshData().catch((e) => {

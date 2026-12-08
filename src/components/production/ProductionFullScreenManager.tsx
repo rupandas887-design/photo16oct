@@ -113,7 +113,6 @@ export const ProductionFullScreenManager: React.FC = () => {
     };
 
     const handleDOMCheck = () => {
-      updateHeaderHeight();
       const overlays = document.querySelectorAll<HTMLElement>('div.fixed.inset-0');
       let hasActiveTargetModal = false;
       const activeAncestors = new Set<HTMLElement>();
@@ -349,6 +348,17 @@ export const ProductionFullScreenManager: React.FC = () => {
     // Prevent mouse wheel scrolling on backdrop when locked
     const handleWheel = (e: WheelEvent) => {
       if (!isLockedRef.current) return;
+      const target = e.target;
+      if (target instanceof Node) {
+        const el = target instanceof Element ? target : target.parentElement;
+        if (
+          el?.closest(
+            '#production_assigned_team_modal, #production_assigned_team_scroll_container, [data-2d-scroll="true"], [class*="overflow-auto"], [class*="overflow-y-auto"], [class*="overflow-x-auto"], .prod-fullscreen-body, .prod-client-acceptance-body'
+          )
+        ) {
+          return;
+        }
+      }
       const activeModal = document.querySelector('.prod-fullscreen-overlay');
       if (!activeModal) return;
 
@@ -371,7 +381,7 @@ export const ProductionFullScreenManager: React.FC = () => {
       // Allow touch gestures inside scrollable or interactive containers (including bodies, tables, and full modals)
       if (
         el.closest(
-          '.prod-fullscreen-body, .prod-client-acceptance-body, .proof-preview-modal-layer, [class*="overflow-y-auto"], [class*="overflow-x-auto"], table, tbody, tr, td, th, .prod-fullscreen-card, .prod-client-acceptance-card'
+          '#production_assigned_team_modal, #production_assigned_team_scroll_container, [data-2d-scroll="true"], [class*="overflow-auto"], .prod-fullscreen-body, .prod-client-acceptance-body, .proof-preview-modal-layer, [class*="overflow-y-auto"], [class*="overflow-x-auto"], table, tbody, tr, td, th, .prod-fullscreen-card, .prod-client-acceptance-card'
         )
       ) {
         return;
@@ -390,24 +400,38 @@ export const ProductionFullScreenManager: React.FC = () => {
 
     handleDOMCheck();
 
+    let rafId: number | null = null;
+    const scheduleDOMCheck = () => {
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        handleDOMCheck();
+      });
+    };
+
+    const handleResize = () => {
+      updateHeaderHeight();
+      scheduleDOMCheck();
+    };
+
     const observer = new MutationObserver(() => {
-      handleDOMCheck();
+      scheduleDOMCheck();
     });
 
     observer.observe(document.body, {
       childList: true,
-      subtree: true,
-      characterData: true
+      subtree: true
     });
 
-    window.addEventListener('resize', handleDOMCheck);
+    window.addEventListener('resize', handleResize);
     window.addEventListener('wheel', handleWheel, { passive: false });
     window.addEventListener('touchmove', handleTouchMove, { passive: false });
 
     return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
       if (headerObserver) headerObserver.disconnect();
       observer.disconnect();
-      window.removeEventListener('resize', handleDOMCheck);
+      window.removeEventListener('resize', handleResize);
       window.removeEventListener('wheel', handleWheel);
       window.removeEventListener('touchmove', handleTouchMove);
       if (isLockedRef.current) {

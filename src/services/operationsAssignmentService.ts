@@ -13,6 +13,7 @@ import {
 import { fetchWithTimeout, fetchWriteWithRetry, withTimeout } from '../utils/asyncTimeout';
 import { getErpAuthHeaders } from '../utils/authHeaders';
 import { revokeObjectUrlSafely } from '../utils/runtimeResilience';
+import { getStageRank } from '../utils/orderStageCalculator';
 
 // ============================================================================
 // Types and Interfaces
@@ -1470,7 +1471,7 @@ export function getEventImagesData(params: {
 }
 
 /**
- * Resolves Raw Footage details strictly for this assignment slot.
+ * Resolves Raw Footage details strictly for this assignment slot across raw_footage, staff_assignments, proofs, and handover history.
  */
 export function getRawFootageData(params: {
   assignmentId?: string;
@@ -1483,36 +1484,126 @@ export function getRawFootageData(params: {
   rawFootage?: any[];
   leadEquipmentHistory?: any[];
 }): RawFootageData {
-  const { assignmentId, orderId, eventId, staffName, staffAssignment, staffAssignments = [], rawFootageList = [], rawFootage = [] } = params;
+  const {
+    assignmentId,
+    orderId,
+    eventId,
+    staffName,
+    staffAssignment,
+    staffAssignments = [],
+    rawFootageList = [],
+    rawFootage = [],
+    leadEquipmentHistory = []
+  } = params;
   const rfList = rawFootageList.length > 0 ? rawFootageList : rawFootage;
+  const normStaffLower = (staffName || '').trim().toLowerCase();
 
-  let sa = staffAssignment || (assignmentId ? staffAssignments.find(s => s.assignment_id === assignmentId) : null);
-  if (!sa && assignmentId && staffAssignments.length > 0) {
-    sa = staffAssignments.find(s => s.assignment_id === assignmentId);
-  }
+  const cleanCandidate = (val?: string | null): string | null => {
+    const s = typeof val === 'string' ? val.trim() : '';
+    return s && s.toLowerCase() !== 'pending' && s.toLowerCase() !== 'null' && s.toLowerCase() !== 'undefined'
+      ? s
+      : null;
+  };
+
+  let sa = staffAssignment || (assignmentId ? staffAssignments.find(s => s && s.assignment_id === assignmentId) : null);
   if (!sa && orderId) {
-    sa = staffAssignments.find(s => 
-      s.order_id === orderId && 
-      (!eventId || s.event_id === eventId) &&
-      (s.staff_name || '').trim().toLowerCase() === (staffName || '').trim().toLowerCase()
+    sa = staffAssignments.find(s =>
+      s &&
+      s.order_id === orderId &&
+      (!eventId || eventId === 'gen' || eventId === 'ev' || s.event_id === eventId) &&
+      (s.staff_name || '').trim().toLowerCase() === normStaffLower
     );
   }
 
+  const effectiveAssignId = assignmentId || sa?.assignment_id || '';
+  const effectiveOrderId = orderId || sa?.order_id || '';
+  const effectiveEventId = eventId || sa?.event_id || '';
+
   let rawLink: string | null = null;
-  if (assignmentId && rfList && rfList.length > 0) {
-    const match = rfList.find(rf => rf.assignment_id === assignmentId);
-    if (match) {
-      rawLink = match.server_path || null;
+
+  // 1. Latest raw_footage row matching exact assignment_id
+  if (effectiveAssignId && rfList && rfList.length > 0) {
+    const matches = rfList
+      .filter(rf => rf && rf.assignment_id === effectiveAssignId && cleanCandidate(rf.server_path || rf.drive_link))
+      .sort((a, b) => new Date(b.uploaded_date || 0).getTime() - new Date(a.uploaded_date || 0).getTime());
+    if (matches.length > 0) {
+      rawLink = cleanCandidate(matches[0].server_path || matches[0].drive_link);
+    }
+  }
+
+  // 2. Direct raw_footage_link or proofs.raw_footage_link on staff_assignments
+  if (!rawLink && sa) {
+    rawLink = cleanCandidate(sa.raw_footage_link || sa.drive_link || sa.raw_footage_location);
+    if (!rawLink && sa.proofs) {
+      try {
+        const proofsObj = typeof sa.proofs === 'string' ? JSON.parse(sa.proofs) : sa.proofs;
+        rawLink = cleanCandidate(proofsObj?.raw_footage_link || proofsObj?.drive_link);
+      } catch (_) {}
+    }
+  }
+
+  // 3. Fallback raw_footage row for same order + event uploaded by this exact staff member (when assignment_id was null)
+  if (!rawLink && effectiveOrderId && rfList && rfList.length > 0 && normStaffLower) {
+    const fallbackMatches = rfList
+      .filter(rf => {
+        if (!rf || rf.order_id !== effectiveOrderId || rf.assignment_id) return false;
+        const rfStaff = (rf.staff_name || rf.uploaded_by || '').trim().toLowerCase();
+        if (!rfStaff || rfStaff !== normStaffLower) return false;
+        if (effectiveEventId && effectiveEventId !== 'gen' && effectiveEventId !== 'ev' && rf.event_id && rf.event_id !== effectiveEventId) {
+          return false;
+        }
+        return Boolean(cleanCandidate(rf.server_path || rf.drive_link));
+      })
+      .sort((a, b) => new Date(b.uploaded_date || 0).getTime() - new Date(a.uploaded_date || 0).getTime());
+    if (fallbackMatches.length > 0) {
+      rawLink = cleanCandidate(fallbackMatches[0].server_path || fallbackMatches[0].drive_link);
+    }
+  }
+
+  // 4. Fallback to lead_equipment_history handover remarks strictly isolated to this assignment / staff / event
+  if (!rawLink && leadEquipmentHistory && leadEquipmentHistory.length > 0) {
+    const histMatches = leadEquipmentHistory
+      .filter(h => {
+        if (!h || !h.remarks) return false;
+        let parsed: any = {};
+        try {
+          parsed = typeof h.remarks === 'string' ? JSON.parse(h.remarks) : h.remarks;
+        } catch (_) {
+          return false;
+        }
+        const candidateLink = cleanCandidate(parsed?.raw_footage_link || parsed?.drive_link);
+        if (!candidateLink) return false;
+        const hAsg = parsed?.assignment_id || h.assignment_id || '';
+        if (effectiveAssignId && hAsg) {
+          return hAsg === effectiveAssignId;
+        }
+        if (effectiveOrderId && h.order_id !== effectiveOrderId && parsed?.order_id !== effectiveOrderId) {
+          return false;
+        }
+        const retBy = (h.returned_by || parsed?.staff_name || parsed?.uploaded_by || '').trim().toLowerCase();
+        if (normStaffLower && retBy && retBy !== normStaffLower) return false;
+        const hEv = parsed?.event_id || h.event_id || '';
+        if (effectiveEventId && effectiveEventId !== 'gen' && effectiveEventId !== 'ev' && hEv && hEv !== 'gen' && hEv !== 'ev' && hEv !== effectiveEventId) {
+          return false;
+        }
+        return true;
+      })
+      .sort((a, b) => new Date(b.returned_at || b.created_at || 0).getTime() - new Date(a.returned_at || a.created_at || 0).getTime());
+    if (histMatches.length > 0) {
+      try {
+        const parsed = typeof histMatches[0].remarks === 'string' ? JSON.parse(histMatches[0].remarks) : histMatches[0].remarks;
+        rawLink = cleanCandidate(parsed?.raw_footage_link || parsed?.drive_link);
+      } catch (_) {}
     }
   }
 
   return {
-    assignmentId: assignmentId || sa?.assignment_id || 'UNKNOWN',
-    orderId: orderId || sa?.order_id || 'UNKNOWN',
+    assignmentId: effectiveAssignId || 'UNKNOWN',
+    orderId: effectiveOrderId || 'UNKNOWN',
     eventId: sa?.event_id || eventId,
     eventName: sa?.event_name,
     staffName: sa?.staff_name || staffName,
-    staffRole: sa?.staff_role,
+    staffRole: sa?.staff_role ? String(sa.staff_role).replace(/[\uFEFF]+/g, '').trim() : undefined,
     rawFootageLink: rawLink,
     link: rawLink,
     updatedAt: sa?.updated_at,
@@ -1739,11 +1830,28 @@ export async function executeSaveStaffAssignments(params: ExecuteSaveAssignments
     const safeEventId = eventId ? (eventId.length > 50 ? eventId.slice(0, 50) : eventId) : eventId;
     const safeStaffId = resolvedStaffId ? (resolvedStaffId.length > 50 ? resolvedStaffId.slice(0, 50) : resolvedStaffId) : resolvedStaffId;
     const safeStaffType = staffType ? (staffType.length > 50 ? staffType.slice(0, 50) : staffType) : 'In-House';
-    const safeAssignStatus = (a.assignment_status || matched?.assignment_status || 'Assigned').slice(0, 50);
-    const safeTaskStatus = (a.task_status || matched?.task_status || 'Assigned').slice(0, 50);
+    // Never downgrade an already-started or completed task_status / assignment_status when re-saving crew on an order
+    const matchedTaskStatus = matched?.task_status ? String(matched.task_status).trim() : '';
+    const incomingTaskStatus = a.task_status ? String(a.task_status).trim() : '';
+    const resolvedTaskStatus =
+      matchedTaskStatus && getStageRank(matchedTaskStatus) > getStageRank(incomingTaskStatus)
+        ? matchedTaskStatus
+        : (incomingTaskStatus || matchedTaskStatus || 'Assigned');
+
+    const matchedAssignStatus = matched?.assignment_status ? String(matched.assignment_status).trim() : '';
+    const incomingAssignStatus = a.assignment_status ? String(a.assignment_status).trim() : '';
+    const isMatchedAssignCompleted = ['Completed', 'Event Completed', 'Project Completed'].includes(matchedAssignStatus);
+    const resolvedAssignStatus =
+      isMatchedAssignCompleted && (!incomingAssignStatus || ['Assigned', 'Pending'].includes(incomingAssignStatus))
+        ? matchedAssignStatus
+        : (incomingAssignStatus || matchedAssignStatus || 'Assigned');
+
+    const safeAssignStatus = resolvedAssignStatus.slice(0, 50);
+    const safeTaskStatus = resolvedTaskStatus.slice(0, 50);
     const aReportingTime = (a as any).reporting_time || matched?.reporting_time || null;
     const safeReportingTime = aReportingTime ? String(aReportingTime).slice(0, 50) : null;
     const safeUpdatedBy = changedBy ? (changedBy.length > 50 ? changedBy.slice(0, 50) : changedBy) : changedBy;
+    const incomingRawFootageLink = typeof a.raw_footage_link === 'string' ? a.raw_footage_link.trim() : '';
 
     const slotPayload = {
       assignment_id: safeAssignId,
@@ -1751,12 +1859,12 @@ export async function executeSaveStaffAssignments(params: ExecuteSaveAssignments
       order_id: safeOrderId,
       lead_id: safeLeadId,
       event_id: safeEventId,
-      event_name: a.event_name || null,
-      staff_role: roleName.trim() + getEventRolePadding(Math.max(0, allKnownEvents.indexOf(safeEventId || '')), slotNumber),
+      event_name: a.event_name || matched?.event_name || null,
+      staff_role: cleanRoleName + getEventRolePadding(Math.max(0, allKnownEvents.indexOf(safeEventId || '')), slotNumber),
       slot_number: slotNumber,
       staff_id: safeStaffId,
       staff_name: aStaffNameTrimmed,
-      mobile: a.mobile || (st as any)?.mobile || (st as any)?.phone || '',
+      mobile: a.mobile || matched?.mobile || (st as any)?.mobile || (st as any)?.phone || '',
       staff_type: safeStaffType,
       equipment: cleanEquipment,
       assigned_equipment: cleanEquipment,
@@ -1764,18 +1872,18 @@ export async function executeSaveStaffAssignments(params: ExecuteSaveAssignments
       assignment_status: safeAssignStatus,
       task_status: safeTaskStatus,
       reporting_time: safeReportingTime,
-      // Strictly preserve existing photos and footage unless explicitly passed in this assignment
-      equipment_received_photo: a.equipment_received_photo !== undefined ? a.equipment_received_photo : (matched?.equipment_received_photo || null),
-      equipment_handover_photo: a.equipment_handover_photo !== undefined ? a.equipment_handover_photo : (matched?.equipment_handover_photo || null),
-      equipment_handover_to: a.equipment_handover_to !== undefined ? a.equipment_handover_to : (matched?.equipment_handover_to || null),
-      equipment_handover_notes: a.equipment_handover_notes !== undefined ? a.equipment_handover_notes : (matched?.equipment_handover_notes || null),
-      event_start_photo: a.event_start_photo !== undefined ? a.event_start_photo : (matched?.event_start_photo || null),
-      event_start_time: a.event_start_time !== undefined ? a.event_start_time : (matched?.event_start_time || null),
-      event_end_photo: a.event_end_photo !== undefined ? a.event_end_photo : (matched?.event_end_photo || null),
-      event_end_time: a.event_end_time !== undefined ? a.event_end_time : (matched?.event_end_time || null),
-      raw_footage_link: a.raw_footage_link !== undefined ? a.raw_footage_link : (matched?.raw_footage_link || null),
+      // Strictly preserve existing photos and footage unless a non-empty replacement is explicitly supplied
+      equipment_received_photo: a.equipment_received_photo || matched?.equipment_received_photo || null,
+      equipment_handover_photo: a.equipment_handover_photo || matched?.equipment_handover_photo || null,
+      equipment_handover_to: a.equipment_handover_to || matched?.equipment_handover_to || null,
+      equipment_handover_notes: a.equipment_handover_notes || matched?.equipment_handover_notes || null,
+      event_start_photo: a.event_start_photo || matched?.event_start_photo || null,
+      event_start_time: a.event_start_time || matched?.event_start_time || null,
+      event_end_photo: a.event_end_photo || matched?.event_end_photo || null,
+      event_end_time: a.event_end_time || matched?.event_end_time || null,
+      raw_footage_link: incomingRawFootageLink || matched?.raw_footage_link || null,
       ...(((a as any).proofs !== undefined || matched?.proofs !== undefined) ? {
-        proofs: (a as any).proofs !== undefined ? (a as any).proofs : matched?.proofs
+        proofs: (a as any).proofs || matched?.proofs
       } : {}),
       updated_at: timestamp,
       updated_by: safeUpdatedBy
@@ -1849,14 +1957,7 @@ export async function executeSaveStaffAssignments(params: ExecuteSaveAssignments
   if (metaPayload?.remarks !== undefined) opUpdates.remarks = metaPayload.remarks;
   if (metaPayload?.eventDate) opUpdates.event_date = metaPayload.eventDate;
   if (metaPayload?.eventTime) opUpdates.event_time = metaPayload.eventTime;
-  if (targetStage) {
-    opUpdates.event_status = mapToSafeOperationsEventStatus(targetStage);
-    opUpdates.current_stage = targetStage;
-  }
-  opUpdates.assigned_staff = assignments.map(a => a.staff_name).join(', ');
-  opUpdates.assigned_roles = assignments.map(a => a.staff_role).join(', ');
-
-  // 5. Prepare order & lead updates
+  // 5. Prepare order & lead updates (and prevent operations.event_status downgrade when order has already advanced)
   const finalStage = targetStage || 'Assigned Crew';
   const existingStageClean = String(currentOrderStage || '').trim();
   const preventDowngradeStages = [
@@ -1875,6 +1976,13 @@ export async function executeSaveStaffAssignments(params: ExecuteSaveAssignments
     !preventDowngradeStages.includes(targetStage) &&
     !isExistingAdvanced
   );
+
+  if (targetStage && !isExistingAdvanced) {
+    opUpdates.event_status = mapToSafeOperationsEventStatus(targetStage);
+    opUpdates.current_stage = targetStage;
+  }
+  opUpdates.assigned_staff = assignments.map(a => a.staff_name).join(', ');
+  opUpdates.assigned_roles = assignments.map(a => a.staff_role).join(', ');
 
   const orderUpdates: any = {
     updated_by: changedBy,

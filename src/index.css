@@ -817,6 +817,22 @@ div.fixed.inset-0:has(#production-action-dropdown) {
   overflow-x: auto !important;
   box-sizing: border-box !important;
   -webkit-overflow-scrolling: touch !important;
+  touch-action: pan-x pan-y !important;
+}
+
+.prod-fullscreen-table-wrapper table {
+  width: max-content !important;
+  min-width: max(100%, 520px) !important;
+  max-width: none !important;
+  table-layout: auto !important;
+}
+
+.prod-fullscreen-table-wrapper table th,
+.prod-fullscreen-table-wrapper table th * {
+  white-space: nowrap !important;
+  word-break: normal !important;
+  overflow-wrap: normal !important;
+  word-wrap: normal !important;
 }
 
 /* Responsive grid stacking for mobile & tablet */
@@ -927,11 +943,19 @@ div.fixed.inset-0:has(h4 span.text-purple-300),
 }
 
 /* Guarantee internal scroll areas inside flex-column modals never freeze on mobile WebKit/Chrome/desktop */
-.fixed.inset-0 .overflow-y-auto,
-.fixed.inset-0 .overflow-auto {
+.fixed.inset-0 .overflow-y-auto {
   -webkit-overflow-scrolling: touch;
   overscroll-behavior: contain;
   touch-action: pan-y;
+}
+
+.fixed.inset-0 .overflow-auto,
+.fixed.inset-0 .overflow-x-auto,
+.fixed.inset-0 .overflow-y-auto.overflow-x-auto,
+.fixed.inset-0 [data-2d-scroll="true"] {
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  touch-action: pan-x pan-y !important;
 }
 
 .fixed.inset-0 .flex.flex-col > .overflow-y-auto,
@@ -939,6 +963,64 @@ div.fixed.inset-0:has(h4 span.text-purple-300),
 .fixed.inset-0 .flex.flex-col > .overflow-auto,
 .fixed.inset-0 .flex.flex-col > form > .overflow-auto {
   min-height: 0;
+}
+
+/* Production Lead - Assigned Team Popup: responsive mobile viewport fit & 2D table scrolling */
+#production_assigned_team_modal {
+  overflow: hidden !important;
+}
+
+#production_assigned_team_modal > div {
+  max-width: min(64rem, calc(100vw - 16px));
+  max-height: min(92vh, 92dvh, calc(100dvh - 16px)) !important;
+}
+
+#production_assigned_team_scroll_container {
+  flex: 1 1 auto !important;
+  min-height: 0 !important;
+  min-width: 0 !important;
+  width: 100% !important;
+  overflow-x: auto !important;
+  overflow-y: auto !important;
+  -webkit-overflow-scrolling: touch !important;
+  overscroll-behavior: contain !important;
+  touch-action: pan-x pan-y !important;
+}
+
+#production_assigned_team_modal table.prod-scrollable-data-table {
+  width: max-content !important;
+  min-width: max(100%, 780px) !important;
+  max-width: none !important;
+  table-layout: auto !important;
+  border-collapse: separate !important;
+  border-spacing: 0 !important;
+}
+
+#production_assigned_team_modal table.prod-scrollable-data-table th,
+#production_assigned_team_modal table.prod-scrollable-data-table td,
+#production_assigned_team_modal table.prod-scrollable-data-table th *,
+#production_assigned_team_modal table.prod-scrollable-data-table td * {
+  white-space: nowrap !important;
+  word-break: normal !important;
+  overflow-wrap: normal !important;
+  word-wrap: normal !important;
+}
+
+#production_assigned_team_modal table.prod-scrollable-data-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  background-color: #09090b;
+  border-bottom: 1px solid #18181b;
+  vertical-align: middle;
+}
+
+#production_assigned_team_modal table.prod-scrollable-data-table tbody td {
+  vertical-align: middle;
+}
+
+#production_assigned_team_modal table.prod-scrollable-data-table tbody tr:not(:last-child) td {
+  border-bottom: 1px solid #18181b;
 }
 
 /* Modal cards: maintain safe viewport bounds, avoid clipping, and center gracefully */

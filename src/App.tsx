@@ -8,6 +8,8 @@ import { AppLogo } from './components/AppLogo';
 import { ModuleErrorBoundary } from './components/ModuleErrorBoundary';
 import { GlobalToastPortal } from './components/ui/GlobalToastPortal';
 import { OperationsModule } from './components/OperationsModule';
+import { ProductionModule } from './components/ProductionModule';
+import { ProductionExtensionContainer } from './components/ProductionDashboardUpdates';
 import { initGlobalModalViewportHandler, initGlobalErrorViewportHandler, getAllMatchingOrderIds, calculateStaffActiveBookingsCount, formatDateToDDMMYYYY } from './utils';
 import { normalizeDateRangeBounds } from './utils/dateSortingAndFiltering';
 import { cleanupRealtimeChannel } from './utils/runtimeResilience';
@@ -147,16 +149,6 @@ const ProductionStaffReport = lazyWithRetry(
   () => import('./components/ProductionStaffReport').then(m => ({ default: m.ProductionStaffReport })),
   '/src/components/ProductionStaffReport.tsx',
   m => m.ProductionStaffReport
-);
-const ProductionModule = lazyWithRetry(
-  () => import('./components/ProductionModule').then(m => ({ default: m.ProductionModule })),
-  '/src/components/ProductionModule.tsx',
-  m => m.ProductionModule
-);
-const ProductionExtensionContainer = lazyWithRetry(
-  () => import('./components/ProductionDashboardUpdates').then(m => ({ default: m.ProductionExtensionContainer })),
-  '/src/components/ProductionDashboardUpdates.tsx',
-  m => m.ProductionExtensionContainer
 );
 const StaffManagementModule = lazyWithRetry(
   () => import('./components/StaffManagementModule').then(m => ({ default: m.StaffManagementModule })),
@@ -1454,7 +1446,7 @@ const MainAppContent: React.FC = () => {
                       )}
                       {activeTab === 'production' && (currentRole === 'Business Owner' || currentRole === 'Production Team') && (
                         <>
-                          <ProductionModule activeSubTab={activeSubTab} setActiveSubTab={setActiveSubTab} />
+                          <ProductionModule activeSubTab={activeSubTab as any} setActiveSubTab={setActiveSubTab} />
                           <ProductionExtensionContainer />
                         </>
                       )}

@@ -3,10 +3,12 @@ import path from 'path';
 import fs from 'fs';
 import cors from 'cors';
 import crypto from 'crypto';
+import zlib from 'zlib';
 import { execFile } from 'child_process';
 import util from 'util';
 import { fileURLToPath } from 'url';
 const execFileAsync = util.promisify(execFile);
+const gzipAsync = util.promisify(zlib.gzip);
 import { createProxyMiddleware } from 'http-proxy-middleware';
 import dotenv from 'dotenv';
 import { createClient } from '@supabase/supabase-js';
@@ -1290,7 +1292,8 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
     uErr: any;
   } | null = null;
   let directoryCacheInFlight: Promise<any> | null = null;
-  const DIRECTORY_CACHE_TTL_MS = 60_000;
+  const DIRECTORY_CACHE_TTL_MS = 300_000;
+  const DIRECTORY_CACHE_SWR_MS = 60_000;
 
   type VerifiedJwtIdentity = {
     id?: string | null;
@@ -1351,7 +1354,7 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
     leads: [1, 15],
     orders: [2, 15],
     operations: [3, 15],
-    raw_footage: [4],
+    raw_footage: [4, 13],
     production: [5, 15],
     payments: [6],
     operations_staff: [8],
@@ -1359,11 +1362,11 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
     equipment: [10],
     lead_packages: [11],
     packages: [12],
-    staff_assignments: [13, 15],
+    staff_assignments: [13, 4, 15],
     quotations: [14],
     lead_status_history: [15],
     lead_staff_assignment_history: [16],
-    lead_equipment_history: [17, 19],
+    lead_equipment_history: [17, 19, 13],
     equipment_handovers: [17, 19],
     lead_events: [18],
     production_specialties: [20],
@@ -1372,28 +1375,55 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
     calendar_memos: [23],
     payment_history: [24]
   };
-  let selectAllCache: { timestamp: number; payload: { success: boolean; data: any[]; errors: any[] } } | null = null;
+  type SelectAllCacheEntry = {
+    timestamp: number;
+    payload: { success: boolean; data: any[]; errors: any[] };
+    jsonBuffer?: Buffer;
+    gzipBuffer?: Buffer;
+  };
+  let selectAllCache: SelectAllCacheEntry | null = null;
   let selectAllDirtyIndices = new Set<number>();
+  let selectAllPendingDirtySinceInFlight = new Set<number>();
+  let selectAllFullInvalidatedDuringFlight = false;
+  let selectAllMutationEpoch = 0;
   let selectAllInFlight: Promise<{ success: boolean; data: any[]; errors: any[] }> | null = null;
-  const SELECT_ALL_CACHE_TTL_MS = 120_000;
+  const SELECT_ALL_CACHE_TTL_MS = 300_000;
+  const SELECT_ALL_CACHE_SWR_MS = 60_000;
 
   const authUserEmailCache = new Map<string, { email: string; timestamp: number }>();
   const AUTH_EMAIL_CACHE_TTL_MS = 60_000;
 
   function invalidateServerCaches(table?: string) {
+    selectAllMutationEpoch += 1;
     if (!table) {
       selectAllCache = null;
       selectAllDirtyIndices.clear();
+      selectAllPendingDirtySinceInFlight.clear();
+      if (selectAllInFlight) {
+        selectAllFullInvalidatedDuringFlight = true;
+      }
       directoryCache = null;
       verifiedJwtCache.clear();
       return;
     }
     const indices = SELECT_ALL_TABLE_TO_INDICES[table];
-    if (selectAllCache && indices && indices.length > 0) {
-      indices.forEach(idx => selectAllDirtyIndices.add(idx));
+    if (indices && indices.length > 0) {
+      if (selectAllCache) {
+        indices.forEach(idx => selectAllDirtyIndices.add(idx));
+      }
+      if (selectAllInFlight) {
+        indices.forEach(idx => selectAllPendingDirtySinceInFlight.add(idx));
+      }
+      if (!selectAllCache && !selectAllInFlight) {
+        selectAllDirtyIndices.clear();
+      }
     } else {
       selectAllCache = null;
       selectAllDirtyIndices.clear();
+      selectAllPendingDirtySinceInFlight.clear();
+      if (selectAllInFlight) {
+        selectAllFullInvalidatedDuringFlight = true;
+      }
     }
     if (['users', 'operations_staff', 'production_staff', 'staff'].includes(table)) {
       directoryCache = null;
@@ -1645,13 +1675,8 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
     return { ok: true };
   }
 
-  async function getDirectoryTablesCached(db: any) {
-    if (directoryCache && Date.now() - directoryCache.timestamp < DIRECTORY_CACHE_TTL_MS) {
-      return directoryCache;
-    }
-    if (directoryCacheInFlight) {
-      return withServerTimeout(directoryCacheInFlight, 15000, 'Directory cache fetch');
-    }
+  function refreshDirectoryCacheInFlight(db: any) {
+    if (directoryCacheInFlight) return directoryCacheInFlight;
     directoryCacheInFlight = (async () => {
       try {
         const [opRes, prodRes, usersRes] = await withServerTimeout(
@@ -1683,11 +1708,26 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
     return directoryCacheInFlight;
   }
 
+  async function getDirectoryTablesCached(db: any) {
+    const now = Date.now();
+    if (directoryCache && now - directoryCache.timestamp < DIRECTORY_CACHE_TTL_MS) {
+      if (now - directoryCache.timestamp >= DIRECTORY_CACHE_SWR_MS && !directoryCacheInFlight) {
+        refreshDirectoryCacheInFlight(db).catch(() => {});
+      }
+      return directoryCache;
+    }
+    if (directoryCacheInFlight) {
+      return withServerTimeout(directoryCacheInFlight, 15000, 'Directory cache fetch');
+    }
+    return refreshDirectoryCacheInFlight(db);
+  }
+
   async function executeWithSelfHealing(table: string, operation: 'insert' | 'update' | 'upsert', payload: any, matchCol?: string, matchVal?: any) {
     if (NON_EXISTENT_LOG_TABLES.has(table)) {
       return { success: true, data: Array.isArray(payload) ? payload : [payload] };
     }
     invalidateServerCaches(table);
+    try {
     const db = getServerSupabase();
 
     // Ensure package_id default for lead_packages (foreign key 23503 is handled on demand in the retry loop below without pre-SELECT overhead)
@@ -2203,6 +2243,33 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
         return { success: true, data: [] };
       }
 
+      // Deduplicate raw_footage per assignment_id on insert/upsert so re-submissions update the exact staff slot instead of creating conflicting rows or overwriting another staff member's slot
+      if (table === 'raw_footage' && (operation === 'insert' || operation === 'upsert') && currentPayload && !Array.isArray(currentPayload)) {
+        const rfAssignId = typeof currentPayload.assignment_id === 'string' ? currentPayload.assignment_id.trim() : '';
+        if (rfAssignId) {
+          const { data: existingForAssign } = await db
+            .from('raw_footage')
+            .select('*')
+            .eq('assignment_id', rfAssignId)
+            .order('uploaded_date', { ascending: false });
+          if (Array.isArray(existingForAssign) && existingForAssign.length > 0) {
+            const targetRow = existingForAssign[0];
+            const mergedRf = {
+              ...currentPayload,
+              tracking_id: targetRow.tracking_id
+            };
+            const updExisting = await db
+              .from('raw_footage')
+              .update(mergedRf)
+              .eq('tracking_id', targetRow.tracking_id)
+              .select();
+            if (!updExisting.error && Array.isArray(updExisting.data) && updExisting.data.length > 0) {
+              return { success: true, data: updExisting.data };
+            }
+          }
+        }
+      }
+
       let res: any;
       if (operation === 'insert') {
         res = await db.from(table).insert(currentPayload).select();
@@ -2210,6 +2277,33 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
         res = await db.from(table).upsert(currentPayload).select();
       } else if (operation === 'update') {
         res = await db.from(table).update(currentPayload).eq(matchCol!, matchVal).select();
+        // Recover if staff_assignments update matched 0 rows due to whitespace/BOM or synthetic assignment_id mismatch
+        if (
+          table === 'staff_assignments' &&
+          !res?.error &&
+          Array.isArray(res?.data) &&
+          res.data.length === 0 &&
+          matchCol === 'assignment_id' &&
+          matchVal &&
+          currentPayload &&
+          !Array.isArray(currentPayload)
+        ) {
+          const cleanMatchId = String(matchVal).trim();
+          const { data: trimmedMatch } = await db
+            .from('staff_assignments')
+            .select('*')
+            .ilike('assignment_id', cleanMatchId);
+          if (Array.isArray(trimmedMatch) && trimmedMatch.length === 1) {
+            const retryUpd = await db
+              .from('staff_assignments')
+              .update(currentPayload)
+              .eq('assignment_id', trimmedMatch[0].assignment_id)
+              .select();
+            if (!retryUpd.error && Array.isArray(retryUpd.data) && retryUpd.data.length > 0) {
+              res = retryUpd;
+            }
+          }
+        }
       }
 
       if (!res?.error) {
@@ -2248,35 +2342,95 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
               created_at: new Date().toISOString()
             }, { onConflict: 'package_id' });
           } catch (e) {}
+        } else if ((table === 'raw_footage' || table === 'staff_assignments') && item?.order_id && String(res.error.message || '').includes('order_id')) {
+          try {
+            const rawInputItem = Array.isArray(payload) ? payload[0] : payload;
+            const rawOrderStr = String(item.order_id).trim();
+            const compactOrderId = rawOrderStr.replace(/^OR-/i, 'OR');
+            const numericPart = rawOrderStr.replace(/^(OR-|OR|LD-|LD)/i, '').trim();
+            const candidateLeadId = String(item.lead_id || rawInputItem?.lead_id || '').trim();
+            let resolvedOrderId: string | null = null;
+
+            if (item.assignment_id && table === 'raw_footage') {
+              const { data: byAssign } = await db.from('staff_assignments').select('order_id').eq('assignment_id', String(item.assignment_id).trim()).limit(1);
+              if (byAssign && byAssign.length > 0 && byAssign[0].order_id) resolvedOrderId = byAssign[0].order_id;
+            }
+            if (!resolvedOrderId && candidateLeadId) {
+              const { data: byLead } = await db.from('orders').select('order_id').eq('lead_id', candidateLeadId).limit(1);
+              if (byLead && byLead.length > 0) resolvedOrderId = byLead[0].order_id;
+            }
+            if (!resolvedOrderId && compactOrderId !== rawOrderStr) {
+              const { data: byCompact } = await db.from('orders').select('order_id').eq('order_id', compactOrderId).limit(1);
+              if (byCompact && byCompact.length > 0) resolvedOrderId = byCompact[0].order_id;
+            }
+            if (!resolvedOrderId && numericPart && /^\d+$/.test(numericPart)) {
+              const { data: byDerivedLead } = await db.from('orders').select('order_id').in('lead_id', [`LD${numericPart}`, `LD-${numericPart}`]).limit(1);
+              if (byDerivedLead && byDerivedLead.length > 0) resolvedOrderId = byDerivedLead[0].order_id;
+            }
+            if (resolvedOrderId && resolvedOrderId !== rawOrderStr) {
+              if (Array.isArray(currentPayload)) {
+                currentPayload = currentPayload.map((r: any) => (r && r.order_id === rawOrderStr ? { ...r, order_id: resolvedOrderId } : r));
+              } else {
+                currentPayload = { ...currentPayload, order_id: resolvedOrderId };
+              }
+              continue;
+            }
+          } catch (e) {}
         }
       }
 
-      // Handle raw_footage constraint violations / duplicate tracking or order_id
+      // Handle raw_footage constraint violations without EVER overwriting another staff member's assignment_id row
       if (table === 'raw_footage' && (res.error?.code === '23505' || res.error?.code === '23502')) {
-        console.warn(`[Server DB] Handled constraint on raw_footage (${res.error.code}). Attempting upsert / update by order_id.`);
+        console.warn(`[Server DB] Handled constraint on raw_footage (${res.error.code}). Resolving isolated target row.`);
         const rfItem = Array.isArray(currentPayload) ? currentPayload[0] : currentPayload;
         if (rfItem && rfItem.order_id) {
-          const { data: existingRows } = await db.from('raw_footage').select('*').eq('order_id', rfItem.order_id);
+          const { data: existingRows } = await db
+            .from('raw_footage')
+            .select('*')
+            .eq('order_id', rfItem.order_id)
+            .order('uploaded_date', { ascending: false });
           if (existingRows && existingRows.length > 0) {
-            const existing = existingRows[0];
-            const { data: updRf } = await db.from('raw_footage').update({
-              server_path: rfItem.server_path || existing.server_path,
-              uploaded_by: rfItem.uploaded_by || existing.uploaded_by,
-              uploaded_date: rfItem.uploaded_date || existing.uploaded_date || new Date().toISOString(),
-              raw_received: rfItem.raw_received !== undefined ? rfItem.raw_received : existing.raw_received,
-              status: rfItem.status || existing.status || 'Received'
-            }).eq('tracking_id', existing.tracking_id).select();
-            if (updRf && updRf.length > 0) {
-              return { success: true, data: updRf };
+            const targetAssignId = typeof rfItem.assignment_id === 'string' ? rfItem.assignment_id.trim() : '';
+            const existing = existingRows.find((r: any) =>
+              (rfItem.tracking_id && r.tracking_id === rfItem.tracking_id) ||
+              (targetAssignId && r.assignment_id === targetAssignId) ||
+              (!targetAssignId && !r.assignment_id)
+            );
+            if (existing) {
+              const { data: updRf } = await db.from('raw_footage').update({
+                server_path: rfItem.server_path ?? existing.server_path,
+                drive_link: rfItem.drive_link ?? rfItem.server_path ?? existing.drive_link,
+                assignment_id: rfItem.assignment_id ?? existing.assignment_id ?? null,
+                event_id: rfItem.event_id ?? existing.event_id ?? null,
+                event_name: rfItem.event_name ?? existing.event_name ?? null,
+                uploaded_by: rfItem.uploaded_by || existing.uploaded_by,
+                uploaded_date: rfItem.uploaded_date || existing.uploaded_date || new Date().toISOString(),
+                raw_received: rfItem.raw_received !== undefined ? rfItem.raw_received : existing.raw_received,
+                status: rfItem.status || existing.status || 'Received'
+              }).eq('tracking_id', existing.tracking_id).select();
+              if (updRf && updRf.length > 0) {
+                return { success: true, data: updRf };
+              }
+            } else if (res.error?.code === '23505') {
+              // tracking_id collided across orders; regenerate unique tracking_id and insert clean isolated row
+              const freshTrackingId = `TRK-${Date.now().toString(36).toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`;
+              const { data: insRf, error: insRfErr } = await db
+                .from('raw_footage')
+                .insert({ ...rfItem, tracking_id: freshTrackingId })
+                .select();
+              if (!insRfErr && insRf && insRf.length > 0) {
+                return { success: true, data: insRf };
+              }
             }
           }
         }
       }
 
-      if (table === 'staff_assignments') {
-        console.warn(`[Server DB] Handled constraint/error on staff_assignments (${res.error?.message || res.error?.code}). Ensuring isolated slot assignment without overwriting other slots.`);
+      if (table === 'staff_assignments' && (operation === 'insert' || operation === 'upsert') && res.error?.code === '23505') {
+        console.warn(`[Server DB] Handled unique constraint on staff_assignments (${res.error?.message || res.error?.code}). Ensuring isolated slot assignment without overwriting other slots.`);
         const items = Array.isArray(currentPayload) ? currentPayload : [currentPayload];
         const updatedRows: any[] = [];
+        let allPersisted = true;
         for (const itm of items) {
           if (!itm) continue;
           let handled = false;
@@ -2318,19 +2472,23 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
           }
 
           // 3. Fallback: upsert as independent record with isolated assignment_id
-          // CRITICAL: NEVER match or overwrite by order_id + staff_name or staff_id alone!
           if (!handled) {
             const assignId = targetAssignId || `ASST-${itm.order_id || 'gen'}-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
             const cleanItm = { ...itm, assignment_id: assignId };
             const { data: upsertData, error: upsertErr } = await db.from('staff_assignments').upsert(cleanItm, { onConflict: 'assignment_id' }).select();
             if (!upsertErr && upsertData && upsertData.length > 0) {
               updatedRows.push(upsertData[0]);
-            } else {
-              updatedRows.push(cleanItm);
+              handled = true;
             }
           }
+
+          if (!handled) {
+            allPersisted = false;
+          }
         }
-        return { success: true, data: updatedRows.length > 0 ? updatedRows : (Array.isArray(currentPayload) ? currentPayload : [currentPayload]) };
+        if (allPersisted && updatedRows.length > 0) {
+          return { success: true, data: updatedRows };
+        }
       }
 
       lastError = res.error;
@@ -2350,6 +2508,9 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
       console.error(`[Server DB ${operation} Error] ${table}:`, lastError);
     }
     return { success: false, error: lastError?.message || String(lastError) };
+    } finally {
+      invalidateServerCaches(table);
+    }
   }
 
   // --- Google Sheets Backup Logic ---
@@ -3127,16 +3288,22 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
     };
   }
 
-  async function fetchSelectAllPayload(forceFull = false): Promise<{ success: boolean; data: any[]; errors: any[] }> {
+  async function fetchSelectAllPayload(forceFull = false, backgroundRefresh = false): Promise<{ success: boolean; data: any[]; errors: any[] }> {
     const now = Date.now();
     const cacheIsFresh = selectAllCache && now - selectAllCache.timestamp < SELECT_ALL_CACHE_TTL_MS;
 
-    if (!forceFull && cacheIsFresh && selectAllDirtyIndices.size === 0) {
+    if (!forceFull && !backgroundRefresh && cacheIsFresh && selectAllDirtyIndices.size === 0) {
+      if (now - selectAllCache!.timestamp >= SELECT_ALL_CACHE_SWR_MS && !selectAllInFlight) {
+        fetchSelectAllPayload(false, true).catch(() => {});
+      }
       return selectAllCache!.payload;
     }
 
     if (!selectAllInFlight) {
       selectAllInFlight = (async () => {
+        const startEpoch = selectAllMutationEpoch;
+        selectAllPendingDirtySinceInFlight.clear();
+        selectAllFullInvalidatedDuringFlight = false;
         try {
           const db = getServerSupabase();
           const mapHandoversFromHistory = (histData: any[]) =>
@@ -3250,9 +3417,23 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
             data[2] = sortRecordsByUpcomingEventDate(data[2], sortCtx);
           }
 
-          selectAllDirtyIndices.clear();
           const payload = { success: true, data, errors };
-          selectAllCache = { timestamp: Date.now(), payload };
+          const jsonBuffer = Buffer.from(JSON.stringify(payload), 'utf8');
+          const gzipBuffer = await gzipAsync(jsonBuffer, { level: 6 }).catch(() => undefined);
+          if (selectAllMutationEpoch === startEpoch) {
+            selectAllDirtyIndices.clear();
+            selectAllCache = { timestamp: Date.now(), payload, jsonBuffer, gzipBuffer };
+          } else if (selectAllFullInvalidatedDuringFlight) {
+            selectAllDirtyIndices.clear();
+            selectAllPendingDirtySinceInFlight.clear();
+            selectAllFullInvalidatedDuringFlight = false;
+            selectAllCache = null;
+          } else {
+            // Preserve base cache for untouched tables, but keep mutated table indices marked dirty so the next read immediately refreshes them
+            selectAllDirtyIndices = new Set(selectAllPendingDirtySinceInFlight);
+            selectAllPendingDirtySinceInFlight.clear();
+            selectAllCache = { timestamp: Date.now(), payload, jsonBuffer, gzipBuffer };
+          }
           return payload;
         } finally {
           selectAllInFlight = null;
@@ -3260,17 +3441,23 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
       })();
     }
 
-    return withServerTimeout(selectAllInFlight, 22000, '/api/db/select-all').catch((err) => {
+    const resultPayload = await withServerTimeout(selectAllInFlight, 22000, '/api/db/select-all').catch((err) => {
       selectAllInFlight = null;
       throw err;
     });
+
+    // If a DB write invalidated slots while the shared in-flight batch was running, perform one quick incremental refresh of the dirty slots so callers never receive stale pre-mutation rows
+    if (!forceFull && !backgroundRefresh && (selectAllDirtyIndices.size > 0 || !selectAllCache)) {
+      return fetchSelectAllPayload(false, false);
+    }
+    return resultPayload;
   }
 
   function warmSelectAllBackground() {
     const now = Date.now();
-    const isFresh = selectAllCache && now - selectAllCache.timestamp < SELECT_ALL_CACHE_TTL_MS && selectAllDirtyIndices.size === 0;
+    const isFresh = selectAllCache && now - selectAllCache.timestamp < SELECT_ALL_CACHE_SWR_MS && selectAllDirtyIndices.size === 0;
     if (isFresh || selectAllInFlight) return;
-    fetchSelectAllPayload(false).catch(() => {});
+    fetchSelectAllPayload(false, true).catch(() => {});
   }
 
   function warmServerCachesBackground() {
@@ -3284,6 +3471,35 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
     } catch (_) {}
   }
 
+  async function sendCompressedJson(
+    req: express.Request,
+    res: express.Response,
+    payload: any,
+    precomputed?: { jsonBuffer?: Buffer; gzipBuffer?: Buffer } | null
+  ) {
+    const acceptsGzip = /\bgzip\b/i.test(String(req.headers['accept-encoding'] || ''));
+    res.setHeader('Vary', 'Accept-Encoding');
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+
+    if (acceptsGzip && precomputed?.gzipBuffer) {
+      res.setHeader('Content-Encoding', 'gzip');
+      return res.status(200).end(precomputed.gzipBuffer);
+    }
+    if (!acceptsGzip && precomputed?.jsonBuffer) {
+      return res.status(200).end(precomputed.jsonBuffer);
+    }
+
+    const rawBuf = precomputed?.jsonBuffer || Buffer.from(JSON.stringify(payload), 'utf8');
+    if (acceptsGzip && rawBuf.length > 2048) {
+      const gz = await gzipAsync(rawBuf, { level: 6 }).catch(() => null);
+      if (gz) {
+        res.setHeader('Content-Encoding', 'gzip');
+        return res.status(200).end(gz);
+      }
+    }
+    return res.status(200).end(rawBuf);
+  }
+
   app.post('/api/db/select-all', async (req, res) => {
     try {
       const caller = await requireAuthenticatedCaller(req, res);
@@ -3295,6 +3511,7 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
       const clientTodayYMD = /^\d{4}-\d{2}-\d{2}$/.test(rawToday) ? rawToday : '';
       const serverTodayYMD = getLocalTodayYMD();
       const responsePayload = await fetchSelectAllPayload(forceFull);
+      const cachedMatch = selectAllCache && selectAllCache.payload === responsePayload ? selectAllCache : null;
       const isOldestSort = requestedSort === 'oldest' || requestedSort === 'desc';
       const isExplicitAscSort = requestedSort === 'asc';
       const needsCustomToday = Boolean(clientTodayYMD && clientTodayYMD !== serverTodayYMD);
@@ -3320,9 +3537,9 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
               ? [...clonedData[2]].sort((a, b) => compareByEventDateColumnMode(a, b, 'asc', sortCtx))
               : sortRecordsByUpcomingEventDate(clonedData[2], sortCtx);
         }
-        return res.json({ ...responsePayload, data: clonedData });
+        return await sendCompressedJson(req, res, { ...responsePayload, data: clonedData }, null);
       }
-      res.json(responsePayload);
+      await sendCompressedJson(req, res, responsePayload, cachedMatch);
     } catch (err: any) {
       console.error('[Server DB Select All Exception]', err);
       if (!res.headersSent) {
@@ -5109,6 +5326,12 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
     }
   });
 
+  // Lightweight no-data pre-warm endpoint invoked when LoginScreen mounts so directory & compressed dashboard caches are warm before sign-in click
+  app.post('/api/auth/prewarm', (_req, res) => {
+    warmServerCachesBackground();
+    res.status(200).json({ ok: true });
+  });
+
   // Consolidated single-round-trip login endpoint (directory lookup + ephemeral-client auth + role/status check + manager token mint + dashboard cache warm)
   app.post('/api/auth/login', async (req, res) => {
     const { identifier, password } = req.body || {};
@@ -5259,7 +5482,9 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
       const isCandidateStaffOnly = (u: any) => {
         const sysRole = isSystemDivisionAccountServer({ id: u?.id, email: u?.email });
         if (sysRole) return false;
-        const lowerRole = String(u?.role || '').trim().toLowerCase();
+        const trimmedRole = String(u?.role || '').trim();
+        if (MANAGER_ROLES_SET.has(trimmedRole)) return false;
+        const lowerRole = trimmedRole.toLowerCase();
         if (lowerRole.includes('staff') || lowerRole.includes('editor') || lowerRole.includes('photographer') || lowerRole.includes('drone') || lowerRole.includes('cinematographer')) {
           return true;
         }
@@ -5270,19 +5495,20 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
       const primaryDbManagerMatch = activeDbManagerMatches[0] || null;
 
       // Ephemeral per-request Supabase Auth client (never shares mutable auth session across concurrent users)
+      const signInTimeoutMs = primaryDbManagerMatch ? 4000 : 10000;
       const attemptSupabaseSignIn = async (loginEmail: string) => {
         const ephemeralAuthClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
           auth: { persistSession: false, autoRefreshToken: false }
         });
         let resAttempt = await withServerTimeout(
           ephemeralAuthClient.auth.signInWithPassword({ email: loginEmail, password: rawPwd }),
-          10000,
+          signInTimeoutMs,
           'Supabase Auth signIn'
         );
         if (resAttempt.error && cleanPwd && cleanPwd !== rawPwd) {
           const trimmedAttempt = await withServerTimeout(
             ephemeralAuthClient.auth.signInWithPassword({ email: loginEmail, password: cleanPwd }),
-            10000,
+            signInTimeoutMs,
             'Supabase Auth trimmed signIn'
           );
           if (!trimmedAttempt.error && trimmedAttempt.data?.session && trimmedAttempt.data?.user) {

@@ -120,7 +120,8 @@ export function getAllStaffStatusesForOrder(
   currentNextStatuses?: Record<string, string>,
   orders?: Order[],
   leads?: Lead[],
-  staffAssignments?: StaffAssignment[]
+  staffAssignments?: StaffAssignment[],
+  updatingAssignmentId?: string
 ): string[] {
   const staffStatusesList: string[] = [];
 
@@ -128,7 +129,10 @@ export function getAllStaffStatusesForOrder(
   const leadObj = leads?.find(l => l.lead_id === (orderObj?.lead_id || orderId));
 
   const matchingAssignments = staffAssignments?.filter(
-    sa => sa.order_id === orderId && sa.assignment_status !== 'Cancelled'
+    sa =>
+      (sa.order_id === orderId || (leadObj?.lead_id && sa.lead_id === leadObj.lead_id)) &&
+      sa.assignment_status !== 'Cancelled' &&
+      sa.assignment_status !== 'Rejected'
   ) || [];
 
   if (matchingAssignments.length > 0) {
@@ -136,15 +140,29 @@ export function getAllStaffStatusesForOrder(
       const nameLower = (sa.staff_name || '').trim().toLowerCase();
       if (!nameLower) return;
 
+      const isTargetSlot = Boolean(
+        updatingStaffStatus &&
+        ((updatingAssignmentId && sa.assignment_id)
+          ? sa.assignment_id === updatingAssignmentId
+          : (updatingStaffName && nameLower === updatingStaffName.trim().toLowerCase()))
+      );
+
       let st = 'Pending';
-      if (updatingStaffName && nameLower === updatingStaffName.trim().toLowerCase() && updatingStaffStatus) {
+      if (isTargetSlot && updatingStaffStatus) {
         st = updatingStaffStatus;
       } else {
         if (currentNextStatuses) {
           const keysToTry = [
-            `${orderId}_${sa.event_id || 'gen'}_${nameLower}`,
-            `${orderId}_gen_${nameLower}`,
-            `${orderId}_${nameLower}`
+            ...(sa.assignment_id ? [
+              `${orderId}_${sa.assignment_id}_${sa.event_id || 'ev'}_${nameLower}`,
+              `${orderId}_${sa.assignment_id}_gen_${nameLower}`,
+              `${orderId}_${sa.assignment_id}_${nameLower}`
+            ] : []),
+            ...(!updatingAssignmentId ? [
+              `${orderId}_${sa.event_id || 'gen'}_${nameLower}`,
+              `${orderId}_gen_${nameLower}`,
+              `${orderId}_${nameLower}`
+            ] : [])
           ];
           for (const k of keysToTry) {
             if (currentNextStatuses[k]) {
@@ -153,12 +171,13 @@ export function getAllStaffStatusesForOrder(
             }
           }
         }
-        if (st === 'Pending') {
-          if (sa.task_status && !['Assigned', 'Unassigned'].includes(sa.task_status)) {
-            st = sa.task_status;
-          } else if (sa.assignment_status && !['Assigned', 'Unassigned'].includes(sa.assignment_status)) {
-            st = sa.assignment_status;
-          }
+        const dbTaskStatus = (sa.task_status && !['Assigned', 'Unassigned', 'Pending'].includes(sa.task_status))
+          ? sa.task_status
+          : (sa.assignment_status && !['Assigned', 'Unassigned', 'Pending'].includes(sa.assignment_status)
+              ? sa.assignment_status
+              : '');
+        if (dbTaskStatus && (st === 'Pending' || getStageRank(dbTaskStatus) > getStageRank(st))) {
+          st = dbTaskStatus;
         }
       }
       staffStatusesList.push(st);

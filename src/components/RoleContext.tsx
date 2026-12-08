@@ -3006,6 +3006,48 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
               }
             }
 
+            if (table === 'raw_footage') {
+              const insertedItems = Array.isArray(resJson.data)
+                ? resJson.data
+                : (resJson.data ? [resJson.data] : (Array.isArray(sanitized) ? sanitized : [sanitized]));
+              setRawFootage(prev => {
+                let next = [...prev];
+                for (const item of insertedItems) {
+                  if (!item) continue;
+                  const idx = next.findIndex(r =>
+                    (item.tracking_id && r.tracking_id === item.tracking_id) ||
+                    (item.assignment_id && r.assignment_id && r.assignment_id === item.assignment_id)
+                  );
+                  if (idx >= 0) next[idx] = { ...next[idx], ...item };
+                  else next.push(item);
+                }
+                try { localStorage.setItem('erp_raw_footage', JSON.stringify(next)); } catch (_) {}
+                return next;
+              });
+            }
+            if (table === 'staff_assignments') {
+              const insertedItems = Array.isArray(resJson.data)
+                ? resJson.data
+                : (resJson.data ? [resJson.data] : (Array.isArray(sanitized) ? sanitized : [sanitized]));
+              setStaffAssignments(prev => {
+                let next = [...prev];
+                for (const item of insertedItems) {
+                  if (!item) continue;
+                  const idx = next.findIndex(a => item.assignment_id && a.assignment_id === item.assignment_id);
+                  if (idx >= 0) next[idx] = { ...next[idx], ...item };
+                  else next.push(item);
+                }
+                try { localStorage.setItem('erp_staff_assignments', JSON.stringify(next)); } catch (_) {}
+                return next;
+              });
+            }
+            if (table === 'lead_equipment_history') {
+              const insertedItems = Array.isArray(resJson.data)
+                ? resJson.data
+                : (resJson.data ? [resJson.data] : (Array.isArray(sanitized) ? sanitized : [sanitized]));
+              setLeadEquipmentHistory(prev => [...insertedItems.filter(Boolean), ...prev]);
+            }
+
             broadcastSyncPing();
             return { success: true, data: resJson.data };
           } else {
@@ -4091,8 +4133,15 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
             }
           } catch (_) {}
 
+          const cachedEditorById = new Map<string, EditorAssignment>();
+          for (const c of cachedAssignments) {
+            if (c?.assignment_id && !cachedEditorById.has(c.assignment_id)) {
+              cachedEditorById.set(c.assignment_id, c);
+            }
+          }
+
           setEditorAssignments(dbAssignList.map((item: any) => {
-            const cached = cachedAssignments.find(c => c.assignment_id === item.assignment_id);
+            const cached = item?.assignment_id ? cachedEditorById.get(item.assignment_id) : undefined;
             return {
               ...cached,
               ...item,
@@ -4248,6 +4297,62 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
             if (raw) cachedAssignments = JSON.parse(raw);
           } catch (e) {}
 
+          const cachedByAssignId = new Map<string, any>();
+          const cachedByTaskId = new Map<string, any>();
+          const cachedByOrderId = new Map<string, any[]>();
+          if (Array.isArray(cachedAssignments)) {
+            for (const c of cachedAssignments) {
+              if (!c) continue;
+              if (c.assignment_id && !cachedByAssignId.has(c.assignment_id)) {
+                cachedByAssignId.set(c.assignment_id, c);
+              }
+              if (c.task_id && !cachedByTaskId.has(c.task_id)) {
+                cachedByTaskId.set(c.task_id, c);
+              }
+              if (c.order_id) {
+                const list = cachedByOrderId.get(c.order_id);
+                if (list) list.push(c);
+                else cachedByOrderId.set(c.order_id, [c]);
+              }
+            }
+          }
+
+          const latestRfLinkByAssignId = new Map<string, { ts: number; link: string }>();
+          if (Array.isArray(dbRawFootage)) {
+            for (const rf of dbRawFootage) {
+              if (!rf || !rf.assignment_id) continue;
+              const link = String(rf.server_path || rf.drive_link || '').trim();
+              if (!link) continue;
+              const rawTs = new Date(rf.uploaded_date || 0).getTime();
+              const ts = isNaN(rawTs) ? 0 : rawTs;
+              const prev = latestRfLinkByAssignId.get(rf.assignment_id);
+              if (!prev || ts > prev.ts) {
+                latestRfLinkByAssignId.set(rf.assignment_id, { ts, link });
+              }
+            }
+          }
+
+          const latestHistLinkByAssignId = new Map<string, { ts: number; link: string }>();
+          if (Array.isArray(dbLeadEquipmentHistory)) {
+            for (const h of dbLeadEquipmentHistory) {
+              if (!h || !h.remarks) continue;
+              try {
+                const p = typeof h.remarks === 'string' ? JSON.parse(h.remarks) : h.remarks;
+                const pAssignId = typeof p?.assignment_id === 'string' ? p.assignment_id : '';
+                if (!pAssignId) continue;
+                if (h.assignment_id && h.assignment_id !== pAssignId) continue;
+                const link = typeof p?.raw_footage_link === 'string' ? p.raw_footage_link.trim() : '';
+                if (!link) continue;
+                const rawTs = new Date(h.returned_at || h.created_at || 0).getTime();
+                const ts = isNaN(rawTs) ? 0 : rawTs;
+                const prev = latestHistLinkByAssignId.get(pAssignId);
+                if (!prev || ts > prev.ts) {
+                  latestHistLinkByAssignId.set(pAssignId, { ts, link });
+                }
+              } catch (_) {}
+            }
+          }
+
           const enriched = dbStaffAssignments.map((sa: any) => {
             let staffName = sa.staff_name || '';
             if (staffName.includes('__SLOT__')) {
@@ -4256,28 +4361,27 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
             const cleanSa = { 
               ...sa, 
               staff_name: staffName,
-              staff_role: sa.staff_role ? sa.staff_role.trim() : sa.staff_role
+              staff_role: sa.staff_role ? String(sa.staff_role).replace(/[\uFEFF]+/g, '').trim() : sa.staff_role
             };
 
             // 1. Direct match by assignment_id
-            let cached = cachedAssignments.find((c: any) => 
-              c.assignment_id && cleanSa.assignment_id && c.assignment_id === cleanSa.assignment_id
-            );
+            let cached = cleanSa.assignment_id ? cachedByAssignId.get(cleanSa.assignment_id) : undefined;
 
             // 2. Match by task_id
             if (!cached && cleanSa.task_id) {
-              cached = cachedAssignments.find((c: any) => 
-                c.task_id && c.task_id === cleanSa.task_id
-              );
+              cached = cachedByTaskId.get(cleanSa.task_id);
             }
 
             // 3. Match within the same event_id
             if (!cached && cleanSa.order_id) {
-              cached = cachedAssignments.find((c: any) => 
-                c.order_id === cleanSa.order_id &&
-                (c.staff_id === cleanSa.staff_id || (c.staff_name && cleanSa.staff_name && c.staff_name.toLowerCase() === cleanSa.staff_name.toLowerCase())) &&
-                (cleanSa.event_id ? c.event_id === cleanSa.event_id : true)
-              );
+              const orderCandidates = cachedByOrderId.get(cleanSa.order_id);
+              if (orderCandidates) {
+                const lowerCleanName = cleanSa.staff_name ? cleanSa.staff_name.toLowerCase() : '';
+                cached = orderCandidates.find((c: any) => 
+                  (c.staff_id === cleanSa.staff_id || (c.staff_name && lowerCleanName && c.staff_name.toLowerCase() === lowerCleanName)) &&
+                  (cleanSa.event_id ? c.event_id === cleanSa.event_id : true)
+                );
+              }
             }
 
             let resolvedEq: string[] = [];
@@ -4314,21 +4418,42 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
             let resolvedMobile = cleanSa.mobile || cached?.mobile || '';
             let resolvedStaffType = cleanSa.staff_type || cached?.staff_type || 'In-House';
 
+            // Ensure raw_footage_link is always populated when present in proofs, raw_footage, or lead_equipment_history for this exact assignment_id
+            let resolvedRawFootageLink = typeof cleanSa.raw_footage_link === 'string' ? cleanSa.raw_footage_link.trim() : '';
+            if (!resolvedRawFootageLink && cleanSa.proofs) {
+              try {
+                const pObj = typeof cleanSa.proofs === 'string' ? JSON.parse(cleanSa.proofs) : cleanSa.proofs;
+                if (typeof pObj?.raw_footage_link === 'string' && pObj.raw_footage_link.trim()) {
+                  resolvedRawFootageLink = pObj.raw_footage_link.trim();
+                }
+              } catch (_) {}
+            }
+            if (!resolvedRawFootageLink && cleanSa.assignment_id) {
+              const rfHit = latestRfLinkByAssignId.get(cleanSa.assignment_id);
+              if (rfHit) resolvedRawFootageLink = rfHit.link;
+            }
+            if (!resolvedRawFootageLink && cleanSa.assignment_id) {
+              const histHit = latestHistLinkByAssignId.get(cleanSa.assignment_id);
+              if (histHit) resolvedRawFootageLink = histHit.link;
+            }
+
             return {
               ...cleanSa,
               event_id: resolvedEventId,
               event_name: resolvedEventName,
               equipment: resolvedEq,
               mobile: resolvedMobile,
-              staff_type: resolvedStaffType
+              staff_type: resolvedStaffType,
+              raw_footage_link: resolvedRawFootageLink || cleanSa.raw_footage_link || null
             };
           });
 
-          try {
-            localStorage.setItem('erp_staff_assignments', JSON.stringify(enriched));
-          } catch (e) {}
-
           setStaffAssignments(enriched);
+          window.setTimeout(() => {
+            try {
+              localStorage.setItem('erp_staff_assignments', JSON.stringify(enriched));
+            } catch (_) {}
+          }, 0);
         }
         
         if (dbQuotations) {
@@ -4351,22 +4476,25 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
             return (isNaN(ta) ? 0 : ta) - (isNaN(tb) ? 0 : tb);
           });
           setStatusHistory(sortedStatusHistory);
-          try {
-            localStorage.setItem('erp_status_history', JSON.stringify(sortedStatusHistory));
-          } catch (_) {}
+          window.setTimeout(() => {
+            try {
+              localStorage.setItem('erp_status_history', JSON.stringify(sortedStatusHistory));
+            } catch (_) {}
+          }, 0);
         }
         if (dbLeadStaffAssignmentHistory) setLeadStaffAssignmentHistory(dbLeadStaffAssignmentHistory);
         if (dbLeadEquipmentHistory) setLeadEquipmentHistory(dbLeadEquipmentHistory);
 
-        // Resolve parallel Client Acceptance Verifications fetch
-        try {
-          const parsedCa = await caPromise;
-          if (parsedCa && parsedCa.ok && parsedCa.isJson && parsedCa.data?.success && Array.isArray(parsedCa.data?.data)) {
-            setClientAcceptanceVerifications(parsedCa.data.data);
-          }
-        } catch (caErr) {
-          console.warn('[RoleContext] Error loading client acceptance verifications:', caErr);
-        }
+        // Resolve parallel Client Acceptance Verifications fetch without blocking primary dashboard paint
+        caPromise
+          .then((parsedCa) => {
+            if (parsedCa && parsedCa.ok && parsedCa.isJson && parsedCa.data?.success && Array.isArray(parsedCa.data?.data)) {
+              setClientAcceptanceVerifications(parsedCa.data.data);
+            }
+          })
+          .catch((caErr) => {
+            console.warn('[RoleContext] Error loading client acceptance verifications:', caErr);
+          });
         
         updateDiagnosticMetric('read', 'ok');
         updateDiagnosticMetric('connection', 'connected');
@@ -8312,8 +8440,10 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
     const resolvedLink = (footageLink && footageLink.trim()) ? footageLink.trim() : `s3://photocrew-vault-production/2026/${effOrderId}-shoot/raw/`;
     const timestamp = new Date().toISOString();
 
-    // 2. Save raw footage consolidated link record in DB first
-    let existingRf = rawFootage.find(f => f.order_id === effOrderId || (effLeadId && f.order_id === effLeadId));
+    // 2. Save consolidated raw footage record WITHOUT overwriting individual staff assignment_id rows
+    let existingRf = rawFootage.find(
+      f => !f.assignment_id && (f.order_id === effOrderId || (effLeadId && f.order_id === effLeadId))
+    );
     let trackingId = existingRf?.tracking_id || `TRK-${Math.floor(2012 + Math.random() * 850)}`;
     const todayYyyyMmDd = timestamp.split('T')[0];
 
@@ -8436,7 +8566,6 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
       pushUpdate('staff_assignments', 'order_id', effOrderId, {
         task_status: targetStage,
         assignment_status: 'Completed',
-        raw_footage_link: resolvedLink,
         updated_by: currentUserName || 'Operations Team',
         updated_at: timestamp
       }).catch(e => console.warn("Failed to update staff assignments by order_id:", e)),
@@ -8444,7 +8573,6 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
         ? pushUpdate('staff_assignments', 'lead_id', effLeadId, {
             task_status: targetStage,
             assignment_status: 'Completed',
-            raw_footage_link: resolvedLink,
             updated_by: currentUserName || 'Operations Team',
             updated_at: timestamp
           }).catch(e => console.warn("Failed to update staff assignments by lead_id:", e))

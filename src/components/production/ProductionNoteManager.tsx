@@ -1,9 +1,12 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { AddNoteModal } from '../AddNoteModal';
 import { useRole } from '../RoleContext';
 
 export const ProductionNoteManager: React.FC = () => {
   const { production, orders, leads } = useRole();
+  const latestDataRef = useRef({ production, orders, leads });
+  latestDataRef.current = { production, orders, leads };
+
   const [noteModalState, setNoteModalState] = useState<{
     isOpen: boolean;
     leadId: string;
@@ -33,11 +36,12 @@ export const ProductionNoteManager: React.FC = () => {
           const rawIdText = idSpan ? (idSpan.textContent || '').replace('ID:', '').trim() : '';
 
           if (rawIdText) {
-            const prodItem = (production || []).find(
+            const { production: curProd, orders: curOrders, leads: curLeads } = latestDataRef.current;
+            const prodItem = (curProd || []).find(
               p => p.tracking_id === rawIdText || p.production_id === rawIdText || (p as any).order_id === rawIdText
             );
 
-            const targetOrder = (orders || []).find(
+            const targetOrder = (curOrders || []).find(
               o => o.order_id === rawIdText || 
                    o.order_id === prodItem?.order_id || 
                    o.lead_id === rawIdText || 
@@ -45,7 +49,7 @@ export const ProductionNoteManager: React.FC = () => {
                    o.lead_id === prodItem?.lead_id
             );
 
-            const targetLead = (leads || []).find(
+            const targetLead = (curLeads || []).find(
               l => l.lead_id === rawIdText || 
                    l.lead_id === prodItem?.tracking_id || 
                    l.lead_id === targetOrder?.lead_id || 
@@ -95,14 +99,25 @@ export const ProductionNoteManager: React.FC = () => {
       });
     };
 
-    const interval = setInterval(handleCheckUploadName, 300);
+    let rafId: number | null = null;
+    const scheduleCheck = () => {
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        handleCheckUploadName();
+      });
+    };
+
+    const observer = new MutationObserver(scheduleCheck);
+    observer.observe(document.body, { childList: true, subtree: true });
     handleCheckUploadName();
 
     return () => {
       window.removeEventListener('click', handleCaptureClick, true);
-      clearInterval(interval);
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      observer.disconnect();
     };
-  }, [production, orders, leads]);
+  }, []);
 
   return (
     <AddNoteModal
