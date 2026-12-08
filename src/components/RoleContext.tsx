@@ -6001,9 +6001,9 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
                   ? rawText.trim().slice(0, 200)
                   : '') ||
                 `Manager session rejected by server (HTTP ${res.status})`;
-              // Only retry transient gateway/server errors
-              if (res.status >= 502 && res.status <= 504 && attempt === 0) {
-                await new Promise(r => setTimeout(r, 300));
+              // Retry transient 5xx server/gateway errors once
+              if (res.status >= 500 && res.status <= 504 && attempt === 0) {
+                await new Promise(r => setTimeout(r, 350));
                 continue;
               }
               break;
@@ -6012,12 +6012,12 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
                 ? 'Manager session request timed out. Please check your connection and try again.'
                 : (err?.message || 'Network error while contacting manager session server.');
               if (attempt === 0) {
-                await new Promise(r => setTimeout(r, 300));
+                await new Promise(r => setTimeout(r, 350));
                 continue;
               }
             }
           }
-          console.error('[LOGIN] Manager session error:', { status: lastStatus, error: lastError, role: foundUser.role, email: foundUser.email });
+          console.warn('[LOGIN] Manager session warning:', { status: lastStatus, error: lastError, role: foundUser.role, email: foundUser.email });
           return { ok: false, error: lastError, status: lastStatus };
         };
 
@@ -6025,20 +6025,21 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
           localStorage.setItem('erp_manager_token', preMintedManagerToken);
         } else {
           let sessionResult: { ok: boolean; token?: string; error?: string; status?: number };
+          let verifiedSupabaseAccessToken = '';
           if (authedUserObj) {
-            let accessToken = authedSessionObj?.access_token || '';
-            if (!accessToken && supabaseClient) {
+            verifiedSupabaseAccessToken = (authedSessionObj?.access_token && String(authedSessionObj.access_token).trim()) || '';
+            if (!verifiedSupabaseAccessToken && supabaseClient) {
               const { data: { session: liveSess } } = await supabaseClient.auth.getSession().catch(() => ({ data: { session: null } }));
-              accessToken = liveSess?.access_token || '';
+              verifiedSupabaseAccessToken = (liveSess?.access_token && String(liveSess.access_token).trim()) || '';
             }
             sessionResult = await requestManagerSession(
               {
                 'Content-Type': 'application/json',
-                ...(accessToken ? { 'Authorization': `Bearer ${accessToken}` } : {})
+                ...(verifiedSupabaseAccessToken ? { 'Authorization': `Bearer ${verifiedSupabaseAccessToken}` } : {})
               },
               {
                 userId: authedUserObj.id,
-                ...(accessToken ? { accessToken } : { password: exactPassword }),
+                ...(verifiedSupabaseAccessToken ? { accessToken: verifiedSupabaseAccessToken } : { password: exactPassword }),
                 email: foundUser.email || dbUser.email || cleanInput,
                 identifier: cleanInput
               }
@@ -6057,7 +6058,24 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
 
           if (sessionResult.ok && sessionResult.token) {
             localStorage.setItem('erp_manager_token', sessionResult.token);
+            if (verifiedSupabaseAccessToken) {
+              setInMemoryAccessToken(verifiedSupabaseAccessToken);
+            }
+          } else if (
+            authedUserObj &&
+            verifiedSupabaseAccessToken &&
+            (!sessionResult.status || sessionResult.status >= 500)
+          ) {
+            // User already authenticated with cryptographic Supabase Auth + verified active manager role;
+            // use the verified Supabase JWT directly (consistent with session restore) when the secondary cookie endpoint hits a 5xx/edge outage
+            setInMemoryAccessToken(verifiedSupabaseAccessToken);
+            localStorage.setItem('erp_manager_token', verifiedSupabaseAccessToken);
           } else {
+            // Explicit 401/403 rejection or unverified fallback failure: clear any local Supabase session so refresh cannot bypass rejection
+            if (authedUserObj && supabaseClient) {
+              setInMemoryAccessToken(null);
+              await supabaseClient.auth.signOut({ scope: 'local' }).catch(() => {});
+            }
             const msg = sessionResult.error || 'Unable to establish a secure manager session (no error details returned by server).';
             logAttempt('Failed', msg, dbUser.id);
             return { success: false, error: msg };

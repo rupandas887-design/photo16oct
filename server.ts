@@ -16,7 +16,7 @@ import {
   getLocalTodayYMD,
   sortRecordsByEventDateOrder,
   sortRecordsByUpcomingEventDate,
-} from './src/utils/dateSortingAndFiltering.ts';
+} from './src/utils/dateSortingAndFilteringServer.mjs';
 
 dotenv.config();
 
@@ -55,34 +55,81 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
     res.status(200).send('OK');
   });
 
-  const ALLOWED_ORIGINS_SUFFIXES = ['.vercel.app', '.aistudio.google.com', '.googleusercontent.com', '.run.app', '.web.app', '.firebaseapp.com'];
+  const ALLOWED_ORIGINS_SUFFIXES = [
+    '.vercel.app',
+    '.aistudio.google.com',
+    '.googleusercontent.com',
+    '.run.app',
+    '.web.app',
+    '.firebaseapp.com',
+    '.netlify.app',
+    '.onrender.com',
+    '.railway.app',
+    '.pages.dev',
+  ];
   const configuredAppOrigins = new Set(
-    [process.env.APP_URL, process.env.VITE_APP_URL, process.env.ALLOWED_ORIGIN]
+    [
+      process.env.APP_URL,
+      process.env.VITE_APP_URL,
+      process.env.ALLOWED_ORIGIN,
+      process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : '',
+      process.env.VERCEL_BRANCH_URL ? `https://${process.env.VERCEL_BRANCH_URL}` : '',
+      process.env.VERCEL_PROJECT_PRODUCTION_URL ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}` : '',
+    ]
       .filter((v): v is string => Boolean(v && v.trim()))
+      .flatMap(v => v.split(','))
       .map(v => v.trim().replace(/\/+$/, '').toLowerCase())
+      .filter(Boolean)
   );
-  app.use(cors({
-    origin: (origin, callback) => {
-      if (!origin) return callback(null, true);
+  app.use(
+    cors((req, callback) => {
+      const origin = String(req.headers.origin || '').trim();
+      if (!origin) {
+        return callback(null, { origin: false, credentials: true });
+      }
       try {
         const parsed = new URL(origin);
-        const host = parsed.hostname.toLowerCase();
-        const normalized = `${parsed.protocol}//${parsed.host}`.toLowerCase();
-        if (
-          host === 'localhost' ||
-          host === '127.0.0.1' ||
-          configuredAppOrigins.has(normalized) ||
-          ALLOWED_ORIGINS_SUFFIXES.some(suffix => host.endsWith(suffix) || `.${host}` === suffix)
-        ) {
-          return callback(null, true);
+        const originHost = parsed.host.toLowerCase();
+        const originHostname = parsed.hostname.toLowerCase();
+        const normalizedOrigin = `${parsed.protocol}//${originHost}`;
+
+        // Always allow same-origin requests (browsers send Origin on every same-origin POST, including custom domains)
+        const rawHostHeaders = [
+          req.headers['x-forwarded-host'],
+          req.headers.host,
+        ]
+          .flatMap(h => (Array.isArray(h) ? h : [h]))
+          .filter((h): h is string => Boolean(h))
+          .flatMap(h => h.split(','))
+          .map(h => h.trim().toLowerCase())
+          .filter(Boolean);
+
+        const isSameOriginHost = rawHostHeaders.some(reqHost => {
+          const reqHostname = reqHost.replace(/:\d+$/, '');
+          return reqHost === originHost || (reqHostname && reqHostname === originHostname);
+        });
+
+        const isAllowedOrigin =
+          isSameOriginHost ||
+          originHostname === 'localhost' ||
+          originHostname === '127.0.0.1' ||
+          configuredAppOrigins.has(normalizedOrigin) ||
+          configuredAppOrigins.has(originHost) ||
+          configuredAppOrigins.has(originHostname) ||
+          ALLOWED_ORIGINS_SUFFIXES.some(
+            suffix => originHostname.endsWith(suffix) || `.${originHostname}` === suffix
+          );
+
+        if (isAllowedOrigin) {
+          return callback(null, { origin: true, credentials: true });
         }
       } catch {
-        // reject malformed origin
+        // Malformed Origin header — deny CORS cleanly without throwing HTTP 500
       }
-      return callback(new Error('Origin not allowed by CORS policy'), false);
-    },
-    credentials: true
-  }));
+      // Deny untrusted cross-origin headers cleanly without throwing an unhandled Express 500 HTML error
+      return callback(null, { origin: false });
+    })
+  );
 
   // Proxy /supabase to the actual Supabase project
   // MUST be before express.json() to prevent body from being consumed
@@ -6988,6 +7035,19 @@ const PORT = cliPort || (hasAiStudioNginxProxy ? (defaultAppPort || 3000) : (env
       console.error('[Server Auth Get Manager Password Error]', err);
       return res.status(500).json({ success: false, error: err?.message || 'Failed to retrieve manager password' });
     }
+  });
+
+  // Ensure any unexpected middleware error on /api/* returns structured JSON instead of an Express HTML 500 page
+  app.use('/api', (err: any, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (res.headersSent) {
+      return next(err);
+    }
+    const status = typeof err?.status === 'number' && err.status >= 400 && err.status < 600 ? err.status : 500;
+    console.error('[API Middleware Error]', err?.message || err);
+    return res.status(status).json({
+      success: false,
+      error: status === 400 ? 'Malformed request payload.' : 'Internal server error. Please try again.',
+    });
   });
 
 const __serverFilename = fileURLToPath(import.meta.url);
