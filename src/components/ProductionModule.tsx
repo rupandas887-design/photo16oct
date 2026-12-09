@@ -3267,34 +3267,31 @@ Production Team`;
     if (!trimmed || ['no contact phone', '—', '-', 'n/a', 'na', 'null', 'undefined', 'none'].includes(trimmed.toLowerCase())) {
       return null;
     }
-    let digits = trimmed.replace(/\D/g, '');
-    if (!digits) return null;
-    if (digits.startsWith('00') && digits.length > 12) {
-      digits = digits.slice(2);
-    }
-    if (digits.startsWith('910') && digits.length === 13) {
-      digits = '91' + digits.slice(3);
-    }
-    if (digits.startsWith('0')) {
-      digits = digits.replace(/^0+/, '');
-    }
-    if (!digits || digits.length < 10 || digits.length > 15 || /^(\d)\1{9,}$/.test(digits)) {
-      return null;
-    }
-    if (digits.length === 10) {
-      return /^[6-9]\d{9}$/.test(digits) ? `91${digits}` : null;
-    }
-    if (digits.length === 12 && digits.startsWith('91')) {
-      return /^[6-9]\d{9}$/.test(digits.slice(2)) ? digits : null;
-    }
-    if (!digits.startsWith('91') && digits.length >= 11 && digits.length <= 15) {
+    const parts = trimmed.split(/[/,;|\n]+/);
+    for (const part of parts) {
+      let digits = part.replace(/\D/g, '');
+      if (!digits) continue;
+      if (digits.startsWith('00') && digits.length > 12) {
+        digits = digits.slice(2);
+      }
+      if (digits.startsWith('910') && digits.length === 13) {
+        digits = '91' + digits.slice(3);
+      }
+      if (digits.startsWith('0')) {
+        digits = digits.replace(/^0+/, '');
+      }
+      if (!digits || digits.length < 7 || digits.length > 15) {
+        continue;
+      }
+      if (digits.length === 10) {
+        return `91${digits}`;
+      }
       return digits;
     }
     return null;
   };
 
-  const handleOpenWhatsAppCompletionMessage = (prod: Production, orderRow?: any) => {
-    setWhatsappCompletionError(null);
+  const getWhatsAppCompletionPayload = (prod: Production, orderRow?: any) => {
     const { order: linkedOrder, lead: linkedLead } = resolveOrderAndLead(prod);
 
     const rawCustomerName =
@@ -3314,17 +3311,24 @@ Production Team`;
     const phoneCandidates = [
       (linkedOrder as any)?.whatsapp_number,
       linkedLead?.whatsapp_number,
+      (orderRow as any)?.whatsapp_number,
+      (prod as any)?.whatsapp_number,
       linkedOrder?.mobile,
       (linkedOrder as any)?.customer_phone,
       (linkedOrder as any)?.phone,
       (linkedOrder as any)?.contact_number,
+      (linkedOrder as any)?.alternate_mobile,
       linkedLead?.mobile,
       (linkedLead as any)?.customer_phone,
       (linkedLead as any)?.phone,
       (linkedLead as any)?.contact_number,
+      (linkedLead as any)?.alternate_mobile,
       orderRow?.mobile,
+      (orderRow as any)?.customer_phone,
+      (orderRow as any)?.phone,
       (prod as any)?.customer_mobile,
       (prod as any)?.mobile,
+      (prod as any)?.phone,
     ].filter((val) => {
       if (val === undefined || val === null) return false;
       const trimmed = String(val).trim();
@@ -3339,15 +3343,6 @@ Production Team`;
         formattedPhone = parsed;
         break;
       }
-    }
-
-    if (!formattedPhone) {
-      const errorText =
-        phoneCandidates.length === 0
-          ? `Customer WhatsApp/mobile number is missing for ${customerName}. Please add a valid phone number before sending.`
-          : `Invalid customer WhatsApp/mobile number (${String(phoneCandidates[0]).trim()}) for ${customerName}. Please update the phone number before sending.`;
-      setWhatsappCompletionError(errorText);
-      return;
     }
 
     const message =
@@ -3371,14 +3366,37 @@ Production Team`;
       `Warm regards,\n` +
       `Team PHOTOCREW PICTURES`;
 
+    if (!formattedPhone) {
+      const errorText =
+        phoneCandidates.length === 0
+          ? `Customer WhatsApp/mobile number is missing for ${customerName}. Please add a valid phone number before sending.`
+          : `Invalid customer WhatsApp/mobile number (${String(phoneCandidates[0]).trim()}) for ${customerName}. Please update the phone number before sending.`;
+      return { url: null, phone: null, message, customerName, error: errorText };
+    }
+
     const whatsappUrl = `https://wa.me/${formattedPhone}?text=${encodeURIComponent(message)}`;
-    const link = document.createElement('a');
-    link.href = whatsappUrl;
-    link.target = '_blank';
-    link.rel = 'noopener noreferrer';
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    return { url: whatsappUrl, phone: formattedPhone, message, customerName, error: null };
+  };
+
+  const handleOpenWhatsAppCompletionMessage = (prod: Production, orderRow?: any) => {
+    setWhatsappCompletionError(null);
+    const payload = getWhatsAppCompletionPayload(prod, orderRow);
+
+    if (!payload.url) {
+      setWhatsappCompletionError(payload.error);
+      return;
+    }
+
+    const openedWindow = window.open(payload.url, '_blank', 'noopener,noreferrer');
+    if (!openedWindow) {
+      const link = document.createElement('a');
+      link.href = payload.url;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    }
   };
 
   const handleOpenResendReviewPopup = (prod: Production) => {
@@ -4821,26 +4839,100 @@ _Please acknowledge receipt of this task assignment._`;
   const [dossierError, setDossierError] = useState('');
 
   // Helper calculations for Production Leads workflows
-  const calculateDaysRemaining = (dueDateStr?: string) => {
+  const calculateDaysRemaining = (dueDateStr?: string | null) => {
     if (!dueDateStr) return null;
+    const parsedTs = parseTargetDeliveryDateToTimestamp(dueDateStr);
+    const dueDate = parsedTs > 0 ? new Date(parsedTs) : new Date(dueDateStr);
+    if (isNaN(dueDate.getTime())) return null;
     const today = new Date();
     today.setHours(0,0,0,0);
-    const dueDate = new Date(dueDateStr);
     dueDate.setHours(0,0,0,0);
     const diffTime = dueDate.getTime() - today.getTime();
     const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
     return diffDays;
   };
 
-  const calculateOverdueDays = (dueDateStr?: string) => {
+  const calculateOverdueDays = (dueDateStr?: string | null) => {
     if (!dueDateStr) return 0;
+    const parsedTs = parseTargetDeliveryDateToTimestamp(dueDateStr);
+    const dueDate = parsedTs > 0 ? new Date(parsedTs) : new Date(dueDateStr);
+    if (isNaN(dueDate.getTime())) return 0;
     const today = new Date();
     today.setHours(0,0,0,0);
-    const dueDate = new Date(dueDateStr);
     dueDate.setHours(0,0,0,0);
     const diffTime = today.getTime() - dueDate.getTime();
     const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
     return diffDays > 0 ? diffDays : 0;
+  };
+
+  const compareProductionByOverdueDuration = (a: Production, b: Production): number => {
+    const getOverdueMetrics = (prod: Production) => {
+      const displayStatus = getAutomatedProductionStatus(prod);
+      const targetDeliveryDate = getTargetDeliveryDateFromAssignments(prod);
+      const daysRem = calculateDaysRemaining(targetDeliveryDate);
+      const isFinished =
+        isProjectLocked(displayStatus) ||
+        isProjectLocked(prod.production_status) ||
+        isProjectLocked(prod.editing_status) ||
+        isClientAcceptance(prod) ||
+        isEditingCompleted(prod);
+      const isAssigned =
+        getAssignedEditorsList(prod).length > 0 ||
+        Boolean(prod.editor_assigned && prod.editor_assigned !== 'Unassigned');
+
+      const dueTime = parseTargetDeliveryDateToTimestamp(targetDeliveryDate);
+      const todayRef = new Date();
+      todayRef.setHours(0, 0, 0, 0);
+      const rawOverdueMs = dueTime > 0 ? todayRef.getTime() - dueTime : 0;
+
+      const isDeliveryStatusOverdue = Boolean(isAssigned && !isFinished && daysRem !== null && daysRem < 0);
+      const isAnyOverdue = Boolean(!isFinished && daysRem !== null && daysRem < 0 && (isAssigned || isProjectOverdue(prod)));
+      const overdueDays = isAnyOverdue && daysRem !== null ? Math.abs(daysRem) : 0;
+      const overdueDurationMs = isAnyOverdue && rawOverdueMs > 0 ? rawOverdueMs : 0;
+
+      return {
+        isDeliveryStatusOverdue,
+        isAnyOverdue,
+        overdueDays,
+        overdueDurationMs,
+        daysRem,
+        isFinished,
+      };
+    };
+
+    const mA = getOverdueMetrics(a);
+    const mB = getOverdueMetrics(b);
+
+    // 1. Overdue tasks always appear before non-overdue tasks
+    if (mA.isDeliveryStatusOverdue !== mB.isDeliveryStatusOverdue) {
+      return mA.isDeliveryStatusOverdue ? -1 : 1;
+    }
+    if (mA.isAnyOverdue !== mB.isAnyOverdue) {
+      return mA.isAnyOverdue ? -1 : 1;
+    }
+
+    // 2. Both are overdue: highest overdue duration first, less overdue below them
+    if (mA.isAnyOverdue && mB.isAnyOverdue) {
+      if (mA.overdueDays !== mB.overdueDays) {
+        return mB.overdueDays - mA.overdueDays;
+      }
+      if (mA.overdueDurationMs !== mB.overdueDurationMs) {
+        return mB.overdueDurationMs - mA.overdueDurationMs;
+      }
+      return compareProductionRecords(a, b, sortOrder);
+    }
+
+    // 3. Neither is overdue: non-overdue active tasks with upcoming deadlines first, then remaining records
+    const hasUpcomingA = !mA.isFinished && mA.daysRem !== null && mA.daysRem >= 0;
+    const hasUpcomingB = !mB.isFinished && mB.daysRem !== null && mB.daysRem >= 0;
+    if (hasUpcomingA !== hasUpcomingB) {
+      return hasUpcomingA ? -1 : 1;
+    }
+    if (hasUpcomingA && hasUpcomingB && mA.daysRem !== mB.daysRem) {
+      return (mA.daysRem as number) - (mB.daysRem as number);
+    }
+
+    return compareProductionRecords(a, b, sortOrder);
   };
 
   const getProductionPriority = (prod: Production) => {
@@ -5594,7 +5686,13 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                 chartPoints={[2, 4, 3, 6, 5, 8, countProjectOverdue]}
                 activeFilterValue={activeCardFilter}
                 currentFilterValue="project_overdue"
-                onClick={() => setActiveCardFilter(activeCardFilter === 'project_overdue' ? 'All' : 'project_overdue')}
+                onClick={() => {
+                  const nextFilter = activeCardFilter === 'project_overdue' ? 'All' : 'project_overdue';
+                  setActiveCardFilter(nextFilter);
+                  if (nextFilter === 'project_overdue') {
+                    setTargetDateSort('none');
+                  }
+                }}
                 lensLabel="OVERDUE"
               />
             )}
@@ -5609,13 +5707,15 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
             >
               <span>[ FILTER ]</span>
             </button>
-            <ListSortFilter
-              value={sortOrder}
-              onChange={(nextOrder) => {
-                setSortOrder(nextOrder);
-                setTargetDateSort('none');
-              }}
-            />
+            <div className="hidden">
+              <ListSortFilter
+                value={sortOrder}
+                onChange={(nextOrder) => {
+                  setSortOrder(nextOrder);
+                  setTargetDateSort('none');
+                }}
+              />
+            </div>
           </div>
 
           {/* Advanced Search & Filter Center */}
@@ -5718,7 +5818,7 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
               </div>
 
               {/* Priority Dropdown - Immediate execution */}
-              <div className="space-y-1">
+              <div className="hidden space-y-1">
                 <label className="text-[10px] text-zinc-500 uppercase tracking-wider font-mono block font-bold font-bold">Priority</label>
                 <select
                   value={priorityFilter}
@@ -6154,6 +6254,11 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                       );
                     }
 
+                    const isOverdueSortActive =
+                      deliveryStatusFilter === 'Overdue' ||
+                      activeCardFilter === 'project_overdue' ||
+                      statusFilter === 'Overdue';
+
                     return [...(filteredLeads || [])].sort((a, b) => {
                       if (targetDateSort === 'asc') {
                         const timeA = parseTargetDeliveryDateToTimestamp(getTargetDeliveryDateFromAssignments(a));
@@ -6165,7 +6270,9 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                         } else if (timeB > 0) {
                           return 1;
                         }
-                        return compareProductionRecords(a, b, sortOrder);
+                        return isOverdueSortActive
+                          ? compareProductionByOverdueDuration(a, b)
+                          : compareProductionRecords(a, b, sortOrder);
                       }
                       if (targetDateSort === 'desc') {
                         const timeA = parseTargetDeliveryDateToTimestamp(getTargetDeliveryDateFromAssignments(a));
@@ -6177,7 +6284,12 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                         } else if (timeB > 0) {
                           return 1;
                         }
-                        return compareProductionRecords(a, b, sortOrder);
+                        return isOverdueSortActive
+                          ? compareProductionByOverdueDuration(a, b)
+                          : compareProductionRecords(a, b, sortOrder);
+                      }
+                      if (isOverdueSortActive) {
+                        return compareProductionByOverdueDuration(a, b);
                       }
                       return compareProductionRecords(a, b, sortOrder);
                     }).map((prod, idx) => {
@@ -6546,6 +6658,9 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                     type="button"
                     onClick={() => {
                       setDeliveryStatusFilter(opt.id);
+                      if (opt.id === 'Overdue') {
+                        setTargetDateSort('none');
+                      }
                       setIsDeliveryStatusMenuOpen(false);
                     }}
                     className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg transition-colors cursor-pointer text-left ${
@@ -6730,21 +6845,42 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                         prod.editing_status === "Editing Complete" ||
                         (prod.editing_status as string) === "Completed" ||
                         isEditingCompleted(prod)) &&
-                        currentRole !== "Production Staff" && (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              setOpenActionDropdown(null);
-                              handleOpenWhatsAppCompletionMessage(prod, order);
-                            }}
-                            className="w-full text-left px-2.5 py-2 text-[11px] font-semibold text-emerald-300 hover:text-white hover:bg-emerald-600/25 rounded-lg transition-colors flex items-center gap-2 cursor-pointer"
-                          >
-                            <MessageSquare className="w-3.5 h-3.5 shrink-0" />
-                            <span>WhatsApp Completion Message</span>
-                          </button>
-                        )}
+                        currentRole !== "Production Staff" && (() => {
+                          const waPayload = getWhatsAppCompletionPayload(prod, order);
+                          if (waPayload.url) {
+                            return (
+                              <a
+                                href={waPayload.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setWhatsappCompletionError(null);
+                                  setTimeout(() => setOpenActionDropdown(null), 100);
+                                }}
+                                className="w-full text-left px-2.5 py-2 text-[11px] font-semibold text-emerald-300 hover:text-white hover:bg-emerald-600/25 rounded-lg transition-colors flex items-center gap-2 cursor-pointer no-underline"
+                              >
+                                <MessageSquare className="w-3.5 h-3.5 shrink-0" />
+                                <span>WhatsApp Completion Message</span>
+                              </a>
+                            );
+                          }
+                          return (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                setOpenActionDropdown(null);
+                                handleOpenWhatsAppCompletionMessage(prod, order);
+                              }}
+                              className="w-full text-left px-2.5 py-2 text-[11px] font-semibold text-emerald-300 hover:text-white hover:bg-emerald-600/25 rounded-lg transition-colors flex items-center gap-2 cursor-pointer"
+                            >
+                              <MessageSquare className="w-3.5 h-3.5 shrink-0" />
+                              <span>WhatsApp Completion Message</span>
+                            </button>
+                          );
+                        })()}
 
                       {/* Share via WhatsApp */}
                       {isEditorAssigned && hasSavedAssignments && isStatusActive && (

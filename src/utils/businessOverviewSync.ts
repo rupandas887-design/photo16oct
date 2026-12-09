@@ -1697,7 +1697,37 @@ export function computeProductionManagerBuckets(params: {
   const customerReview = filteredProductionLeads.filter(isCustomerReview).map(mapProdToRow);
   const editingCompleted = filteredProductionLeads.filter(isEditingCompleted).map(mapProdToRow);
   const clientAcceptance = filteredProductionLeads.filter(isClientAcceptance).map(mapProdToRow);
-  const projectOverdue = filteredProductionLeads.filter(isProjectOverdue).map(mapProdToRow);
+  const projectOverdue = [...filteredProductionLeads.filter(isProjectOverdue)]
+    .sort((a, b) => {
+      const targetA = getTargetDeliveryDate(a);
+      const targetB = getTargetDeliveryDate(b);
+      const dueA = parseDeadlineDateTimestamp(targetA);
+      const dueB = parseDeadlineDateTimestamp(targetB);
+      const infoA = getProductionDeliveryStatus({
+        prod: a,
+        displayStatus: getAutomatedProductionStatus(a),
+        productionStatus: getProductionStatus(a),
+        deliveryDate: targetA,
+        assignedEditorsText: getAssignedEditorsText(a),
+      });
+      const infoB = getProductionDeliveryStatus({
+        prod: b,
+        displayStatus: getAutomatedProductionStatus(b),
+        productionStatus: getProductionStatus(b),
+        deliveryDate: targetB,
+        assignedEditorsText: getAssignedEditorsText(b),
+      });
+      const isOverdueA = infoA.tone === 'overdue';
+      const isOverdueB = infoB.tone === 'overdue';
+      if (isOverdueA !== isOverdueB) return isOverdueA ? -1 : 1;
+      if (dueA > 0 && dueB > 0 && dueA !== dueB) {
+        return dueA - dueB;
+      }
+      if (dueA > 0 && dueB <= 0) return -1;
+      if (dueA <= 0 && dueB > 0) return 1;
+      return 0;
+    })
+    .map(mapProdToRow);
 
   return {
     allProductionProjects,

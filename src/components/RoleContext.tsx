@@ -6416,8 +6416,8 @@ const safeParseResponse = async (response: Response): Promise<{ ok: boolean; dat
         }
       }
 
-      if (verifiedSupabaseAccessToken) {
-        setInMemoryAccessToken(verifiedSupabaseAccessToken, true);
+      if (authedSessionObj?.access_token) {
+        setInMemoryAccessToken(String(authedSessionObj.access_token).trim(), true);
       }
 
       // Advance session epoch and clear any pre-login/previous-session caches or in-flight fetches
