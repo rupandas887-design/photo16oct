@@ -1593,7 +1593,7 @@ export const UnifiedCalendar: React.FC<UnifiedCalendarProps> = ({
                     No events scheduled for this date.
                   </div>
                 ) : (
-                  <div className="overflow-x-auto touch-pan-x w-full border border-zinc-800 rounded-2xl bg-zinc-950/80 shadow-inner">
+                  <div className="overflow-x-auto w-full border border-zinc-800 rounded-2xl bg-zinc-950/80 shadow-inner">
                     <table className="w-full text-left border-collapse min-w-[1050px]">
                       <thead>
                         <tr className="border-b border-zinc-800 bg-zinc-950/90 text-zinc-400 font-mono text-[10px] sm:text-[11px] uppercase tracking-wider font-bold">

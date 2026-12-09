@@ -345,59 +345,6 @@ export const ProductionFullScreenManager: React.FC = () => {
       }
     };
 
-    // Prevent mouse wheel scrolling on backdrop when locked
-    const handleWheel = (e: WheelEvent) => {
-      if (!isLockedRef.current) return;
-      const target = e.target;
-      if (target instanceof Node) {
-        const el = target instanceof Element ? target : target.parentElement;
-        if (
-          el?.closest(
-            '#production_assigned_team_modal, #production_assigned_team_scroll_container, [data-2d-scroll="true"], [class*="overflow-auto"], [class*="overflow-y-auto"], [class*="overflow-x-auto"], .prod-fullscreen-body, .prod-client-acceptance-body'
-          )
-        ) {
-          return;
-        }
-      }
-      const activeModal = document.querySelector('.prod-fullscreen-overlay');
-      if (!activeModal) return;
-
-      const bodyElem = activeModal.querySelector('.prod-fullscreen-body');
-      if (bodyElem && e.target instanceof Node && bodyElem.contains(e.target)) {
-        return;
-      }
-      e.preventDefault();
-    };
-
-    // Prevent touch dragging on backdrop when locked
-    const handleTouchMove = (e: TouchEvent) => {
-      if (!isLockedRef.current) return;
-      
-      const target = e.target;
-      if (!target || !(target instanceof Node)) return;
-      const el = target instanceof Element ? target : target.parentElement;
-      if (!el) return;
-
-      // Allow touch gestures inside scrollable or interactive containers (including bodies, tables, and full modals)
-      if (
-        el.closest(
-          '#production_assigned_team_modal, #production_assigned_team_scroll_container, [data-2d-scroll="true"], [class*="overflow-auto"], .prod-fullscreen-body, .prod-client-acceptance-body, .proof-preview-modal-layer, [class*="overflow-y-auto"], [class*="overflow-x-auto"], table, tbody, tr, td, th, .prod-fullscreen-card, .prod-client-acceptance-card'
-        )
-      ) {
-        return;
-      }
-
-      const activeModal = document.querySelector('.prod-fullscreen-overlay, .prod-client-acceptance-overlay');
-      if (activeModal && (el === activeModal || (el instanceof Node && activeModal.contains(el)))) {
-        const card = activeModal.querySelector('.prod-fullscreen-card, .prod-client-acceptance-card');
-        if (card && el instanceof Node && card.contains(el)) {
-          return;
-        }
-      }
-
-      e.preventDefault();
-    };
-
     handleDOMCheck();
 
     let rafId: number | null = null;
@@ -424,16 +371,12 @@ export const ProductionFullScreenManager: React.FC = () => {
     });
 
     window.addEventListener('resize', handleResize);
-    window.addEventListener('wheel', handleWheel, { passive: false });
-    window.addEventListener('touchmove', handleTouchMove, { passive: false });
 
     return () => {
       if (rafId !== null) cancelAnimationFrame(rafId);
       if (headerObserver) headerObserver.disconnect();
       observer.disconnect();
       window.removeEventListener('resize', handleResize);
-      window.removeEventListener('wheel', handleWheel);
-      window.removeEventListener('touchmove', handleTouchMove);
       if (isLockedRef.current) {
         unlockBackground();
       }

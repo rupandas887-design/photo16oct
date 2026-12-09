@@ -941,7 +941,7 @@ export const OperationsLeads: React.FC = () => {
       window.removeEventListener('app:dropdown-open', handleCloseOthers);
       window.removeEventListener('close-all-event-dropdowns', handleCloseOthers);
       document.removeEventListener('mousedown', handleOutsideClick);
-      document.removeEventListener('touchstart', handleOutsideClick);
+      document.removeEventListener('touchstart', handleOutsideClick, { capture: true });
       window.removeEventListener('keydown', handleKeyDown, true);
       window.removeEventListener('scroll', handleScroll, { capture: true });
       window.removeEventListener('wheel', handleScroll, { capture: true });
@@ -4550,7 +4550,7 @@ export const OperationsLeads: React.FC = () => {
               </button>
             </div>
             <form onSubmit={handleAssignSubmit} className="flex-1 flex flex-col min-h-0 max-h-full overflow-hidden max-w-full min-w-0">
-              <div className="w-full flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-4 sm:p-6 lg:p-8 scrollbar-thin overscroll-contain touch-pan-y" style={{ touchAction: 'pan-y' }}>
+              <div className="w-full flex-1 min-h-0 overflow-y-auto overflow-x-hidden p-4 sm:p-6 lg:p-8 scrollbar-thin overscroll-contain">
                 <div className="w-full space-y-6 pb-20">
 
                 {/* Sales Staff Details */}
@@ -6742,8 +6742,7 @@ export const OperationsLeads: React.FC = () => {
 
               {/* Full-Screen Scrollable Content Area */}
               <div 
-                className="w-full flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden p-3 sm:p-4 md:p-6 lg:p-8 text-left scrollbar-thin overscroll-contain touch-pan-y" 
-                style={{ touchAction: 'pan-y', WebkitOverflowScrolling: 'touch' }}
+                className="w-full flex-1 min-h-0 min-w-0 overflow-y-auto overflow-x-hidden p-3 sm:p-4 md:p-6 lg:p-8 text-left scrollbar-thin overscroll-contain"
               >
                 <div className="w-full space-y-4 sm:space-y-6 pb-6">
                 {eventGroups.length === 0 ? (

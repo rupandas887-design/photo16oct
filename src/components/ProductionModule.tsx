@@ -5542,7 +5542,7 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
   }, []);
 
   return (
-    <div id="production_module" className="w-full h-full overflow-y-auto overflow-x-hidden touch-pan-y overscroll-y-auto space-y-6 animate-fade-in font-sans relative">
+    <div id="production_module" className="w-full space-y-6 animate-fade-in font-sans relative">
       {slowOperationReason && (
         <GlobalToastPortal>
           <div className="fixed top-12 inset-x-0 z-[99999] pointer-events-none flex justify-center px-4">
@@ -13956,7 +13956,7 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                       No active or incomplete tasks currently assigned to {selectedStaffForTasks}.
                     </div>
                   ) : (
-                    <div className="overflow-x-auto touch-pan-x w-full border border-zinc-900 rounded-xl bg-zinc-950/80 shadow-inner">
+                    <div className="overflow-x-auto w-full border border-zinc-900 rounded-xl bg-zinc-950/80 shadow-inner">
                       <table className="w-full text-left border-collapse min-w-[850px]">
                         <thead>
                           <tr className="bg-zinc-900/60 border-b border-zinc-900 font-mono text-[10px] text-zinc-400 uppercase tracking-wider">
@@ -14189,7 +14189,7 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
                       No completed tasks found for {selectedStaffForCompletedTasks}.
                     </div>
                   ) : (
-                    <div className="overflow-x-auto touch-pan-x w-full border border-zinc-900 rounded-xl bg-zinc-950/80 shadow-inner">
+                    <div className="overflow-x-auto w-full border border-zinc-900 rounded-xl bg-zinc-950/80 shadow-inner">
                       <table className="w-full text-left border-collapse min-w-[850px]">
                         <thead>
                           <tr className="bg-zinc-900/60 border-b border-zinc-900 font-mono text-[10px] text-zinc-400 uppercase tracking-wider">

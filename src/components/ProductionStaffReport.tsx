@@ -1061,7 +1061,7 @@ export const ProductionStaffReport: React.FC<ProductionStaffReportProps> = ({ on
           </div>
 
           {/* SINGLE SHARED HORIZONTAL SCROLLBAR */}
-          <div className="overflow-x-auto touch-pan-x w-full">
+          <div className="overflow-x-auto w-full">
             <table className="w-full text-left border-collapse min-w-[1260px]">
               <thead className="bg-zinc-900/80 sticky top-0 z-10">
                 {/* 1. TABLE COLUMN HEADERS - STRICT SINGLE LINE WITH NO WRAPPING */}

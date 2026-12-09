@@ -91,11 +91,20 @@ export function resetInternalScrollContainersToTop(container: HTMLElement) {
 
 function isFixedOverlayElement(el: HTMLElement): boolean {
   const className = typeof el.className === 'string' ? el.className : '';
+  if (
+    className.includes('pointer-events-none') ||
+    className.includes('bg-transparent') ||
+    (className.includes('lg:hidden') && className.includes('z-40')) ||
+    el.id === 'erp-global-toast-portal-root' ||
+    el.id === 'studio_loader_overlay' ||
+    el.querySelector('#production-action-dropdown')
+  ) {
+    return false;
+  }
   return (
     className.includes('fixed') &&
     (className.includes('inset-0') || (className.includes('top-0') && className.includes('left-0'))) &&
-    (className.includes('z-') ||
-      className.includes('backdrop') ||
+    (className.includes('backdrop') ||
       className.includes('bg-black') ||
       className.includes('bg-slate') ||
       className.includes('bg-zinc'))
@@ -108,12 +117,27 @@ function isFixedOverlayElement(el: HTMLElement): boolean {
 export function isVisibleModal(el: HTMLElement): boolean {
   if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
   if (!document.body.contains(el)) return false;
+  if (
+    el.id === 'erp-global-toast-portal-root' ||
+    el.id === 'studio_loader_overlay' ||
+    el.closest('#erp-global-toast-portal-root')
+  ) {
+    return false;
+  }
 
   const role = el.getAttribute('role');
   const isDialogRole = role === 'dialog' || role === 'alertdialog';
   const fixedOverlay = isFixedOverlayElement(el);
 
   const className = typeof el.className === 'string' ? el.className : '';
+  if (
+    className.includes('pointer-events-none') ||
+    className.includes('bg-transparent') ||
+    (className.includes('lg:hidden') && className.includes('z-40'))
+  ) {
+    return false;
+  }
+
   const id = el.id || '';
   const lowerId = id.toLowerCase();
   const lowerClass = className.toLowerCase();
@@ -153,7 +177,8 @@ export function isVisibleModal(el: HTMLElement): boolean {
   if (
     style.display === 'none' ||
     style.visibility === 'hidden' ||
-    style.opacity === '0' ||
+    parseFloat(style.opacity || '1') === 0 ||
+    style.pointerEvents === 'none' ||
     el.hasAttribute('hidden') ||
     (el.offsetWidth === 0 && el.offsetHeight === 0 && style.position !== 'fixed')
   ) {
@@ -164,7 +189,8 @@ export function isVisibleModal(el: HTMLElement): boolean {
 }
 
 /**
- * Locks background scrolling safely while preserving current page scroll position.
+ * Locks background scrolling safely while preserving current page scroll position
+ * without breaking iOS/iPadOS/macOS WebKit touch & trackpad scrolling inside modals.
  */
 function lockBackgroundScroll() {
   if (typeof window === 'undefined') return;
@@ -174,14 +200,6 @@ function lockBackgroundScroll() {
     isBackgroundLocked = true;
   }
 
-  // Re-assert lock attributes if another component accidentally mutated body.style
-  if (document.body.style.position !== 'fixed') {
-    document.body.style.position = 'fixed';
-    document.body.style.top = `-${savedScrollY}px`;
-    document.body.style.left = '0';
-    document.body.style.right = '0';
-    document.body.style.width = '100%';
-  }
   if (document.body.style.overflow !== 'hidden') {
     document.body.style.overflow = 'hidden';
   }
@@ -195,9 +213,10 @@ function lockBackgroundScroll() {
  * Unlocks background scrolling safely and restores the exact original scroll position without page jumps.
  */
 function unlockBackgroundScroll() {
-  if (!isBackgroundLocked || typeof window === 'undefined') return;
+  if (typeof window === 'undefined') return;
 
   const restoreY = savedScrollY;
+  const hadFixedPosition = document.body.style.position === 'fixed';
 
   document.body.style.position = '';
   document.body.style.top = '';
@@ -208,11 +227,13 @@ function unlockBackgroundScroll() {
   document.documentElement.style.overflow = '';
   delete document.body.dataset.modalViewportLocked;
 
-  window.scrollTo({
-    top: restoreY,
-    left: 0,
-    behavior: 'instant' as ScrollBehavior,
-  });
+  if (hadFixedPosition && restoreY > 0) {
+    window.scrollTo({
+      top: restoreY,
+      left: 0,
+      behavior: 'instant' as ScrollBehavior,
+    });
+  }
 
   isBackgroundLocked = false;
 }
@@ -246,7 +267,6 @@ export function ensureModalScrolledToTop(target: HTMLElement | string | null | u
       }
 
       // Only add overflow-y: auto if overlay does not intentionally constrain itself with overflow-hidden
-      // (Internal flex-col modals like Editing Completed & Client Acceptance manage scroll on their body div)
       if (!fixedOverlay.classList.contains('overflow-hidden') && !fixedOverlay.classList.contains('overflow-y-auto')) {
         fixedOverlay.style.setProperty('overflow-y', 'auto', 'important');
       }
@@ -296,7 +316,6 @@ export function ensureModalScrolledToTop(target: HTMLElement | string | null | u
     requestAnimationFrame(() => performPositionAndReset(true));
   }
   timers.push(window.setTimeout(() => performPositionAndReset(true), 40));
-  timers.push(window.setTimeout(() => performPositionAndReset(true), 120));
   pendingResetTimers.set(element, timers);
 }
 
@@ -362,7 +381,7 @@ export function initGlobalModalViewportHandler() {
     activeModalCount = currentVisibleModals.size;
     if (activeModalCount > 0) {
       lockBackgroundScroll();
-    } else {
+    } else if (isBackgroundLocked || document.body.style.overflow === 'hidden' || document.documentElement.style.overflow === 'hidden') {
       unlockBackgroundScroll();
     }
   };
@@ -385,7 +404,7 @@ export function initGlobalModalViewportHandler() {
     childList: true,
     subtree: true,
     attributes: true,
-    attributeFilter: ['class', 'hidden', 'open', 'data-state'],
+    attributeFilter: ['class', 'style', 'hidden', 'open', 'data-state'],
   });
 
   const handleInteraction = () => {
@@ -393,7 +412,17 @@ export function initGlobalModalViewportHandler() {
     setTimeout(updateModalsAndAncestors, 150);
   };
 
+  // Self-healing guard: if background scroll lock is active when the user attempts to scroll,
+  // verify immediately that a visible modal still exists; if not, unlock synchronously.
+  const handleScrollAttemptGuard = () => {
+    if (isBackgroundLocked || document.body.style.overflow === 'hidden' || document.documentElement.style.overflow === 'hidden') {
+      updateModalsAndAncestors();
+    }
+  };
+
   window.addEventListener('click', handleInteraction, true);
+  window.addEventListener('wheel', handleScrollAttemptGuard, { passive: true, capture: true });
+  window.addEventListener('touchstart', handleScrollAttemptGuard, { passive: true, capture: true });
   window.addEventListener('resize', scheduleUpdate);
   window.addEventListener('orientationchange', scheduleUpdate);
 
@@ -402,6 +431,8 @@ export function initGlobalModalViewportHandler() {
   return () => {
     observer.disconnect();
     window.removeEventListener('click', handleInteraction, true);
+    window.removeEventListener('wheel', handleScrollAttemptGuard, true);
+    window.removeEventListener('touchstart', handleScrollAttemptGuard, true);
     window.removeEventListener('resize', scheduleUpdate);
     window.removeEventListener('orientationchange', scheduleUpdate);
 

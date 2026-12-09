@@ -1408,7 +1408,7 @@ export const OperationsStaffReport: React.FC<OperationsStaffReportProps> = ({ on
           </div>
 
           {/* SINGLE SHARED HORIZONTAL SCROLLBAR */}
-          <div className="overflow-x-auto touch-pan-x w-full">
+          <div className="overflow-x-auto w-full">
             <table className="w-full text-left border-collapse min-w-[1080px]">
               <thead className="bg-zinc-900/80 sticky top-0 z-10">
                 <tr className="border-b border-zinc-800 font-mono text-[10px] text-zinc-400 uppercase tracking-wider whitespace-nowrap">

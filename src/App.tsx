@@ -1236,7 +1236,7 @@ const MainAppContent: React.FC = () => {
         {/* DESKTOP SIDEBAR PANEL */}
         {sidebarOpen && (
           <div className="hidden lg:block flex-shrink-0 w-64 2xl:w-72 min-[1920px]:w-80 min-[2560px]:w-96 transition-all duration-300">
-            <div className="sticky top-20">
+            <div className="sticky top-20 max-h-[calc(100dvh-5.5rem)] overflow-y-auto overscroll-contain pr-1 pb-6">
               {renderSidebarContent()}
             </div>
           </div>
@@ -1244,7 +1244,7 @@ const MainAppContent: React.FC = () => {
 
         {/* MOBILE & TABLET SLIDE-OUT DRAWER */}
         <div 
-          className={`fixed inset-y-0 left-0 h-full z-50 bg-[#060608]/95 border-r border-zinc-900 shadow-2xl flex flex-col p-4 overflow-y-auto duration-300 ease-in-out transition-all lg:hidden ${
+          className={`fixed inset-y-0 left-0 h-full max-h-[100dvh] z-50 bg-[#060608]/95 border-r border-zinc-900 shadow-2xl flex flex-col p-4 pb-20 overflow-y-auto overscroll-contain duration-300 ease-in-out transition-all lg:hidden ${
             sidebarOpen 
               ? 'translate-x-0 w-full sm:w-[320px]' 
               : '-translate-x-full w-full sm:w-[320px]'
@@ -1262,7 +1262,7 @@ const MainAppContent: React.FC = () => {
         )}
 
         {/* Right Side: Active Workspace panel */}
-        <main className="flex-1 min-w-0 flex flex-col gap-4">
+        <main className="flex-1 min-w-0 flex flex-col gap-4 pb-12">
 
           {/* Dashboard Header - Global Filter Section */}
           {['sales_analytics', 'operations_analytics', 'production_analytics', 'business_overview_analytics', 'owner_team_performance', 'owner_revenue', 'owner_calendar', 'owner_reports'].includes(activeTab) && (

@@ -1,12 +1,65 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
-import { X, Search, Calendar, Info, Download, FileSpreadsheet, Filter, ChevronDown } from 'lucide-react';
+import { X, Search, Calendar, Info, Download, FileSpreadsheet, Filter, ChevronDown, ArrowUpDown, Check } from 'lucide-react';
 import { jsPDF } from 'jspdf';
 import * as XLSX from 'xlsx';
 import { formatINR, formatDateDDMMYY } from '../utils';
 import { compareRecordsByEventDateOrder } from '../utils/dateSortingAndFiltering';
+import { parseDeadlineDateTimestamp } from '../utils/businessOverviewSync';
 import { formatReportDate } from './BusinessOwnerDashboard';
 import { useDropdownAutoClose } from './ui/useDropdownCoordinator';
+
+export function getProjectOverdueDays(item: any): number {
+  if (!item) return 0;
+  if (typeof item.overdue_days === 'number' && !isNaN(item.overdue_days) && item.overdue_days > 0) {
+    return item.overdue_days;
+  }
+  const statusStr = String(item.delivery_status || '');
+  const match = statusStr.match(/overdue\s+by\s+(\d+)\s+day/i);
+  if (match && match[1]) {
+    const parsed = parseInt(match[1], 10);
+    if (!isNaN(parsed) && parsed > 0) return parsed;
+  }
+  const deadlineStr =
+    item.delivery_date ||
+    item.target_delivery_date ||
+    item.expected_delivery_date ||
+    item.rawProd?.target_delivery_date ||
+    item.rawProd?.expected_delivery_date ||
+    item.rawLead?.delivery_target_date ||
+    '';
+  const dueTime = parseDeadlineDateTimestamp(deadlineStr);
+  if (dueTime > 0) {
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    if (dueTime < today.getTime()) {
+      return Math.max(0, Math.round((today.getTime() - dueTime) / (1000 * 60 * 60 * 24)));
+    }
+  }
+  return 0;
+}
+
+export function sortOverdueProjectRecords(
+  records: any[],
+  order: 'oldest_first' | 'newest_first' = 'oldest_first'
+): any[] {
+  return [...(records || [])].sort((a, b) => {
+    const daysA = getProjectOverdueDays(a);
+    const daysB = getProjectOverdueDays(b);
+    const hasOverdueA = daysA > 0;
+    const hasOverdueB = daysB > 0;
+
+    if (hasOverdueA !== hasOverdueB) {
+      return hasOverdueA ? -1 : 1;
+    }
+
+    if (daysA !== daysB) {
+      return order === 'oldest_first' ? daysB - daysA : daysA - daysB;
+    }
+
+    return compareRecordsByEventDateOrder(a, b, 'latest');
+  });
+}
 
 interface ColumnDefinition {
   key: string;
@@ -50,11 +103,16 @@ export const BusinessOwnerCardDetailModal: React.FC<BusinessOwnerCardDetailModal
   const [searchTerm, setSearchTerm] = useState('');
   const [eventEndFilter, setEventEndFilter] = useState<'all' | 'uploaded' | 'not_uploaded'>('not_uploaded');
   const [filterMenuOpen, setFilterMenuOpen] = useState(false);
+  const [overdueSortOrder, setOverdueSortOrder] = useState<'oldest_first' | 'newest_first'>('oldest_first');
+  const [overdueMenuOpen, setOverdueMenuOpen] = useState(false);
 
   const filterBtnRef = useRef<HTMLButtonElement>(null);
   const filterMenuRef = useRef<HTMLDivElement>(null);
+  const overdueBtnRef = useRef<HTMLButtonElement>(null);
+  const overdueMenuRef = useRef<HTMLDivElement>(null);
 
   const isEventEndModal = cardType === 'ops_event_end';
+  const isOverdueModal = cardType === 'prod_project_overdue' || cardType === 'prod_overdue';
 
   useDropdownAutoClose({
     isOpen: filterMenuOpen,
@@ -67,11 +125,24 @@ export const BusinessOwnerCardDetailModal: React.FC<BusinessOwnerCardDetailModal
     closeOnOtherDropdownOpen: true,
   });
 
+  useDropdownAutoClose({
+    isOpen: overdueMenuOpen,
+    setIsOpen: setOverdueMenuOpen,
+    triggerRef: overdueBtnRef,
+    menuRef: overdueMenuRef,
+    instanceId: 'overdue_projects_sort_dropdown',
+    closeOnEscape: true,
+    closeOnOutsideClick: true,
+    closeOnOtherDropdownOpen: true,
+  });
+
   useEffect(() => {
     if (isOpen) {
       setSearchTerm('');
       setEventEndFilter(isEventEndModal ? 'not_uploaded' : 'all');
       setFilterMenuOpen(false);
+      setOverdueSortOrder('oldest_first');
+      setOverdueMenuOpen(false);
     }
   }, [isOpen, isEventEndModal]);
 
@@ -99,7 +170,7 @@ export const BusinessOwnerCardDetailModal: React.FC<BusinessOwnerCardDetailModal
     return (data || []).filter(item => !hasFootageLink(item)).length;
   }, [data]);
 
-  // Search filter and Event End footage filter inside the modal for ease of review
+  // Search filter, Event End footage filter, and Overdue duration sort inside the modal
   const filteredData = useMemo(() => {
     let list = data || [];
     if (isEventEndModal) {
@@ -119,8 +190,11 @@ export const BusinessOwnerCardDetailModal: React.FC<BusinessOwnerCardDetailModal
         });
       });
     }
+    if (isOverdueModal) {
+      return sortOverdueProjectRecords(list, overdueSortOrder);
+    }
     return [...list].sort((a, b) => compareRecordsByEventDateOrder(a, b, 'latest'));
-  }, [data, searchTerm, isEventEndModal, eventEndFilter]);
+  }, [data, searchTerm, isEventEndModal, eventEndFilter, isOverdueModal, overdueSortOrder]);
 
   // Helper to detect date column or value
   const isDateColumnOrValue = (key: string, label: string, val: any): boolean => {
@@ -379,6 +453,104 @@ export const BusinessOwnerCardDetailModal: React.FC<BusinessOwnerCardDetailModal
                 className="w-full bg-zinc-950 border border-zinc-800 rounded-xl pl-8.5 pr-3 py-2 text-xs text-zinc-300 focus:outline-none focus:border-zinc-700 font-mono"
               />
             </div>
+
+            {/* OVERDUE PROJECTS: Oldest / Newest Overdue Project Filter */}
+            {isOverdueModal && (
+              <div className="relative">
+                <button
+                  ref={overdueBtnRef}
+                  type="button"
+                  onClick={() => setOverdueMenuOpen(prev => !prev)}
+                  className={`px-3.5 py-2 rounded-xl border text-xs font-mono font-bold flex items-center gap-2 cursor-pointer shadow-sm transition-all ${
+                    overdueMenuOpen
+                      ? 'bg-rose-600 text-white border-rose-500 shadow-rose-900/30'
+                      : 'bg-zinc-950 hover:bg-zinc-900 text-rose-300 border-rose-500/40 hover:border-rose-500/70'
+                  }`}
+                  aria-expanded={overdueMenuOpen}
+                  aria-label="Filter overdue projects by overdue duration"
+                  data-testid="overdue-projects-sort-filter-btn"
+                >
+                  <ArrowUpDown className="w-3.5 h-3.5 text-rose-400" />
+                  <span>
+                    {overdueSortOrder === 'oldest_first'
+                      ? 'Oldest Overdue First'
+                      : 'Newest Overdue First'}
+                  </span>
+                  <span className="px-1.5 py-0.5 rounded-md text-[10px] bg-rose-500/15 text-rose-200 border border-rose-500/30 font-mono">
+                    {overdueSortOrder === 'oldest_first' ? 'Highest → Lowest' : 'Lowest → Highest'}
+                  </span>
+                  <ChevronDown className={`w-3.5 h-3.5 text-zinc-400 transition-transform duration-200 ${overdueMenuOpen ? 'rotate-180' : ''}`} />
+                </button>
+
+                {overdueMenuOpen && (
+                  <div
+                    ref={overdueMenuRef}
+                    className="absolute right-0 top-full mt-2 w-80 max-w-[calc(100vw-2rem)] bg-zinc-950 border border-zinc-800 rounded-2xl shadow-2xl p-3 z-50 space-y-2 animate-in fade-in zoom-in-95 duration-150"
+                  >
+                    <div className="text-[10px] font-mono font-bold text-zinc-400 uppercase tracking-wider px-2 flex items-center justify-between">
+                      <span>Sort by Overdue Duration</span>
+                      <ArrowUpDown className="w-3 h-3 text-rose-400" />
+                    </div>
+                    <div className="border-t border-zinc-850" />
+                    <div className="space-y-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOverdueSortOrder('oldest_first');
+                          setOverdueMenuOpen(false);
+                        }}
+                        className={`w-full px-3 py-2.5 rounded-xl text-left text-xs font-mono font-bold flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                          overdueSortOrder === 'oldest_first'
+                            ? 'bg-rose-500/15 text-rose-300 border border-rose-500/40 shadow-sm'
+                            : 'text-zinc-300 hover:bg-zinc-900 hover:text-white border border-transparent'
+                        }`}
+                        data-testid="overdue-sort-oldest-first"
+                      >
+                        <div className="space-y-0.5">
+                          <div className="flex items-center gap-2">
+                            <span className="w-2 h-2 rounded-full bg-rose-500 flex-shrink-0" />
+                            <span>Oldest Overdue First</span>
+                          </div>
+                          <p className="text-[10px] font-sans font-normal text-zinc-400 pl-4">
+                            Highest → Lowest overdue days (e.g. 360d before 356d)
+                          </p>
+                        </div>
+                        {overdueSortOrder === 'oldest_first' && (
+                          <Check className="w-4 h-4 text-rose-400 flex-shrink-0" />
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOverdueSortOrder('newest_first');
+                          setOverdueMenuOpen(false);
+                        }}
+                        className={`w-full px-3 py-2.5 rounded-xl text-left text-xs font-mono font-bold flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                          overdueSortOrder === 'newest_first'
+                            ? 'bg-rose-500/15 text-rose-300 border border-rose-500/40 shadow-sm'
+                            : 'text-zinc-300 hover:bg-zinc-900 hover:text-white border border-transparent'
+                        }`}
+                        data-testid="overdue-sort-newest-first"
+                      >
+                        <div className="space-y-0.5">
+                          <div className="flex items-center gap-2">
+                            <span className="w-2 h-2 rounded-full bg-amber-400 flex-shrink-0" />
+                            <span>Newest Overdue First</span>
+                          </div>
+                          <p className="text-[10px] font-sans font-normal text-zinc-400 pl-4">
+                            Lowest → Highest overdue days (Reverse order)
+                          </p>
+                        </div>
+                        {overdueSortOrder === 'newest_first' && (
+                          <Check className="w-4 h-4 text-rose-400 flex-shrink-0" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* EVENT END: Single Filter Button with popup containing filters & downloads */}
             {isEventEndModal ? (
@@ -647,7 +819,26 @@ export const BusinessOwnerCardDetailModal: React.FC<BusinessOwnerCardDetailModal
                       <tr className="bg-zinc-950/80 border-b border-zinc-900 text-[10px] font-mono text-zinc-400 uppercase tracking-wider">
                         {columns.map(col => (
                           <th key={col.key} className="py-3 px-4 font-bold">
-                            {col.label}
+                            {isOverdueModal && col.key === 'delivery_status' ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setOverdueSortOrder(prev =>
+                                    prev === 'oldest_first' ? 'newest_first' : 'oldest_first'
+                                  )
+                                }
+                                className="inline-flex items-center gap-1.5 text-rose-300 hover:text-rose-200 cursor-pointer transition-colors"
+                                title="Click to toggle overdue duration sort order"
+                              >
+                                <span>{col.label}</span>
+                                <ArrowUpDown className="w-3 h-3 text-rose-400" />
+                                <span className="px-1.5 py-0.5 rounded bg-rose-500/15 border border-rose-500/30 text-[9px] text-rose-300 normal-case">
+                                  {overdueSortOrder === 'oldest_first' ? 'Oldest First' : 'Newest First'}
+                                </span>
+                              </button>
+                            ) : (
+                              col.label
+                            )}
                           </th>
                         ))}
                       </tr>

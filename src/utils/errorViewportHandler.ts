@@ -365,12 +365,6 @@ export function bringErrorElementIntoView(
         }
         didScroll = true;
       }
-    } else {
-      // If modal itself has no overflow, gently ensure internal scroll is at top
-      if (modalAncestor.scrollTop !== 0) {
-        modalAncestor.scrollTop = 0;
-        didScroll = true;
-      }
     }
   } else {
     // 2. Error is on the main page:
@@ -489,7 +483,7 @@ let isGlobalErrorViewportInitialized = false;
 
 /**
  * Initializes the global error viewport handler.
- * Observes DOM mutations, form submissions, and async state changes across the entire app.
+ * Observes form submissions and explicit error banners without hijacking user scrolling during background updates.
  */
 export function initGlobalErrorViewportHandler(): () => void {
   if (typeof window === 'undefined' || typeof document === 'undefined') return () => {};
@@ -498,6 +492,7 @@ export function initGlobalErrorViewportHandler(): () => void {
   isGlobalErrorViewportInitialized = true;
 
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastSubmitActionAt = 0;
 
   const checkErrorsAndScroll = (force = false) => {
     if (debounceTimer) {
@@ -505,8 +500,12 @@ export function initGlobalErrorViewportHandler(): () => void {
       debounceTimer = null;
     }
 
+    // Only auto-scroll if triggered within 1500ms of an explicit user submit/save action
+    if (!force && Date.now() - lastSubmitActionAt > 1500) {
+      return;
+    }
+
     debounceTimer = setTimeout(() => {
-      // Find open modal if any exists; otherwise document.body
       const openModal = document.querySelector<HTMLElement>(
         '[role="dialog"], [role="alertdialog"], .fixed.inset-0, [class*="fixed"][class*="inset-0"]'
       );
@@ -520,98 +519,32 @@ export function initGlobalErrorViewportHandler(): () => void {
     }, 40);
   };
 
-  // MutationObserver to catch error messages right after they render
-  const observer = new MutationObserver((mutations) => {
-    let hasPotentialErrorMutation = false;
-
-    for (const mutation of mutations) {
-      // Check newly added nodes
-      if (mutation.addedNodes.length > 0) {
-        for (let i = 0; i < mutation.addedNodes.length; i++) {
-          const node = mutation.addedNodes[i];
-          if (node.nodeType === Node.ELEMENT_NODE) {
-            const el = node as HTMLElement;
-            const cls = typeof el.className === 'string' ? el.className.toLowerCase() : '';
-            const txt = (el.textContent || '').toLowerCase();
-
-            if (
-              cls.includes('rose') ||
-              cls.includes('red') ||
-              cls.includes('error') ||
-              cls.includes('alert') ||
-              el.getAttribute('role') === 'alert' ||
-              el.getAttribute('aria-invalid') === 'true' ||
-              ERROR_TEXT_PATTERNS.some((pat) => txt.includes(pat))
-            ) {
-              hasPotentialErrorMutation = true;
-              break;
-            }
-          }
-        }
-      }
-
-      // Check attribute changes on invalid inputs or classes
-      if (mutation.type === 'attributes') {
-        const target = mutation.target as HTMLElement;
-        const attr = mutation.attributeName;
-        if (attr === 'class' || attr === 'aria-invalid' || attr === 'style') {
-          const cls = typeof target.className === 'string' ? target.className.toLowerCase() : '';
-          if (
-            cls.includes('rose') ||
-            cls.includes('red') ||
-            cls.includes('error') ||
-            target.getAttribute('aria-invalid') === 'true'
-          ) {
-            hasPotentialErrorMutation = true;
-            break;
-          }
-        }
-      }
-
-      if (hasPotentialErrorMutation) break;
-    }
-
-    if (hasPotentialErrorMutation) {
-      checkErrorsAndScroll(false);
-    }
-  });
-
-  observer.observe(document.body, {
-    childList: true,
-    subtree: true,
-    attributes: true,
-    attributeFilter: ['class', 'aria-invalid', 'style', 'hidden']
-  });
-
   // Listen to form submit attempts to catch validation errors
   const handleSubmitAttempt = () => {
-    // Allow state/DOM to update first, then scan
-    setTimeout(() => checkErrorsAndScroll(true), 30);
-    setTimeout(() => checkErrorsAndScroll(true), 120);
-    setTimeout(() => checkErrorsAndScroll(true), 300);
+    lastSubmitActionAt = Date.now();
+    setTimeout(() => checkErrorsAndScroll(true), 40);
+    setTimeout(() => checkErrorsAndScroll(true), 160);
   };
 
   window.addEventListener('submit', handleSubmitAttempt, true);
 
-  // Also listen for button clicks on submit buttons or action triggers
+  // Also listen for button clicks on explicit submit/save buttons
   const handleClick = (e: MouseEvent) => {
     const target = e.target as HTMLElement | null;
     if (target) {
       const btn = target.closest('button, [role="button"], input[type="submit"]');
       if (btn) {
         const type = btn.getAttribute('type');
-        const text = (btn.textContent || '').toLowerCase();
+        const text = (btn.textContent || '').trim().toLowerCase();
         const isActionBtn =
           type === 'submit' ||
-          type !== 'button' ||
-          text.includes('save') ||
-          text.includes('confirm') ||
-          text.includes('submit') ||
-          text.includes('create') ||
-          text.includes('onboard') ||
-          text.includes('add') ||
-          text.includes('update') ||
-          text.includes('assign');
+          text.startsWith('save') ||
+          text.startsWith('confirm') ||
+          text.startsWith('submit') ||
+          text.startsWith('create') ||
+          text.startsWith('onboard') ||
+          text.startsWith('update') ||
+          text.startsWith('assign');
 
         if (isActionBtn) {
           handleSubmitAttempt();
@@ -622,7 +555,6 @@ export function initGlobalErrorViewportHandler(): () => void {
   window.addEventListener('click', handleClick, true);
 
   return () => {
-    observer.disconnect();
     if (debounceTimer) clearTimeout(debounceTimer);
     window.removeEventListener('submit', handleSubmitAttempt, true);
     window.removeEventListener('click', handleClick, true);

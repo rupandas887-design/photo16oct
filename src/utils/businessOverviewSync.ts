@@ -1668,6 +1668,20 @@ export function computeProductionManagerBuckets(params: {
       valUploads.server_link ||
       '';
 
+    const dueTime = parseDeadlineDateTimestamp(
+      deliveryDate ||
+      prod.target_delivery_date ||
+      prod.expected_delivery_date ||
+      lead?.delivery_target_date ||
+      ''
+    );
+    const todayMidnight = new Date();
+    todayMidnight.setHours(0, 0, 0, 0);
+    const overdueDaysCalc =
+      dueTime > 0 && dueTime < todayMidnight.getTime()
+        ? Math.max(0, Math.round((todayMidnight.getTime() - dueTime) / (1000 * 60 * 60 * 24)))
+        : 0;
+
     return {
       ...prod,
       id: prod.production_id || prod.order_id || prod.tracking_id,
@@ -1680,6 +1694,7 @@ export function computeProductionManagerBuckets(params: {
       delivery_date: deliveryDate,
       delivery_status: deliveryStatusInfo.label,
       delivery_status_tone: deliveryStatusInfo.tone,
+      overdue_days: overdueDaysCalc,
       editor: editorsText,
       assigned_editor: editorsText,
       prod_status: displayStatus,
