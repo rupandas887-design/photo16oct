@@ -252,12 +252,27 @@ export const getSortedLeadEvents = (lead?: Lead | any, orders?: any[]): UnifiedL
   return [];
 };
 
-export const getSortedEventsForCategory = (lead: Lead, orders?: any[]): CategoryEventItem[] => {
-  return getSortedLeadEvents(lead, orders);
+export const filterLeadEventsByOption = (
+  events: UnifiedLeadEventItem[],
+  filterEventDateOption?: string
+): UnifiedLeadEventItem[] => {
+  if (!Array.isArray(events) || events.length <= 1) return events || [];
+  if (!filterEventDateOption || filterEventDateOption === 'all') return events;
+  if (filterEventDateOption === 'most_recent') {
+    return [events[0]];
+  }
+  if (filterEventDateOption === 'last_event') {
+    return [events[events.length - 1]];
+  }
+  return events;
 };
 
-export const EventCategoryCell: React.FC<EventCategoryCellProps> = ({ lead, orders }) => {
-  const events = getSortedLeadEvents(lead, orders);
+export const getSortedEventsForCategory = (lead: Lead, orders?: any[], filterEventDateOption?: string): CategoryEventItem[] => {
+  return filterLeadEventsByOption(getSortedLeadEvents(lead, orders), filterEventDateOption);
+};
+
+export const EventCategoryCell: React.FC<EventCategoryCellProps> = ({ lead, orders, filterEventDateOption }) => {
+  const events = filterLeadEventsByOption(getSortedLeadEvents(lead, orders), filterEventDateOption);
 
   if (!events || events.length === 0) {
     return <span className="text-zinc-600 italic font-mono text-xs">—</span>;

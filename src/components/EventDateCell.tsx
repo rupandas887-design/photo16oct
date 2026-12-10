@@ -1,6 +1,6 @@
 import React from 'react';
 import { Lead } from '../types';
-import { getSortedLeadEvents, cleanText, UnifiedLeadEventItem } from './EventCategoryCell';
+import { getSortedLeadEvents, filterLeadEventsByOption, cleanText, UnifiedLeadEventItem } from './EventCategoryCell';
 import { formatDateDDMMYY } from '../utils';
 
 export interface EventDateCellProps {
@@ -20,12 +20,12 @@ export const formatDisplayDateStrict = (dateStr?: any): string => {
 
 export type DateEventItem = UnifiedLeadEventItem;
 
-export const getSortedEventsForDate = (lead?: Lead | any, orders?: any[]): UnifiedLeadEventItem[] => {
-  return getSortedLeadEvents(lead, orders);
+export const getSortedEventsForDate = (lead?: Lead | any, orders?: any[], filterEventDateOption?: string): UnifiedLeadEventItem[] => {
+  return filterLeadEventsByOption(getSortedLeadEvents(lead, orders), filterEventDateOption);
 };
 
-export const EventDateCell: React.FC<EventDateCellProps> = ({ lead, orders }) => {
-  const events = getSortedLeadEvents(lead, orders);
+export const EventDateCell: React.FC<EventDateCellProps> = ({ lead, orders, filterEventDateOption }) => {
+  const events = getSortedEventsForDate(lead, orders, filterEventDateOption);
 
   if (!events || events.length === 0) {
     return <span className="text-zinc-600 italic font-mono text-xs">—</span>;

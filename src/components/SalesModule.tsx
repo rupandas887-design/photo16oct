@@ -52,7 +52,11 @@ import { SearchablePackageSelect } from './sales/SearchablePackageSelect';
 import { fetchAndResolveLatestPaymentData, verifyAndFormatLeadPackagePayload, getStep3FinalQuotationAmount, checkIsLeadCrmLocked, parseTeamMembersJsonToRecord, parseDeliverablesJsonToRecord } from './SalesUtils';
 import {
   buildEventSortLookupContext,
+  compareByEventDateColumnMode,
   compareRecordsByEventDateOrder,
+  doesAnyDateMatchInclusiveRange,
+  extractRecordEventDates,
+  normalizeToYMD,
   sortSubEventsChronologically,
 } from '../utils/dateSortingAndFiltering';
 
@@ -10130,75 +10134,165 @@ export const SalesModule: React.FC<SalesModuleProps> = ({ activeSubTab: external
 
   // Filter Leads List
   const filteredLeads = leads.filter((lead) => {
-    const matchesSearch = 
-      lead.customer_name.toLowerCase().includes(filterQuery.toLowerCase()) || 
-      lead.lead_id.toLowerCase().includes(filterQuery.toLowerCase()) ||
-      lead.mobile.includes(filterQuery);
+    const queryTrimmed = (filterQuery || '').trim().toLowerCase();
+    const queryDigits = queryTrimmed.replace(/\D/g, '');
+    const linkedOrder = orders.find((o) =>
+      o.lead_id === lead.lead_id ||
+      o.order_id === lead.lead_id ||
+      (lead.order_id && (o.order_id === lead.order_id || o.lead_id === lead.order_id)) ||
+      ((lead as any).orders && (o.order_id === (lead as any).orders || o.lead_id === (lead as any).orders))
+    );
+    const resolvedOrderId = (linkedOrder?.order_id || lead.order_id || (lead as any).orders || '').toString().toLowerCase();
+    const rawMobile = (lead.mobile || '').toString();
+    const rawWhatsapp = (lead.whatsapp_number || '').toString();
+    const mobileDigits = rawMobile.replace(/\D/g, '');
+    const whatsappDigits = rawWhatsapp.replace(/\D/g, '');
 
-    const matchesSource = filterSource === '' || lead.lead_source === filterSource;
+    const matchesSearch = !queryTrimmed || (
+      (lead.customer_name || '').toLowerCase().includes(queryTrimmed) ||
+      (lead.lead_id || '').toLowerCase().includes(queryTrimmed) ||
+      resolvedOrderId.includes(queryTrimmed) ||
+      rawMobile.toLowerCase().includes(queryTrimmed) ||
+      rawWhatsapp.toLowerCase().includes(queryTrimmed) ||
+      (queryDigits.length >= 3 && (mobileDigits.includes(queryDigits) || whatsappDigits.includes(queryDigits))) ||
+      (lead.email || '').toLowerCase().includes(queryTrimmed) ||
+      (lead.event_type || '').toLowerCase().includes(queryTrimmed) ||
+      (lead.custom_event_name || '').toLowerCase().includes(queryTrimmed) ||
+      ((lead as any).event_name || '').toLowerCase().includes(queryTrimmed) ||
+      (lead.event_location || '').toLowerCase().includes(queryTrimmed)
+    );
+
+    const matchesSource = (() => {
+      if (!filterSource) return true;
+      const srcLower = (lead.lead_source || '').trim().toLowerCase();
+      const targetSrc = filterSource.trim().toLowerCase();
+      if (srcLower === targetSrc) return true;
+      if (targetSrc === 'instagram marketing' || targetSrc === 'instagram') {
+        return srcLower === 'instagram marketing' || srcLower === 'instagram' || srcLower.startsWith('instagram');
+      }
+      if (targetSrc === 'past customer repeat' || targetSrc === 'repeat customer desk') {
+        return srcLower === 'past customer repeat' || srcLower === 'repeat customer desk' || srcLower === 'repeat customer';
+      }
+      if (targetSrc === 'reference') {
+        return srcLower === 'reference' || srcLower === 'referral' || srcLower === 'reference / referral';
+      }
+      if (targetSrc === 'walk-in') {
+        return srcLower === 'walk-in' || srcLower === 'walk in' || srcLower === 'walk-in enquiry' || srcLower === 'walk in enquiry';
+      }
+      if (targetSrc === 'other') {
+        const knownSources = new Set([
+          'instagram marketing', 'instagram',
+          'facebook ads', 'facebook',
+          'google search', 'google',
+          'reference', 'referral', 'reference / referral',
+          'past customer repeat', 'repeat customer desk', 'repeat customer',
+          'walk-in', 'walk in', 'walk-in enquiry', 'walk in enquiry',
+          'website enquiry', 'website',
+          'wedding exhibition', 'exhibition'
+        ]);
+        return srcLower === 'other' || (Boolean(srcLower) && !knownSources.has(srcLower));
+      }
+      return false;
+    })();
+
     const leadStatus = getLeadCurrentStatus(lead);
+    const rawLeadStatus = (lead.current_status || lead.status || '').toString().trim();
     const matchesStatus = filterStatus === '' 
       ? true 
       : filterStatus === 'Overdue' 
         ? (() => {
-            if (leadStatus !== 'Follow Up') return false;
+            if (leadStatus !== 'Follow Up' && leadStatus !== 'Quote Follow-up') return false;
             const fDate = getFollowUpDate(lead.remarks);
             return fDate ? fDate < todayStr : false;
           })()
         : (() => {
             const statusLower = leadStatus.toLowerCase().trim();
+            const rawStatusLower = rawLeadStatus.toLowerCase().trim();
             const filterLower = filterStatus.toLowerCase().trim();
+            const matchesAny = (candidates: string[]) =>
+              candidates.includes(statusLower) || candidates.includes(rawStatusLower);
+
             if (filterLower === 'create quote' || filterLower === 'created quotation') {
-              return statusLower === 'create quote' || statusLower === 'created quotation' || statusLower === 'new lead';
+              return matchesAny(['create quote', 'created quotation', 'new lead']);
             }
-            if (filterLower === 'quote sent') {
-              return statusLower === 'quote sent' || statusLower === 'quotation sent';
+            if (filterLower === 'quote sent' || filterLower === 'quotation sent') {
+              return matchesAny(['quote sent', 'quotation sent']);
             }
-            if (filterLower === 'quote follow-up') {
-              return statusLower === 'quote follow-up' || statusLower === 'follow up' || statusLower === 'follow-up';
+            if (filterLower === 'quote follow-up' || filterLower === 'follow up' || filterLower === 'follow-up') {
+              return matchesAny(['quote follow-up', 'follow up', 'follow-up']);
             }
-            if (filterLower === 'confirm order') {
-              return statusLower === 'confirm order' || statusLower === 'order confirmed';
+            if (filterLower === 'confirm order' || filterLower === 'order confirmed') {
+              return matchesAny(['confirm order', 'order confirmed', 'new order received', 'new project received']);
             }
-            if (filterLower === 'lead lost') {
-              return statusLower === 'lead lost' || statusLower === 'lost lead';
+            if (filterLower === 'lead lost' || filterLower === 'lost lead') {
+              return matchesAny(['lead lost', 'lost lead']);
             }
-            if (filterLower === 'customer review') {
-              return statusLower === 'customer review' || statusLower === 'client review' || statusLower === 'client review sent';
+            if (filterLower === 'assigned crew' || filterLower === 'crew assigned') {
+              return matchesAny(['assigned crew', 'crew assigned', 'assign crew', 'staff assigned']);
             }
-            if (filterLower === 'project completed') {
-              return statusLower === 'project completed' || statusLower === 'project closed' || statusLower === 'completed' || statusLower === 'closed' || statusLower === 'project delivered' || statusLower === 'delivered' || statusLower === 'approved' || statusLower === 'final approval' || statusLower === 'client approved';
+            if (filterLower === 'event started') {
+              return matchesAny(['event started', 'shoot started', 'shoot in progress']);
             }
-            if (filterLower === 'approved') {
-              return statusLower === 'approved' || statusLower === 'client approved';
+            if (filterLower === 'event ended' || filterLower === 'event completed') {
+              return matchesAny(['event ended', 'event completed', 'shoot completed']);
+            }
+            if (filterLower === 'footage handover') {
+              return matchesAny(['footage handover', 'raw footage handover', 'footage uploaded']);
+            }
+            if (filterLower === 'verified footage' || filterLower === 'footage handover verified') {
+              return matchesAny(['verified footage', 'footage handover verified', 'footage verified', 'raw footage received']);
+            }
+            if (filterLower === 'event cancelled' || filterLower === 'order cancelled') {
+              return matchesAny(['event cancelled', 'order cancelled', 'cancelled']);
+            }
+            if (filterLower === 'assigned editor' || filterLower === 'editor assigned') {
+              return matchesAny(['assigned editor', 'editor assigned', 'assign editor']);
+            }
+            if (filterLower === 'editing started' || filterLower === 'editing in progress') {
+              return matchesAny(['editing started', 'editing in progress', 'in progress']);
+            }
+            if (filterLower === 'customer review' || filterLower === 'client review') {
+              return matchesAny(['customer review', 'client review', 'client review sent']);
+            }
+            if (filterLower === 'editing completed' || filterLower === 'editing complete') {
+              return matchesAny(['editing completed', 'editing complete']);
+            }
+            if (filterLower === 'client acceptance' || filterLower === 'client accepted' || filterLower === 'approved') {
+              return matchesAny(['client acceptance', 'client accepted', 'approved', 'client approved', 'final approval']);
+            }
+            if (filterLower === 'order closed' || filterLower === 'project closed' || filterLower === 'project completed') {
+              return matchesAny([
+                'order closed', 'order close', 'project closed', 'project completed',
+                'completed', 'closed', 'project delivered', 'delivered'
+              ]);
             }
             if (filterLower === 'project delivered') {
-              return statusLower === 'project delivered' || statusLower === 'delivered';
-            }
-            if (filterLower === 'project closed') {
-              return statusLower === 'project closed' || statusLower === 'closed';
+              return matchesAny(['project delivered', 'delivered']);
             }
             if (filterLower === 'new project received') {
-              return statusLower === 'new project received' || statusLower === 'new order received';
+              return matchesAny(['new project received', 'new order received']);
             }
-            if (filterLower === 'follow up') {
-              return statusLower === 'follow up' || statusLower === 'follow-up';
-            }
-            return statusLower === filterLower;
+            return statusLower === filterLower || rawStatusLower === filterLower;
           })();
-    const matchesSales = filterSalesPerson === '' || lead.sales_person === filterSalesPerson;
-    const matchesDate = filterDate === '' || lead.event_date === filterDate;
+    const matchesSales = filterSalesPerson === '' ||
+      (lead.sales_person || '').trim().toLowerCase() === filterSalesPerson.trim().toLowerCase() ||
+      ((lead as any).sales_staff_name || '').trim().toLowerCase() === filterSalesPerson.trim().toLowerCase();
 
-    let matchesDateRange = true;
-    if (appliedStartDate) {
-      matchesDateRange = matchesDateRange && (lead.created_date >= appliedStartDate);
-    }
-    if (appliedEndDate) {
-      matchesDateRange = matchesDateRange && (lead.created_date <= appliedEndDate);
-    }
+    const normalizedFilterDate = filterDate ? normalizeToYMD(filterDate) : null;
+    const leadEventDates = extractRecordEventDates(lead, salesModuleSortCtx).map((e) => e.ymd);
+    const matchesDate =
+      !normalizedFilterDate ||
+      normalizeToYMD(lead.event_date) === normalizedFilterDate ||
+      leadEventDates.includes(normalizedFilterDate);
+
+    const matchesDateRange = doesAnyDateMatchInclusiveRange(
+      [...leadEventDates, lead.event_date, lead.created_date, lead.created_at],
+      appliedStartDate,
+      appliedEndDate
+    );
 
     return matchesSearch && matchesSource && matchesStatus && matchesSales && matchesDate && matchesDateRange;
-  }).sort((a, b) => compareRecordsByEventDateOrder(a, b, sortOrder, salesModuleSortCtx));
+  }).sort((a, b) => compareByEventDateColumnMode(a, b, sortOrder === 'oldest' ? 'asc' : 'desc', salesModuleSortCtx));
 
   return (
     <div id="sales_module" className="space-y-6">

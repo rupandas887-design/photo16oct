@@ -10,8 +10,8 @@ export interface EventTimeCellProps {
   filterEventDateOption?: string;
 }
 
-export const EventTimeCell: React.FC<EventTimeCellProps> = ({ lead, orders }) => {
-  const events = getSortedEventsForDate(lead, orders);
+export const EventTimeCell: React.FC<EventTimeCellProps> = ({ lead, orders, filterEventDateOption }) => {
+  const events = getSortedEventsForDate(lead, orders, filterEventDateOption);
 
   if (!events || events.length === 0) {
     return <span className="text-zinc-600 italic font-mono text-xs">—</span>;

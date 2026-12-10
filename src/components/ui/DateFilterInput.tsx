@@ -51,14 +51,17 @@ export const DateFilterInput: React.FC<DateFilterInputProps> = ({
     // Filter to allow numbers, slashes, dashes, dots
     raw = raw.replace(/[^\d/.-]/g, '');
 
-    // Auto-insert slash after 2 digits and 5 digits if user is typing forward
-    if (raw.length === 2 && !raw.includes('/') && !raw.includes('-') && !raw.includes('.')) {
-      raw = raw + '/';
-    } else if (raw.length === 5 && (raw.match(/\//g) || []).length === 1) {
-      raw = raw + '/';
+    // Auto-insert slash after 2 digits and 5 digits if user is typing DD/MM/YYYY (not YYYY-MM-DD starting with 19xx or 20xx)
+    const isIsoPrefix = /^(19|20)\d{0,2}/.test(raw);
+    if (!isIsoPrefix) {
+      if (raw.length === 2 && !raw.includes('/') && !raw.includes('-') && !raw.includes('.')) {
+        raw = raw + '/';
+      } else if (raw.length === 5 && (raw.match(/\//g) || []).length === 1) {
+        raw = raw + '/';
+      }
     }
 
-    // Limit to 10 characters (DD/MM/YYYY)
+    // Limit to 10 characters (DD/MM/YYYY or YYYY-MM-DD)
     if (raw.length > 10) {
       raw = raw.slice(0, 10);
     }
@@ -82,6 +85,20 @@ export const DateFilterInput: React.FC<DateFilterInputProps> = ({
         if (iso) {
           onChange(iso);
         }
+      }
+      return;
+    }
+
+    // If matches complete YYYY-MM-DD or YYYY/MM/DD
+    const yyyymmddMatch = raw.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
+    if (yyyymmddMatch) {
+      const year = parseInt(yyyymmddMatch[1], 10);
+      const month = parseInt(yyyymmddMatch[2], 10);
+      const day = parseInt(yyyymmddMatch[3], 10);
+
+      if (day >= 1 && day <= 31 && month >= 1 && month <= 12 && year >= 1900 && year <= 2100) {
+        const iso = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+        onChange(iso);
       }
     }
   };
@@ -175,7 +192,7 @@ export const DateFilterInput: React.FC<DateFilterInputProps> = ({
         className={`w-full bg-transparent font-mono text-xs pr-7 focus:outline-none transition-colors ${className}`}
       />
 
-      {/* Hidden native input for popup calendar picker */}
+      {/* Hidden native input for popup calendar picker (sized over icon for Safari showPicker compatibility) */}
       <input
         ref={hiddenNativeInputRef}
         type="date"
@@ -185,7 +202,7 @@ export const DateFilterInput: React.FC<DateFilterInputProps> = ({
         min={min}
         max={max}
         onChange={handleNativeDateChange}
-        className="sr-only absolute opacity-0 pointer-events-none w-0 h-0"
+        className="absolute right-1.5 top-1/2 -translate-y-1/2 w-5 h-5 opacity-0 pointer-events-none"
       />
 
       {/* Action buttons (Clear and Calendar Icon) */}

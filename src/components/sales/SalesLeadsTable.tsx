@@ -130,14 +130,14 @@ export const SalesLeadsTable: React.FC<SalesLeadsTableProps> = (props) => {
   const safePackages = Array.isArray(packages) ? packages : [];
 
   const [sortColumn, setSortColumn] = useState<'created_date' | 'lead_id' | 'order_id' | 'event_date' | null>('event_date');
-  const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('desc');
-  const [eventDateSortMode, setEventDateSortMode] = useState<'upcoming' | 'asc' | 'desc'>(sortOrder === 'oldest' ? 'desc' : 'upcoming');
+  const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>(sortOrder === 'oldest' ? 'asc' : 'desc');
+  const [eventDateSortMode, setEventDateSortMode] = useState<'upcoming' | 'asc' | 'desc'>(sortOrder === 'oldest' ? 'asc' : 'desc');
 
-  // Sync toolbar "SORT RECORDS" selection (default 'latest' = nearest upcoming event first, 'oldest' = descending newest-to-oldest)
+  // Sync toolbar "SORT RECORDS" selection ('latest' = Latest Event Date on Top / 'desc', 'oldest' = Oldest Event Date on Top / 'asc')
   useEffect(() => {
-    const targetMode: 'upcoming' | 'desc' = sortOrder === 'oldest' ? 'desc' : 'upcoming';
+    const targetMode: 'asc' | 'desc' = sortOrder === 'oldest' ? 'asc' : 'desc';
     setSortColumn('event_date');
-    setSortDirection('desc');
+    setSortDirection(targetMode);
     setEventDateSortMode(targetMode);
   }, [sortOrder]);
 
@@ -146,29 +146,24 @@ export const SalesLeadsTable: React.FC<SalesLeadsTableProps> = (props) => {
       if (sortColumn !== 'created_date') {
         setSortColumn('created_date');
         setSortDirection('desc');
-      } else if (sortDirection === 'desc') {
-        setSortColumn('created_date');
-        setSortDirection('asc');
       } else {
-        // 3rd click resets back to active SORT RECORDS event date order
-        const resetMode: 'upcoming' | 'desc' = sortOrder === 'oldest' ? 'desc' : 'upcoming';
-        setSortColumn('event_date');
-        setSortDirection('desc');
-        setEventDateSortMode(resetMode);
+        const nextDir: 'asc' | 'desc' = sortDirection === 'desc' ? 'asc' : 'desc';
+        setSortColumn('created_date');
+        setSortDirection(nextDir);
       }
       return;
     }
 
     if (column === 'event_date') {
-      const nextMode: 'upcoming' | 'desc' =
+      const nextMode: 'asc' | 'desc' =
         sortColumn !== 'event_date'
-          ? (sortOrder === 'oldest' ? 'desc' : 'upcoming')
-          : (eventDateSortMode === 'desc' ? 'upcoming' : 'desc');
+          ? (sortOrder === 'oldest' ? 'asc' : 'desc')
+          : (eventDateSortMode === 'desc' ? 'asc' : 'desc');
       setSortColumn('event_date');
-      setSortDirection('desc');
+      setSortDirection(nextMode);
       setEventDateSortMode(nextMode);
       if (setSortOrder) {
-        setSortOrder(nextMode === 'desc' ? 'oldest' : 'latest');
+        setSortOrder(nextMode === 'asc' ? 'oldest' : 'latest');
       }
       return;
     }
@@ -194,26 +189,29 @@ export const SalesLeadsTable: React.FC<SalesLeadsTableProps> = (props) => {
       (leadObj.order_id && (o.order_id === leadObj.order_id || o.lead_id === leadObj.order_id)) ||
       ((leadObj as any).orders && (o.order_id === (leadObj as any).orders || o.lead_id === (leadObj as any).orders))
     );
-    return (linkedOrder?.order_id || leadObj.order_id || (leadObj as any).orders || cachedOrderId || '').trim();
+    const raw = (linkedOrder?.order_id || leadObj.order_id || (leadObj as any).orders || cachedOrderId || '').toString().trim();
+    if (!raw || raw.toUpperCase() === 'N/A' || raw === '—' || raw === '-' || raw.toLowerCase() === 'null' || raw.toLowerCase() === 'undefined') {
+      return '';
+    }
+    return raw;
   };
 
   const getLeadCreatedTimestamp = (leadObj: Lead): number => {
     // Sourced strictly from actual saved creation timestamp or date
-    const raw = leadObj.created_at || (leadObj as any).timestamp || (leadObj as any).created_time || leadObj.created_date || (leadObj as any).registered_date || (leadObj as any).registration_date || leadObj.updated_at;
+    const raw = leadObj.created_date || leadObj.created_at || (leadObj as any).timestamp || (leadObj as any).created_time || (leadObj as any).registered_date || (leadObj as any).registration_date || leadObj.updated_at;
     if (!raw) return 0;
     if (typeof raw === 'number') return raw;
     const s = String(raw).trim();
     if (!s) return 0;
-    const parsed = new Date(s).getTime();
-    if (!isNaN(parsed) && parsed > 0) return parsed;
-    if (/^\d{1,2}[-/]\d{1,2}[-/]\d{4}/.test(s)) {
-      const parts = s.split(/[-/]/);
-      const day = parseInt(parts[0], 10);
-      const month = parseInt(parts[1], 10) - 1;
-      const year = parseInt(parts[2], 10);
-      const d = new Date(year, month, day);
+    // Check normalizeToYMD first so DD/MM/YYYY is never misinterpreted as MM/DD/YYYY by new Date()
+    const ymd = normalizeToYMD(s);
+    if (ymd && /^\d{4}-\d{2}-\d{2}$/.test(ymd)) {
+      const parts = ymd.split('-');
+      const d = new Date(parseInt(parts[0], 10), parseInt(parts[1], 10) - 1, parseInt(parts[2], 10));
       if (!isNaN(d.getTime())) return d.getTime();
     }
+    const parsed = new Date(s).getTime();
+    if (!isNaN(parsed) && parsed > 0) return parsed;
     return 0;
   };
 
@@ -272,9 +270,10 @@ export const SalesLeadsTable: React.FC<SalesLeadsTableProps> = (props) => {
 
     if (timestamps.length === 0) return 0;
 
-    timestamps.sort((a, b) => b - a);
-    if (filterEventDateOption === 'last_event' && timestamps.length >= 2) {
-      return timestamps[1];
+    // Sort ascending so timestamps[0] is earliest and timestamps[timestamps.length - 1] is latest
+    timestamps.sort((a, b) => a - b);
+    if (filterEventDateOption === 'last_event') {
+      return timestamps[timestamps.length - 1];
     }
     return timestamps[0];
   };
@@ -285,21 +284,30 @@ export const SalesLeadsTable: React.FC<SalesLeadsTableProps> = (props) => {
   );
 
   const displayedLeads = React.useMemo(() => {
-    // Event Date sorting: default nearest upcoming first ('upcoming': Today -> Tomorrow -> Future ASC, Past DESC, null at bottom),
-    // or descending newest-to-oldest ('desc') when "Oldest Event Date on Top" is selected
+    const defaultEventMode: 'asc' | 'desc' = sortOrder === 'oldest' ? 'asc' : 'desc';
     if (!sortColumn || sortColumn === 'event_date') {
-      const effectiveMode =
+      const effectiveMode: 'upcoming' | 'asc' | 'desc' =
         sortColumn === 'event_date'
           ? eventDateSortMode
-          : (sortOrder === 'oldest' ? 'desc' : 'upcoming');
-      return [...safeFilteredLeads].sort((a, b) =>
-        compareByEventDateColumnMode(
+          : defaultEventMode;
+
+      return [...safeFilteredLeads].sort((a, b) => {
+        if (filterEventDateOption === 'most_recent' || filterEventDateOption === 'last_event') {
+          const tsA = getLeadEventTimestamp(a);
+          const tsB = getLeadEventTimestamp(b);
+          if (tsA > 0 && tsB === 0) return -1;
+          if (tsA === 0 && tsB > 0) return 1;
+          if (tsA > 0 && tsB > 0 && tsA !== tsB) {
+            return effectiveMode === 'asc' ? tsA - tsB : tsB - tsA;
+          }
+        }
+        return compareByEventDateColumnMode(
           a,
           b,
           effectiveMode,
           eventSortContext
-        )
-      );
+        );
+      });
     }
 
     if (sortColumn === 'created_date') {
@@ -316,7 +324,7 @@ export const SalesLeadsTable: React.FC<SalesLeadsTableProps> = (props) => {
         return compareByEventDateColumnMode(
           a,
           b,
-          sortOrder === 'oldest' ? 'desc' : 'upcoming',
+          defaultEventMode,
           eventSortContext
         );
       });
@@ -349,6 +357,11 @@ export const SalesLeadsTable: React.FC<SalesLeadsTableProps> = (props) => {
         const ordA = getLeadOrderId(a);
         const ordB = getLeadOrderId(b);
         if (ordA && ordB) {
+          const numA = parseInt(ordA.replace(/\D/g, ''), 10);
+          const numB = parseInt(ordB.replace(/\D/g, ''), 10);
+          if (!isNaN(numA) && !isNaN(numB) && numA !== numB) {
+            return sortDirection === 'desc' ? numB - numA : numA - numB;
+          }
           const comp = compareAlphanumeric(ordA, ordB);
           if (comp !== 0) {
             return sortDirection === 'desc' ? -comp : comp;
@@ -363,11 +376,11 @@ export const SalesLeadsTable: React.FC<SalesLeadsTableProps> = (props) => {
       return compareByEventDateColumnMode(
         a,
         b,
-        sortOrder === 'oldest' ? 'desc' : 'upcoming',
+        defaultEventMode,
         eventSortContext
       );
     });
-  }, [safeFilteredLeads, sortColumn, sortDirection, eventDateSortMode, sortOrder, safeOrders, eventSortContext]);
+  }, [safeFilteredLeads, sortColumn, sortDirection, eventDateSortMode, sortOrder, filterEventDateOption, safeOrders, eventSortContext]);
 
   const getMostRecentEventDisplay = (leadObj: Lead, ordersList?: any[]): string => {
     const linkedOrder = ordersList?.find((o: any) => 
@@ -632,7 +645,7 @@ export const SalesLeadsTable: React.FC<SalesLeadsTableProps> = (props) => {
               if (setSortOrder) setSortOrder('latest');
               setSortColumn('event_date');
               setSortDirection('desc');
-              setEventDateSortMode('upcoming');
+              setEventDateSortMode('desc');
             };
 
             const activeFilterCount = activeFilterBadges.length;
@@ -655,10 +668,10 @@ export const SalesLeadsTable: React.FC<SalesLeadsTableProps> = (props) => {
                       <ListSortFilter
                         value={sortOrder}
                         onChange={(val) => {
-                          const targetMode: 'upcoming' | 'desc' = val === 'oldest' ? 'desc' : 'upcoming';
+                          const targetMode: 'asc' | 'desc' = val === 'oldest' ? 'asc' : 'desc';
                           setSortOrder(val);
                           setSortColumn('event_date');
-                          setSortDirection('desc');
+                          setSortDirection(targetMode);
                           setEventDateSortMode(targetMode);
                         }}
                       />
@@ -1008,16 +1021,14 @@ export const SalesLeadsTable: React.FC<SalesLeadsTableProps> = (props) => {
                         className="inline-flex items-center gap-1.5 uppercase font-mono tracking-wider text-[10px] font-bold text-zinc-405 hover:text-white transition-colors cursor-pointer select-none group"
                         title={
                           sortColumn === 'event_date'
-                            ? eventDateSortMode === 'upcoming'
-                              ? 'Event Date: Earliest Upcoming First (Default) → Click for Chronological Earliest'
-                              : eventDateSortMode === 'asc'
-                                ? 'Event Date: Earliest First → Click for Latest First'
-                                : 'Event Date: Latest First → Click for Earliest Upcoming First'
-                            : 'Sort by Event Date (Earliest Upcoming First)'
+                            ? eventDateSortMode === 'asc'
+                              ? 'Event Date: Oldest Event Date on Top (Ascending) → Click for Latest Event Date on Top'
+                              : 'Event Date: Latest Event Date on Top (Descending) → Click for Oldest Event Date on Top'
+                            : 'Sort by Event Date (Latest / Oldest)'
                         }
                       >
                         <span>Event Date</span>
-                        <ArrowUpDown className={`w-3 h-3 transition-colors ${sortColumn === 'event_date' ? (eventDateSortMode === 'upcoming' ? 'text-emerald-400' : 'text-sky-400') : 'text-zinc-500 group-hover:text-zinc-300'}`} />
+                        <ArrowUpDown className={`w-3 h-3 transition-colors ${sortColumn === 'event_date' ? (eventDateSortMode === 'asc' ? 'text-amber-400' : 'text-sky-400') : 'text-zinc-500 group-hover:text-zinc-300'}`} />
                       </button>
                     </th>
                     <th className="p-3.5">
@@ -1034,9 +1045,9 @@ export const SalesLeadsTable: React.FC<SalesLeadsTableProps> = (props) => {
                         title={
                           sortColumn === 'created_date'
                             ? sortDirection === 'desc'
-                              ? 'Created Date: Most Recent (1st Click) → Click for Last / Oldest'
-                              : 'Created Date: Last / Oldest (2nd Click) → Click for All / Reset'
-                            : 'Created Date: All / Default (3rd Click) → Click for Most Recent'
+                              ? 'Created Date: Most Recent (Descending) → Click for Oldest (Ascending)'
+                              : 'Created Date: Oldest (Ascending) → Click for Most Recent (Descending)'
+                            : 'Sort by Created Date (Most Recent / Oldest)'
                         }
                       >
                         <span>Created Date</span>

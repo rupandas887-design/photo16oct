@@ -1244,9 +1244,22 @@ export const UnifiedCalendar: React.FC<UnifiedCalendarProps> = ({
   const filteredEvents = useMemo(() => {
     const list = allEvents.filter(ev => {
       if (role === 'sales' && selectedSalesperson && selectedSalesperson !== 'All Sales Staff' && selectedSalesperson !== 'All') {
-        const evSales = (ev.salesCrew || ev.salesPerson || '').trim().toLowerCase();
         const targetSales = selectedSalesperson.trim().toLowerCase();
-        if (evSales !== targetSales) return false;
+        const srcLead = ev.sourceRecord?.lead;
+        const srcOrd = ev.sourceRecord?.order;
+        const candidates = [
+          ev.salesCrew,
+          ev.salesPerson,
+          srcLead?.sales_person,
+          srcLead?.sales_staff_name,
+          srcLead?.created_by,
+          srcOrd?.sales_person,
+          srcOrd?.sales_staff_name,
+          srcOrd?.created_by
+        ]
+          .filter(Boolean)
+          .map((v: any) => String(v).trim().toLowerCase());
+        if (!candidates.includes(targetSales)) return false;
       }
 
       if (searchTerm) {

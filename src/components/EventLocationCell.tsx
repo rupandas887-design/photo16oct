@@ -1,6 +1,6 @@
 import React from 'react';
 import { Lead } from '../types';
-import { getSortedLeadEvents, cleanText, UnifiedLeadEventItem } from './EventCategoryCell';
+import { getSortedLeadEvents, filterLeadEventsByOption, cleanText, UnifiedLeadEventItem } from './EventCategoryCell';
 import { deserializeLeadEvents, extractEventsList } from '../utils';
 
 export interface EventLocationCellProps {
