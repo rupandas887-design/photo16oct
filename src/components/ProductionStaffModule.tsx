@@ -7,7 +7,7 @@ import {
   Clock, CheckCircle2, Eye, FileVideo, Play, UserCheck, 
   ShieldCheck, ChevronDown, ChevronUp, Upload, FileText, CheckSquare, Lock, Activity, 
   Link as LinkIcon, AlertCircle, X, Sparkles, Check, MessageSquare, Copy, ExternalLink, RefreshCw,
-  User, Phone
+  User, Phone, ArrowUpDown
 } from 'lucide-react';
 import { supabaseClient } from '../supabaseClient';
 import { EditorAssignment } from '../types';
@@ -16,9 +16,211 @@ import { AddNoteModal } from './AddNoteModal';
 import { TimePicker12Hour } from './TimePicker12Hour';
 import { ListSortFilter, SortOrder, compareRecordsByDate } from './ui/ListSortFilter';
 import { GlobalToastPortal } from './ui/GlobalToastPortal';
+import { useDropdownAutoClose } from './ui/useDropdownCoordinator';
 import { parseQtyAndText, formatQtyItem, deserializeLeadEvents, parseDeliverablesWithQty, uploadProofToStorage, resolveStorageUrl, parseCustomerProof, ParsedCustomerProof, formatDateDDMMYY, triggerAutoScrollAndFocus, processAndCompressImage } from '../utils';
 import { withTimeout } from '../utils/asyncTimeout';
 import { buildEventSortLookupContext } from '../utils/dateSortingAndFiltering';
+import {
+  parseDeadlineDateTimestamp,
+  getProductionDeliveryStatus,
+  ProductionDeliveryTone,
+} from '../utils/businessOverviewSync';
+
+const isValidDeliveryDateValue = (d?: any): d is string => {
+  if (!d || typeof d !== 'string') return false;
+  const trimmed = d.trim();
+  return (
+    trimmed !== '' &&
+    trimmed !== 'N/A' &&
+    trimmed !== '—' &&
+    trimmed !== 'Pending' &&
+    trimmed !== 'Not Set' &&
+    trimmed !== 'Not set'
+  );
+};
+
+export function resolveStaffTargetDeliveryDate(
+  assignment: any,
+  prod: any,
+  order: any,
+  lead: any,
+  allAssignments: any[] = []
+): string {
+  if (isValidDeliveryDateValue(assignment?.target_finish_date)) {
+    return assignment.target_finish_date.trim();
+  }
+  if (allAssignments && allAssignments.length > 0 && (prod || order || assignment)) {
+    const prodOrderId =
+      order?.order_id ||
+      prod?.order_id ||
+      prod?.tracking_id ||
+      prod?.production_id ||
+      assignment?.order_id ||
+      assignment?.production_id;
+    const prodId = prod?.production_id || assignment?.production_id;
+    const trackingId = prod?.tracking_id;
+    const eventId = assignment?.event_id || prod?.event_id;
+
+    const matching = allAssignments.filter(
+      a =>
+        (prodId && (a.production_id === prodId || a.order_id === prodId)) ||
+        (trackingId && (a.production_id === trackingId || a.order_id === trackingId)) ||
+        (prodOrderId && (a.production_id === prodOrderId || a.order_id === prodOrderId))
+    );
+
+    if (matching.length > 0) {
+      let refined = matching;
+      if (eventId && eventId !== 'MULTIPLE') {
+        const eventSpecific = matching.filter(a => a.event_id === eventId);
+        if (eventSpecific.length > 0) refined = eventSpecific;
+      }
+      const validRefined = refined.map(a => a.target_finish_date).filter(isValidDeliveryDateValue);
+      if (validRefined.length > 0) return validRefined[0].trim();
+
+      const anyValid = matching.map(a => a.target_finish_date).filter(isValidDeliveryDateValue);
+      if (anyValid.length > 0) return anyValid[0].trim();
+    }
+  }
+  if (isValidDeliveryDateValue(prod?.target_delivery_date)) {
+    return prod.target_delivery_date.trim();
+  }
+  if (isValidDeliveryDateValue(prod?.expected_delivery_date)) {
+    return prod.expected_delivery_date.trim();
+  }
+  if (isValidDeliveryDateValue(lead?.delivery_target_date)) {
+    return lead.delivery_target_date.trim();
+  }
+  return '';
+}
+
+export function getStaffProjectOverdueDays(item: any): number {
+  if (!item) return 0;
+  if (item.delivery_status_tone && item.delivery_status_tone !== 'overdue') {
+    return 0;
+  }
+  const statusStr = String(item.delivery_status || '');
+  const match = statusStr.match(/overdue\s+by\s+(\d+)\s+day/i);
+  if (match && match[1]) {
+    const parsed = parseInt(match[1], 10);
+    if (!isNaN(parsed) && parsed > 0) return parsed;
+  }
+  if (statusStr && !/overdue/i.test(statusStr)) {
+    return 0;
+  }
+  if (typeof item.overdue_days === 'number' && !isNaN(item.overdue_days) && item.overdue_days > 0) {
+    return item.overdue_days;
+  }
+  const deadlineStr =
+    item.delivery_date ||
+    item.target_delivery_date ||
+    item.expected_delivery_date ||
+    item.targetFinishDate ||
+    item.target_finish_date ||
+    item.rawProd?.target_delivery_date ||
+    item.rawProd?.expected_delivery_date ||
+    item.prodObj?.target_delivery_date ||
+    item.prodObj?.expected_delivery_date ||
+    item.rawLead?.delivery_target_date ||
+    item.leadObj?.delivery_target_date ||
+    '';
+  const dueTime = parseDeadlineDateTimestamp(deadlineStr);
+  if (dueTime > 0) {
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    if (dueTime < today.getTime()) {
+      return Math.max(0, Math.round((today.getTime() - dueTime) / (1000 * 60 * 60 * 24)));
+    }
+  }
+  return 0;
+}
+
+function getStaffItemRemainingDaysFromDeliveryStatus(item: any): number | null {
+  if (!item) return null;
+  if (typeof item.days_remaining === 'number' && !isNaN(item.days_remaining) && item.days_remaining >= 0) {
+    return item.days_remaining;
+  }
+  const statusStr = String(item.delivery_status || '');
+  const match = statusStr.match(/^(\d+)\s+days\s+\((Due Soon|On Time)\)/i);
+  if (match && match[1]) {
+    const parsed = parseInt(match[1], 10);
+    if (!isNaN(parsed) && parsed >= 0) return parsed;
+  }
+  return null;
+}
+
+export function sortStaffOverdueProjectRecords(
+  records: any[],
+  order: 'oldest_first' | 'newest_first' = 'oldest_first',
+  eventSortCtx?: any
+): any[] {
+  const getEffectiveOverdueDays = (item: any): number => {
+    if (item?.deliverables && Array.isArray(item.deliverables) && item.deliverables.length > 0) {
+      const overdueDelivDays = item.deliverables
+        .map((d: any) => getStaffProjectOverdueDays(d))
+        .filter((d: number) => d > 0);
+      if (overdueDelivDays.length > 0) {
+        return order === 'oldest_first'
+          ? Math.max(...overdueDelivDays)
+          : Math.min(...overdueDelivDays);
+      }
+      return 0;
+    }
+    return getStaffProjectOverdueDays(item);
+  };
+
+  const getEffectiveRemainingDays = (item: any): number | null => {
+    if (item?.deliverables && Array.isArray(item.deliverables) && item.deliverables.length > 0) {
+      const remList = item.deliverables
+        .map((d: any) => getStaffItemRemainingDaysFromDeliveryStatus(d))
+        .filter((r: number | null): r is number => r !== null && r >= 0);
+      if (remList.length > 0) {
+        return Math.min(...remList);
+      }
+      return null;
+    }
+    return getStaffItemRemainingDaysFromDeliveryStatus(item);
+  };
+
+  return [...(records || [])]
+    .map(item => {
+      if (item?.deliverables && Array.isArray(item.deliverables) && item.deliverables.length > 1) {
+        return {
+          ...item,
+          deliverables: sortStaffOverdueProjectRecords(item.deliverables, order, eventSortCtx),
+        };
+      }
+      return item;
+    })
+    .sort((a, b) => {
+      const daysA = getEffectiveOverdueDays(a);
+      const daysB = getEffectiveOverdueDays(b);
+      const hasOverdueA = daysA > 0;
+      const hasOverdueB = daysB > 0;
+
+      if (hasOverdueA !== hasOverdueB) {
+        return hasOverdueA ? -1 : 1;
+      }
+
+      if (hasOverdueA && hasOverdueB && daysA !== daysB) {
+        return order === 'oldest_first' ? daysB - daysA : daysA - daysB;
+      }
+
+      if (!hasOverdueA && !hasOverdueB) {
+        const remA = getEffectiveRemainingDays(a);
+        const remB = getEffectiveRemainingDays(b);
+        const hasUpcomingA = remA !== null;
+        const hasUpcomingB = remB !== null;
+        if (hasUpcomingA !== hasUpcomingB) {
+          return hasUpcomingA ? -1 : 1;
+        }
+        if (hasUpcomingA && hasUpcomingB && remA !== remB) {
+          return (remA as number) - (remB as number);
+        }
+      }
+
+      return compareRecordsByDate(a, b, 'latest', eventSortCtx);
+    });
+}
 
 // Format ISO string to DD MMM YYYY (e.g. 12 Sep 2026, 05 Jan 2026)
 const formatISTDate = (isoStr?: string | null): string => {
@@ -890,6 +1092,22 @@ export const ProductionStaffModule: React.FC = () => {
   });
   const [previewProofModal, setPreviewProofModal] = useState<{ url: string; title: string; uploadTime?: string | null } | null>(null);
   const [sortOrder, setSortOrder] = useState<SortOrder>('latest');
+  const [overdueSortOrder, setOverdueSortOrder] = useState<'oldest_first' | 'newest_first'>('oldest_first');
+  const [overdueMenuOpen, setOverdueMenuOpen] = useState(false);
+  const overdueBtnRef = useRef<HTMLButtonElement>(null);
+  const overdueMenuRef = useRef<HTMLDivElement>(null);
+
+  useDropdownAutoClose({
+    isOpen: overdueMenuOpen,
+    setIsOpen: setOverdueMenuOpen,
+    triggerRef: overdueBtnRef,
+    menuRef: overdueMenuRef,
+    instanceId: 'prod_staff_overdue_projects_sort_dropdown',
+    closeOnEscape: true,
+    closeOnOutsideClick: true,
+    closeOnOtherDropdownOpen: true,
+  });
+
   const prodStaffEventSortCtx = useMemo(
     () => buildEventSortLookupContext({ orders, leads }),
     [orders, leads]
@@ -1137,6 +1355,41 @@ export const ProductionStaffModule: React.FC = () => {
 
         const delivQty = getAssignedDeliverableQty(assignment, targetEvent, lead, order, prod, quotations);
 
+        const resolvedTargetFinishDate = resolveStaffTargetDeliveryDate(
+          assignment,
+          prod,
+          order,
+          lead,
+          editorAssignments
+        );
+
+        const deliveryStatusInfo = getProductionDeliveryStatus({
+          prod: prod || {
+            editing_status: currentStatus,
+            target_delivery_date: resolvedTargetFinishDate,
+            assigned_staff: assignment.staff_name || staffName || 'Assigned',
+          },
+          order,
+          displayStatus: currentStatus,
+          productionStatus: prod?.editing_status || currentStatus,
+          deliveryDate: resolvedTargetFinishDate,
+          assignedEditorsText:
+            assignment.staff_name ||
+            staffName ||
+            prod?.assigned_staff ||
+            prod?.editor_assigned ||
+            'Assigned',
+        });
+
+        const itemOverdueDays =
+          deliveryStatusInfo.tone === 'overdue'
+            ? getStaffProjectOverdueDays({
+                delivery_status: deliveryStatusInfo.label,
+                delivery_status_tone: deliveryStatusInfo.tone,
+                delivery_date: resolvedTargetFinishDate,
+              })
+            : 0;
+
         individualDeliverables.push({
             assignmentId: assignment.assignment_id,
             orderId: order?.order_id || prod?.order_id || prod?.tracking_id || assignment.order_id || assignment.production_id || 'OR-ASSIGNED',
@@ -1149,7 +1402,12 @@ export const ProductionStaffModule: React.FC = () => {
             eventType,
             deliverable: assignment.speciality,
             qty: delivQty,
-            targetFinishDate: prod?.target_delivery_date || prod?.expected_delivery_date || assignment.target_finish_date || '',
+            targetFinishDate: resolvedTargetFinishDate,
+            delivery_date: resolvedTargetFinishDate,
+            target_delivery_date: resolvedTargetFinishDate,
+            overdue_days: itemOverdueDays,
+            delivery_status: deliveryStatusInfo.label,
+            delivery_status_tone: deliveryStatusInfo.tone,
             status: currentStatus,
             rawFootageLink,
             editedDriveLink,
@@ -1205,8 +1463,12 @@ export const ProductionStaffModule: React.FC = () => {
         grp.serverUploadEventDate = item.serverUploadEventDate;
         grp.serverUploadFolderName = item.serverUploadFolderName;
       }
-      if (item.targetFinishDate && (!grp.targetFinishDate || item.targetFinishDate < grp.targetFinishDate)) {
-        grp.targetFinishDate = item.targetFinishDate;
+      if (item.targetFinishDate) {
+        const itemDue = parseDeadlineDateTimestamp(item.targetFinishDate);
+        const grpDue = parseDeadlineDateTimestamp(grp.targetFinishDate);
+        if (!grp.targetFinishDate || (itemDue > 0 && (grpDue <= 0 || itemDue < grpDue))) {
+          grp.targetFinishDate = item.targetFinishDate;
+        }
       }
     });
 
@@ -1245,15 +1507,86 @@ export const ProductionStaffModule: React.FC = () => {
       const completedCount = allOrderDeliverables.filter((d: any) => ['Completed', 'Editing Complete', 'Editing Completed', 'Client Acceptance', 'Order Closed'].includes(d.status)).length;
       const progressText = `${completedCount}/${allOrderDeliverables.length} DELIVERABLES COMPLETE`;
 
+      const grpDeliveryStatusInfo = getProductionDeliveryStatus({
+        prod: grp.prodObj || {
+          editing_status: overallStatus,
+          target_delivery_date: grp.targetFinishDate,
+          assigned_staff: staffName || 'Assigned',
+        },
+        order: grp.orderObj,
+        displayStatus: overallStatus,
+        productionStatus: grp.prodObj?.editing_status || overallStatus,
+        deliveryDate: grp.targetFinishDate,
+        assignedEditorsText:
+          staffName ||
+          grp.prodObj?.assigned_staff ||
+          grp.prodObj?.editor_assigned ||
+          'Assigned',
+      });
+
+      const overdueDeliverables = grp.deliverables.filter(
+        (d: any) => d.delivery_status_tone === 'overdue' && typeof d.overdue_days === 'number' && d.overdue_days > 0
+      );
+      const maxDelivOverdueDays = overdueDeliverables.reduce(
+        (maxD: number, d: any) => Math.max(maxD, d.overdue_days),
+        0
+      );
+      const grpOverdueDays =
+        grpDeliveryStatusInfo.tone === 'overdue'
+          ? getStaffProjectOverdueDays({
+              delivery_status: grpDeliveryStatusInfo.label,
+              delivery_status_tone: grpDeliveryStatusInfo.tone,
+              delivery_date: grp.targetFinishDate,
+            })
+          : 0;
+      const effectiveOverdueDays = Math.max(grpOverdueDays, maxDelivOverdueDays);
+      const effectiveDeliveryStatusTone: ProductionDeliveryTone =
+        effectiveOverdueDays > 0 ? 'overdue' : grpDeliveryStatusInfo.tone;
+      const effectiveDeliveryStatusLabel =
+        effectiveOverdueDays > 0
+          ? `Overdue by ${effectiveOverdueDays} Days`
+          : grpDeliveryStatusInfo.label;
+
       return {
         ...grp,
         eventName: displayName,
         eventCount,
         eventDate: displayDate,
+        delivery_date: grp.targetFinishDate,
+        target_delivery_date: grp.targetFinishDate,
+        overdue_days: effectiveOverdueDays,
+        delivery_status: effectiveDeliveryStatusLabel,
+        delivery_status_tone: effectiveDeliveryStatusTone,
         overallStatus: `${overallStatus} · ${progressText}`
       };
     });
   }, [staffName, resolvedStaffId, currentUser, editorAssignments, orders, leads, production, operations, quotations, rawFootage]);
+
+  const renderDeliveryStatusBadge = (delivItem: any, grp?: any) => {
+    const tone: ProductionDeliveryTone =
+      delivItem?.delivery_status_tone || grp?.delivery_status_tone || 'not_set';
+    const label: string =
+      delivItem?.delivery_status || grp?.delivery_status || 'Not Set';
+
+    if (tone === 'not_set' || !label || label === 'Not Set' || label === 'Not set') {
+      return <span className="text-zinc-600 italic text-[10px]">Not set</span>;
+    }
+
+    let flagBg = 'text-green-400 bg-green-500/5 border-green-500/10';
+    if (tone === 'overdue') {
+      flagBg = 'text-red-400 bg-red-500/5 border-red-500/10 font-bold';
+    } else if (tone === 'due_soon') {
+      flagBg = 'text-yellow-400 bg-yellow-500/5 border-yellow-500/10';
+    } else if (tone === 'completed' || tone === 'pending') {
+      flagBg = 'text-zinc-500 bg-zinc-900/30 border-zinc-800';
+    }
+
+    return (
+      <span className={`inline-flex px-2 py-0.5 rounded font-bold border font-mono ${flagBg}`}>
+        {label}
+      </span>
+    );
+  };
 
   const getStatusBadge = (status: string) => {
     switch(status) {
@@ -1934,7 +2267,105 @@ Thank you.`;
               <span>🎬 My Assigned Deliverables</span>
               <span className="px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-300 text-[10px]">{activeBookings.length}</span>
             </h2>
-            <ListSortFilter value={sortOrder} onChange={setSortOrder} />
+            <div className="flex items-center gap-2">
+              {/* OVERDUE PROJECTS: Oldest / Newest Overdue Project Filter */}
+              <div className="relative">
+                <button
+                  ref={overdueBtnRef}
+                  type="button"
+                  onClick={() => setOverdueMenuOpen(prev => !prev)}
+                  className={`px-3.5 py-2 rounded-xl border text-xs font-mono font-bold flex items-center gap-2 cursor-pointer shadow-sm transition-all ${
+                    overdueMenuOpen
+                      ? 'bg-rose-600 text-white border-rose-500 shadow-rose-900/30'
+                      : 'bg-zinc-950 hover:bg-zinc-900 text-rose-300 border-rose-500/40 hover:border-rose-500/70'
+                  }`}
+                  aria-expanded={overdueMenuOpen}
+                  aria-label="Filter overdue projects by overdue duration"
+                  data-testid="overdue-projects-sort-filter-btn"
+                >
+                  <ArrowUpDown className="w-3.5 h-3.5 text-rose-400" />
+                  <span>
+                    {overdueSortOrder === 'oldest_first'
+                      ? 'Oldest Overdue First'
+                      : 'Newest Overdue First'}
+                  </span>
+                  <span className="px-1.5 py-0.5 rounded-md text-[10px] bg-rose-500/15 text-rose-200 border border-rose-500/30 font-mono">
+                    {overdueSortOrder === 'oldest_first' ? 'Highest → Lowest' : 'Lowest → Highest'}
+                  </span>
+                  <ChevronDown className={`w-3.5 h-3.5 text-zinc-400 transition-transform duration-200 ${overdueMenuOpen ? 'rotate-180' : ''}`} />
+                </button>
+
+                {overdueMenuOpen && (
+                  <div
+                    ref={overdueMenuRef}
+                    className="absolute right-0 top-full mt-2 w-80 max-w-[calc(100vw-2rem)] bg-zinc-950 border border-zinc-800 rounded-2xl shadow-2xl p-3 z-50 space-y-2 animate-in fade-in zoom-in-95 duration-150"
+                  >
+                    <div className="text-[10px] font-mono font-bold text-zinc-400 uppercase tracking-wider px-2 flex items-center justify-between">
+                      <span>Sort by Overdue Duration</span>
+                      <ArrowUpDown className="w-3 h-3 text-rose-400" />
+                    </div>
+                    <div className="border-t border-zinc-850" />
+                    <div className="space-y-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOverdueSortOrder('oldest_first');
+                          setOverdueMenuOpen(false);
+                        }}
+                        className={`w-full px-3 py-2.5 rounded-xl text-left text-xs font-mono font-bold flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                          overdueSortOrder === 'oldest_first'
+                            ? 'bg-rose-500/15 text-rose-300 border border-rose-500/40 shadow-sm'
+                            : 'text-zinc-300 hover:bg-zinc-900 hover:text-white border border-transparent'
+                        }`}
+                        data-testid="overdue-sort-oldest-first"
+                      >
+                        <div className="space-y-0.5">
+                          <div className="flex items-center gap-2">
+                            <span className="w-2 h-2 rounded-full bg-rose-500 flex-shrink-0" />
+                            <span>Oldest Overdue First</span>
+                          </div>
+                          <p className="text-[10px] font-sans font-normal text-zinc-400 pl-4">
+                            Highest → Lowest overdue days (e.g. 360d before 356d)
+                          </p>
+                        </div>
+                        {overdueSortOrder === 'oldest_first' && (
+                          <Check className="w-4 h-4 text-rose-400 flex-shrink-0" />
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOverdueSortOrder('newest_first');
+                          setOverdueMenuOpen(false);
+                        }}
+                        className={`w-full px-3 py-2.5 rounded-xl text-left text-xs font-mono font-bold flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                          overdueSortOrder === 'newest_first'
+                            ? 'bg-rose-500/15 text-rose-300 border border-rose-500/40 shadow-sm'
+                            : 'text-zinc-300 hover:bg-zinc-900 hover:text-white border border-transparent'
+                        }`}
+                        data-testid="overdue-sort-newest-first"
+                      >
+                        <div className="space-y-0.5">
+                          <div className="flex items-center gap-2">
+                            <span className="w-2 h-2 rounded-full bg-amber-400 flex-shrink-0" />
+                            <span>Newest Overdue First</span>
+                          </div>
+                          <p className="text-[10px] font-sans font-normal text-zinc-400 pl-4">
+                            Lowest → Highest overdue days (Reverse order)
+                          </p>
+                        </div>
+                        {overdueSortOrder === 'newest_first' && (
+                          <Check className="w-4 h-4 text-rose-400 flex-shrink-0" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {false && <ListSortFilter value={sortOrder} onChange={setSortOrder} />}
+            </div>
           </div>
 
           {activeBookings.length === 0 ? (
@@ -1946,7 +2377,7 @@ Thank you.`;
           ) : (
             <div className="w-full overflow-x-auto custom-scrollbar pb-6">
               <div className="w-max min-w-full space-y-6 pr-6">
-                {[...activeBookings].sort((a, b) => compareRecordsByDate(a, b, sortOrder, prodStaffEventSortCtx)).map((grp) => {
+                {sortStaffOverdueProjectRecords(activeBookings, overdueSortOrder, prodStaffEventSortCtx).map((grp) => {
                 const isDetailsVisible = expandedOrderIds.includes(grp.orderId);
 
                 return (
@@ -2063,7 +2494,7 @@ Thank you.`;
                               <th className="px-3.5 py-2.5 font-bold min-w-[150px] whitespace-nowrap">Event Category</th>
                               <th className="px-3.5 py-2.5 font-bold min-w-[200px] whitespace-nowrap">Assigned Task</th>
                               <th className="px-3.5 py-2.5 font-bold min-w-[140px] whitespace-nowrap">Target Delivery Date</th>
-                              
+                              <th className="px-3.5 py-2.5 font-bold min-w-[150px] whitespace-nowrap">Delivery Status</th>
                               <th className="px-3.5 py-2.5 font-bold min-w-[140px] whitespace-nowrap">Current Status</th>
                               <th className="px-3.5 py-2.5 font-bold min-w-[130px] whitespace-nowrap">Edited Drive Link</th>
                               <th className="px-3.5 py-2.5 font-bold min-w-[180px] whitespace-nowrap">Customer Proof</th>
@@ -2121,7 +2552,11 @@ Thank you.`;
                                     {formatDateToDDMMYY(delivItem.targetFinishDate || grp.targetFinishDate) || 'Not set'}
                                   </td>
 
-                                  
+                                  {/* 6. Delivery Status */}
+                                  <td className="px-3.5 py-3 align-middle whitespace-nowrap font-mono text-xs">
+                                    {renderDeliveryStatusBadge(delivItem, grp)}
+                                  </td>
+
                                   {/* 7. Current Status */}
                                   <td className="px-3.5 py-3 whitespace-nowrap">
                                     <span className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-mono font-bold border ${delivBadge.color}`}>
