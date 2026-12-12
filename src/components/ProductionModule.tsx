@@ -10691,7 +10691,7 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
         const advanceReceived = payment?.advance_received !== undefined ? payment.advance_received : (payment?.advance_paid || 0);
         const balanceDue = payment?.balance_due !== undefined ? payment.balance_due : (totalAmount - advanceReceived);
 
-        return (
+        const modalContent = (
           <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-fade-in">
             <div id="production_workflow_modal" className={`bg-zinc-950 border border-zinc-900 rounded-2xl ${
               workflowActionType === 'assign_editor'
@@ -12490,6 +12490,7 @@ _Please access the PhotoCrew ERP Dashboard to synchronize progress._`;
             </div>
           </div>
         );
+        return typeof document !== 'undefined' ? createPortal(modalContent, document.body) : modalContent;
       })()}
 
       {/* ASSIGNED EDITORS / TEAM POPUP */}

@@ -73,9 +73,11 @@ export const ProductionFullScreenManager: React.FC = () => {
         return false;
       }
 
-      // Never match Assigned Team modal popup - let it open normally as a dialog modal with backdrop
+      // Never match Assigned Team or Staff Roster Task Detail modal popups
       if (
         text.includes('production lead • assigned team') ||
+        text.includes('assigned tasks:') ||
+        text.includes('completed tasks:') ||
         (text.includes('assigned team') && (text.includes('server upload') || text.includes('assigned deliverable') || text.includes('staff name') || text.includes('prd-') || text.includes('ord-')))
       ) {
         return false;
@@ -87,8 +89,7 @@ export const ProductionFullScreenManager: React.FC = () => {
       const isAssignOpsModal = (text.includes('assign operations staff') || text.includes('assign operations')) && 
                                (text.includes('order id') || text.includes('customer') || text.includes('step workflow wizard'));
 
-      const isAssignEditorModal = text.includes('assign editor') || 
-                                  (overlay.querySelector('#production_workflow_modal') !== null && text.includes('assign editor'));
+      const isAssignEditorModal = hasWorkflowModalCard && text.includes('assign editor');
 
       const isClientAcceptanceModal = text.includes('client acceptance verification deck') ||
                                       (text.includes('client acceptance') && (text.includes('project id') || text.includes('tracking id') || text.includes('approve client acceptance'))) ||
@@ -150,8 +151,7 @@ export const ProductionFullScreenManager: React.FC = () => {
               overlay.classList.add('prod-fullscreen-overlay');
             }
           }
-          const isAssignEditorModal = overlayText.includes('assign editor') || 
-                                      (overlay.querySelector('#production_workflow_modal') !== null && overlayText.includes('assign editor'));
+          const isAssignEditorModal = overlay.querySelector('#production_workflow_modal') !== null && overlayText.includes('assign editor');
           if (isAssignEditorModal && !overlay.classList.contains('prod-assign-editor-overlay')) {
             overlay.classList.add('prod-assign-editor-overlay');
           }
@@ -212,8 +212,7 @@ export const ProductionFullScreenManager: React.FC = () => {
                   body.classList.add('prod-fullscreen-body');
                 }
               }
-              const isAssignEditorModal = overlayText.includes('assign editor') || 
-                                          (modalCard.querySelector('#production_workflow_modal') !== null && overlayText.includes('assign editor'));
+              const isAssignEditorModal = (modalCard.id === 'production_workflow_modal' || modalCard.querySelector('#production_workflow_modal') !== null) && overlayText.includes('assign editor');
               if (isAssignEditorModal && !body.classList.contains('prod-assign-editor-body')) {
                 body.classList.add('prod-assign-editor-body');
               }
@@ -314,6 +313,9 @@ export const ProductionFullScreenManager: React.FC = () => {
         } else {
           if (overlay.classList.contains('prod-fullscreen-overlay')) {
             overlay.classList.remove('prod-fullscreen-overlay');
+          }
+          if (overlay.classList.contains('prod-assign-editor-overlay')) {
+            overlay.classList.remove('prod-assign-editor-overlay');
           }
         }
       });
